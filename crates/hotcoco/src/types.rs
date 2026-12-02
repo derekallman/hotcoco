@@ -8,7 +8,11 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 /// Top-level COCO dataset structure.
 #[derive(Debug, Default, Deserialize, Serialize)]
 pub struct Dataset {
-    #[serde(default, deserialize_with = "lenient_info")]
+    #[serde(
+        default,
+        deserialize_with = "lenient_info",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub info: Option<Info>,
     #[serde(default)]
     pub images: Vec<Image>,
@@ -16,7 +20,11 @@ pub struct Dataset {
     pub annotations: Vec<Annotation>,
     #[serde(default)]
     pub categories: Vec<Category>,
-    #[serde(default, deserialize_with = "lenient_licenses")]
+    #[serde(
+        default,
+        deserialize_with = "lenient_licenses",
+        skip_serializing_if = "Vec::is_empty"
+    )]
     pub licenses: Vec<License>,
 }
 
@@ -154,6 +162,8 @@ pub(crate) fn lenient_licenses<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<Li
 }
 
 /// A single image in the dataset.
+///
+/// Written with every field but the optional ones that are `None`.
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct Image {
     #[serde(deserialize_with = "deserialize_uint")]
@@ -166,13 +176,17 @@ pub struct Image {
     pub height: u32,
     #[serde(default, deserialize_with = "deserialize_uint")]
     pub width: u32,
-    #[serde(default, deserialize_with = "deserialize_opt_uint")]
+    #[serde(
+        default,
+        deserialize_with = "deserialize_opt_uint",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub license: Option<u64>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub coco_url: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub flickr_url: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub date_captured: Option<String>,
     /// LVIS: categories confirmed absent in this image (unmatched DTs are FP).
     #[serde(default, deserialize_with = "deserialize_uint_vec")]
@@ -364,7 +378,10 @@ impl<'de> Deserialize<'de> for Extra {
 }
 
 /// A single object annotation (ground truth or detection result).
-#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+///
+/// Written with the fields it holds: an optional field that is `None` is
+/// left out, and `iscrowd` is `0` or `1`, as a COCO file spells it.
+#[derive(Debug, Clone, Default, Deserialize)]
 pub struct Annotation {
     #[serde(default, deserialize_with = "deserialize_uint")]
     pub id: u64,
@@ -407,6 +424,73 @@ pub struct Annotation {
     pub extra: Extra,
 }
 
+/// An [`Annotation`] as it is written.
+#[derive(Serialize)]
+struct AnnotationOut<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    id: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    image_id: Option<u64>,
+    category_id: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    bbox: Option<&'a [f64; 4]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    area: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    segmentation: Option<&'a Segmentation>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    iscrowd: Option<u8>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    keypoints: Option<&'a [f64]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    num_keypoints: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    obb: Option<&'a [f64; 5]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    score: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    is_group_of: Option<bool>,
+    #[serde(flatten, skip_serializing_if = "Extra::is_empty")]
+    extra: &'a Extra,
+}
+
+impl Annotation {
+    /// Writes the record with its optional fields that have a value, and
+    /// with `id`, `image_id`, and a false `iscrowd` only when asked: the
+    /// fields every record holds and the rows it came from may not. An
+    /// `iscrowd` that is true is always written.
+    pub(crate) fn serialize_keys<S: Serializer>(
+        &self,
+        id: bool,
+        image_id: bool,
+        false_iscrowd: bool,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        AnnotationOut {
+            id: id.then_some(self.id),
+            image_id: image_id.then_some(self.image_id),
+            category_id: self.category_id,
+            bbox: self.bbox.as_ref(),
+            area: self.area,
+            segmentation: self.segmentation.as_ref(),
+            iscrowd: (false_iscrowd || self.iscrowd).then_some(u8::from(self.iscrowd)),
+            keypoints: self.keypoints.as_deref(),
+            num_keypoints: self.num_keypoints,
+            obb: self.obb.as_deref(),
+            score: self.score,
+            is_group_of: self.is_group_of,
+            extra: &self.extra,
+        }
+        .serialize(serializer)
+    }
+}
+
+impl Serialize for Annotation {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.serialize_keys(true, true, true, serializer)
+    }
+}
+
 impl Annotation {
     /// The number of labeled keypoints: `num_keypoints` when the record has
     /// it, otherwise the count of `(x, y, v)` triplets in `keypoints` with
@@ -417,11 +501,17 @@ impl Annotation {
     /// that omits `num_keypoints` as ignored, and keypoint AP came out of a
     /// dataset with no scorable objects — plausible numbers, wrong ones.
     pub fn num_visible_keypoints(&self) -> u32 {
-        match (self.num_keypoints, &self.keypoints) {
-            (Some(n), _) => n,
-            (None, Some(k)) => k.chunks_exact(3).filter(|t| t[2] > 0.0).count() as u32,
-            (None, None) => 0,
-        }
+        labeled_keypoints(self.num_keypoints, self.keypoints.as_deref())
+    }
+}
+
+/// [`Annotation::num_visible_keypoints`] over the two fields it reads, for a
+/// caller that holds them as columns instead of a record.
+pub(crate) fn labeled_keypoints(num_keypoints: Option<u32>, keypoints: Option<&[f64]>) -> u32 {
+    match (num_keypoints, keypoints) {
+        (Some(n), _) => n,
+        (None, Some(k)) => k.chunks_exact(3).filter(|t| t[2] > 0.0).count() as u32,
+        (None, None) => 0,
     }
 }
 

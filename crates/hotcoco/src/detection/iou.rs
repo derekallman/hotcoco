@@ -56,27 +56,33 @@ impl SegmRles {
     /// depends on what the cache happens to hold; a miss only costs speed.
     /// Lent rather than cloned: a clone was an allocation and a copy of the
     /// run list for every detection of every cell.
+    ///
+    /// `convert` reads the ground truth's mask on a miss: [`Gts::mask`] for
+    /// the evaluation's ground truth however it is held, or
+    /// [`COCO::ann_to_rle`] for a caller holding the records.
     pub(super) fn gt_rle_or_convert<'a>(
         cache: Option<&'a Self>,
-        coco_gt: &COCO,
         id: u64,
+        convert: impl FnOnce() -> Option<Cow<'a, Rle>>,
     ) -> Option<Cow<'a, Rle>> {
         if let Some(rle) = cache.and_then(|c| c.gt.get(&id)) {
             return Some(Cow::Borrowed(rle));
         }
-        coco_gt.ann_to_rle(coco_gt.get_ann(id)?).map(Cow::Owned)
+        convert()
     }
 
-    /// Detection twin of [`gt_rle_or_convert`](Self::gt_rle_or_convert).
+    /// Detection twin of [`gt_rle_or_convert`](Self::gt_rle_or_convert):
+    /// `convert` is [`Dets::mask`], or [`COCO::ann_to_rle`] for a caller
+    /// holding the records.
     pub(super) fn dt_rle_or_convert<'a>(
         cache: Option<&'a Self>,
-        coco_dt: &COCO,
         id: u64,
+        convert: impl FnOnce() -> Option<Cow<'a, Rle>>,
     ) -> Option<Cow<'a, Rle>> {
         if let Some(rle) = cache.and_then(|c| c.dt.get(&id)) {
             return Some(Cow::Borrowed(rle));
         }
-        coco_dt.ann_to_rle(coco_dt.get_ann(id)?).map(Cow::Owned)
+        convert()
     }
 
     /// Convert exactly the annotations that [`COCOeval::compute_segm_iou_static`]
@@ -92,17 +98,19 @@ impl SegmRles {
     /// gets a correct answer on a cache miss — see
     /// [`gt_rle_or_convert`](Self::gt_rle_or_convert) — just paid for on the
     /// spot instead of upfront.
-    pub(super) fn prepare(coco_gt: &COCO, coco_dt: &COCO, gt_ids: &[u64], dt_ids: &[u64]) -> Self {
-        let convert = |coco: &COCO, ids: &[u64]| -> FxHashMap<u64, Rle> {
+    pub(super) fn prepare(gts: Gts<'_>, dets: Dets<'_>, gt_ids: &[u64], dt_ids: &[u64]) -> Self {
+        // Each side's masks however it is held: off its records, or off its
+        // columns, where an RLE they hold is copied rather than decoded
+        // again.
+        let convert = |ids: &[u64], mask: &(dyn Fn(u64) -> Option<Rle> + Sync)| {
             ids.par_iter()
                 .fork_safe()
-                .filter_map(|&id| Some((id, coco.ann_to_rle(coco.get_ann(id)?)?)))
-                .collect()
+                .filter_map(|&id| Some((id, mask(id)?)))
+                .collect::<FxHashMap<u64, Rle>>()
         };
-
         SegmRles {
-            gt: convert(coco_gt, gt_ids),
-            dt: convert(coco_dt, dt_ids),
+            gt: convert(gt_ids, &|id| gts.mask(id).map(Cow::into_owned)),
+            dt: convert(dt_ids, &|id| dets.mask(id).map(Cow::into_owned)),
         }
     }
 }
@@ -226,7 +234,6 @@ impl COCOeval {
         eval_mode: EvalMode,
         segm_rles: Option<&SegmRles>,
     ) -> Option<IouMatrix> {
-        let coco_gt = gts.records();
         let gt_anns = Self::get_anns_static(gts.index(), params, img_id, cat_id);
         let dt_anns = Self::get_anns_static(dets.index(), params, img_id, cat_id);
         let (gt_anns, dt_anns) = (&*gt_anns, &*dt_anns);
@@ -239,16 +246,21 @@ impl COCOeval {
         // what selects a kernel, and every family (detection here, tracking and
         // panoptic later) branches on the same four values. The helpers below do
         // marshaling only — reshaping annotations into the kernel's input types.
-        // Every geometry but a box is still on the records.
-        let records = || dets.records();
+        // A mask and an oriented box are still on the records, which a side
+        // held as columns builds on first read: a box run asks for neither,
+        // and keypoints are lent by a side that holds them as a column.
+        let (coco_gt, records) = (|| gts.records(), || dets.records());
         let values = match SimKind::from(params.iou_type) {
             SimKind::Mask => Self::compute_segm_iou_static(
-                coco_gt,
-                records(),
+                |id| {
+                    let flags = gts.get(id)?.flags;
+                    let rle = SegmRles::gt_rle_or_convert(segm_rles, id, || gts.mask(id))?;
+                    Some((rle, flags))
+                },
+                |id| SegmRles::dt_rle_or_convert(segm_rles, id, || dets.mask(id)),
                 dt_anns,
                 gt_anns,
                 eval_mode,
-                segm_rles,
             ),
             SimKind::Bbox => Self::compute_bbox_iou_static(
                 |id| dets.bbox(id),
@@ -257,9 +269,15 @@ impl COCOeval {
                 gt_anns,
                 eval_mode,
             ),
-            SimKind::Oks => Self::compute_oks_static(coco_gt, records(), params, dt_anns, gt_anns),
+            SimKind::Oks => Self::compute_oks_static(
+                |id| gts.pose(id),
+                |id| dets.keypoints(id),
+                params,
+                dt_anns,
+                gt_anns,
+            ),
             SimKind::Obb => {
-                Self::compute_obb_iou_static(coco_gt, records(), dt_anns, gt_anns, eval_mode)
+                Self::compute_obb_iou_static(coco_gt(), records(), dt_anns, gt_anns, eval_mode)
             }
         };
         Some(IouMatrix::new(values, gt_anns.len()))
@@ -302,24 +320,22 @@ impl COCOeval {
     /// Compute segmentation mask IoU by converting annotations to RLE and calling `sim::mask_iou`.
     ///
     /// RLEs come through [`SegmRles::dt_rle_or_convert`]/[`SegmRles::gt_rle_or_convert`],
-    /// which own the cache-or-convert policy.
-    pub(super) fn compute_segm_iou_static(
-        coco_gt: &COCO,
-        coco_dt: &COCO,
+    /// which own the cache-or-convert policy. `gt_mask` reads a ground
+    /// truth's mask and flags, and `dt_mask` a detection's mask, through
+    /// them, from each side however the caller holds it.
+    pub(super) fn compute_segm_iou_static<'a>(
+        gt_mask: impl Fn(u64) -> Option<(Cow<'a, Rle>, GtFlags)>,
+        dt_mask: impl Fn(u64) -> Option<Cow<'a, Rle>>,
         dt_ids: &[u64],
         gt_ids: &[u64],
         eval_mode: EvalMode,
-        segm_rles: Option<&SegmRles>,
     ) -> Vec<f64> {
         iou_scaffold(
             dt_ids,
             gt_ids,
             eval_mode,
-            |id| SegmRles::dt_rle_or_convert(segm_rles, coco_dt, id),
-            |id| {
-                let flags = GtFlags::of(coco_gt.get_ann(id)?);
-                Some((SegmRles::gt_rle_or_convert(segm_rles, coco_gt, id)?, flags))
-            },
+            dt_mask,
+            gt_mask,
             sim::mask_iou_flat_of,
         )
     }
@@ -348,9 +364,9 @@ impl COCOeval {
     /// distance for keypoint k, s_k is the per-keypoint sigma, and area is the GT area.
     /// Only visible GT keypoints contribute. When no GT keypoints are visible, distance
     /// is measured to the GT bounding box boundary instead.
-    pub(super) fn compute_oks_static(
-        coco_gt: &COCO,
-        coco_dt: &COCO,
+    pub(super) fn compute_oks_static<'a>(
+        gt_pose: impl Fn(u64) -> Option<crate::primitives::sim::GtPose<'a>>,
+        dt_keypoints: impl Fn(u64) -> Option<&'a [f64]>,
         params: &Params,
         dt_ids: &[u64],
         gt_ids: &[u64],
@@ -361,29 +377,16 @@ impl COCOeval {
         // an empty slice, which the kernel skips, leaving that row/column zero.
         // Only an id with no annotation record at all goes through
         // `scatter_full`'s zero-fill.
-        let (gt_cols, gt_anns): (Vec<usize>, Vec<_>) = gt_ids
+        let (gt_cols, gt): (Vec<usize>, Vec<crate::primitives::sim::GtPose<'_>>) = gt_ids
             .iter()
             .enumerate()
-            .filter_map(|(idx, &id)| Some((idx, coco_gt.get_ann(id)?)))
+            .filter_map(|(idx, &id)| Some((idx, gt_pose(id)?)))
             .unzip();
-        let (dt_rows, dt_anns): (Vec<usize>, Vec<_>) = dt_ids
+        let (dt_rows, dt_keypoints): (Vec<usize>, Vec<&[f64]>) = dt_ids
             .iter()
             .enumerate()
-            .filter_map(|(idx, &id)| Some((idx, coco_dt.get_ann(id)?)))
+            .filter_map(|(idx, &id)| Some((idx, dt_keypoints(id)?)))
             .unzip();
-
-        let gt: Vec<crate::primitives::sim::GtPose<'_>> = gt_anns
-            .iter()
-            .map(|a| crate::primitives::sim::GtPose {
-                keypoints: a.keypoints.as_deref().unwrap_or(&[]),
-                area: a.area.unwrap_or(0.0),
-                bbox: a.bbox.unwrap_or([0.0; 4]),
-            })
-            .collect();
-        let dt_keypoints: Vec<&[f64]> = dt_anns
-            .iter()
-            .map(|a| a.keypoints.as_deref().unwrap_or(&[]))
-            .collect();
 
         let valid = sim::oks_matrix_flat(&dt_keypoints, &gt, &params.kpt_oks_sigmas);
         scatter_full(valid, &dt_rows, &gt_cols, dt_ids.len(), gt_ids.len())

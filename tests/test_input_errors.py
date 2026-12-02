@@ -22,7 +22,7 @@ import hotcoco
 import numpy as np
 import pytest
 from helpers import PanopticCase
-from hotcoco import COCO, COCOeval, StreamingEval, mask, panoptic, primitives, semantic
+from hotcoco import COCO, COCOeval, Dataset, Predictions, StreamingEval, detection, mask, panoptic, primitives, semantic
 from hotcoco.tracking import TrackingEval
 
 IMAGES = [{"id": 1, "width": 100, "height": 100, "file_name": "a.jpg"}]
@@ -40,6 +40,8 @@ pytestmark = pytest.mark.filterwarnings("ignore::hotcoco.DatasetWarning")
 # reason that is not the bug this file guards against.
 NAN_TOKEN = "a file's NaN token reads as null, which a list of numbers cannot hold"
 STREAMING_CATS = "StreamingEval is built with its categories, so an unknown one is a KeyError"
+NATIVE_CATS = "DetectionEval takes its categories from the dataset, so an unknown one is a KeyError"
+NATIVE_GEOMETRY = "DetectionEval refuses a side with rows and no column for the geometry it reads"
 INF_TOKEN = "a file's Infinity token reads as null, which is a missing score; pycocotools reads it as inf"
 
 
@@ -100,6 +102,92 @@ def streamed(iou_type, gt_anns, dt_anns, *, images=IMAGES, cats=CATS, **kw):
     return load
 
 
+# The native word for each pycocotools ``iouType`` this file runs.
+GEOMETRY = {"bbox": "box", "segm": "mask"}
+
+
+def native(iou_type, gt, pred):
+    """The native path: a ``Dataset`` and ``Predictions``, each made by its
+    callable, through ``DetectionEval.compute()``. Run with no role: it
+    evaluates itself."""
+
+    def load():
+        ev = detection.DetectionEval(GEOMETRY[iou_type])
+        ev.update(gt(), pred())
+        ev.compute()
+
+    return load
+
+
+# The other side of a native mask run. `DetectionEval` reads a mask from each
+# side and never draws one from a box, so a row about one side's
+# `segmentation` gives the other side one too.
+SQUARE = [[10.0, 10.0, 30.0, 10.0, 30.0, 30.0, 10.0, 30.0]]
+
+
+def native_gt(iou_type="bbox"):
+    ann = {**GT, "segmentation": SQUARE} if iou_type == "segm" else GT
+    return Dataset.from_dict({"images": IMAGES, "annotations": [ann], "categories": CATS})
+
+
+def native_dt(iou_type="bbox"):
+    return Predictions.from_records([{**DT, "segmentation": SQUARE} if iou_type == "segm" else DT])
+
+
+# A record field and the key that holds it in a dict item of
+# ``DetectionEval.update``, the training-loop form. ``image_id`` and ``id``
+# have no key: an item is one image, by its position.
+ITEM_KEYS = {"category_id": "labels", "bbox": "boxes", "area": "area", "iscrowd": "iscrowd", "score": "scores"}
+
+
+def item(record, field, value):
+    """``record`` as a dict item, ``field`` set to ``value``, or ``None`` when
+    an item cannot hold it.
+
+    A key holds a column, so it takes what an array row takes: a number, or
+    four of them for a box (given here as the record's ``[x, y, w, h]`` and
+    passed as corners). ``MISSING`` leaves the key out."""
+    x, y, w, h = record["bbox"]
+    columns = {"labels": [record["category_id"]], "boxes": [[x, y, x + w, y + h]]}
+    for name in ("area", "iscrowd", "score"):
+        if name in record:
+            columns[ITEM_KEYS[name]] = [record[name]]
+    if field not in ITEM_KEYS:
+        return None
+    if value is MISSING:
+        del columns[ITEM_KEYS[field]]
+    elif field == "bbox" and numbers(value):
+        columns["boxes"] = [
+            [value[0], value[1], value[0] + value[2], value[1] + value[3]] if len(value) == 4 else value
+        ]
+    elif field != "bbox" and is_number(value):
+        columns[ITEM_KEYS[field]] = [value]
+    else:
+        return None
+    return columns
+
+
+def native_items(gt, pred):
+    """The native path's list form: one image, as two dicts of columns."""
+
+    def load():
+        ev = detection.DetectionEval("box")
+        ev.update([gt], [pred])
+        ev.compute()
+
+    return load
+
+
+def skipped(skip):
+    """A file's limit is the native file path's too: ``json`` skips both."""
+    return set(skip) | ({"native json"} if "json" in skip else set())
+
+
+def role_of(path, role):
+    """A native path evaluates itself; every other path is a loaded ``COCO``."""
+    return None if path.startswith("native") else role
+
+
 def edited(coco, field, value):
     """pycocotools' edit-in-place path: ``with_field``'s rule applied to the
     first annotation of ``coco.dataset`` — ``MISSING`` deletes, anything else
@@ -118,6 +206,9 @@ def numbers(value):
     """Whether ``value`` is a list of numbers, which an array row can hold."""
     return isinstance(value, list) and all(is_number(v) for v in value)
 
+
+ITEM_GT = {"labels": [1], "boxes": [[10, 10, 30, 30]], "area": [400], "iscrowd": [0]}
+ITEM_DT = {"labels": [1], "boxes": [[10, 10, 30, 30]], "scores": [0.9]}
 
 # ------------------------------------------------------------ ground truth
 
@@ -139,10 +230,15 @@ def gt_outcomes(tmp_path, field, value, skip=()):
         "edited dict": lambda: edited(COCO({"images": IMAGES, "annotations": [GT], "categories": CATS}), field, value),
         "streaming": streamed(iou_type, [ann], [DT]),
     }
+    native_pred = lambda: native_dt(iou_type)  # noqa: E731
+    paths["native dict"] = native(iou_type, lambda: Dataset.from_dict(dataset), native_pred)
     if value is not MISSING:
         path = tmp_path / "gt.json"
         path.write_text(json.dumps(dataset))
         paths["json"] = lambda: COCO(str(path))
+        paths["native json"] = native(iou_type, lambda: Dataset.load(path), native_pred)
+    if (truth := item(GT, field, value)) is not None:
+        paths["native items"] = native_items(truth, ITEM_DT)
     columns = {"image_ids": [1], "category_ids": [1], "boxes": [[10, 10, 20, 20]]}
     if field == "segmentation":
         columns.update(area=[400], segmentation=[value])
@@ -154,7 +250,8 @@ def gt_outcomes(tmp_path, field, value, skip=()):
         columns = None
     if columns is not None:
         paths["arrays"] = lambda: COCO.from_arrays(IMAGES, CATS, **columns)
-    return {name: outcome(load, "gt", iou_type) for name, load in paths.items() if name not in skip}
+    skip = skipped(skip)
+    return {name: outcome(load, role_of(name, "gt"), iou_type) for name, load in paths.items() if name not in skip}
 
 
 ID_CASES = [
@@ -179,7 +276,13 @@ GT_CASES = [
     ("image_id missing", "image_id", MISSING, "reject", {}),
     ("category_id missing", "category_id", MISSING, "reject", {}),
     ("id missing", "id", MISSING, "accept", {}),
-    ("category_id unknown", "category_id", 99, "accept", {"streaming": STREAMING_CATS}),
+    (
+        "category_id unknown",
+        "category_id",
+        99,
+        "accept",
+        {"streaming": STREAMING_CATS, "native dict": NATIVE_CATS, "native json": NATIVE_CATS},
+    ),
     ("bbox of 3", "bbox", [10, 10, 20], "reject", {}),
     ("bbox of 5", "bbox", [10, 10, 20, 20, 5], "reject", {}),
     ("bbox holding a str", "bbox", ["a", 10, 20, 20], "reject", {}),
@@ -187,7 +290,7 @@ GT_CASES = [
     ("bbox holding a bool", "bbox", [True, 10, 20, 20], "reject", {}),
     ("bbox holding NaN", "bbox", [10, 10, math.nan, 20], None, {"json": NAN_TOKEN}),
     ("bbox='x'", "bbox", "x", "reject", {}),
-    ("bbox None", "bbox", None, "accept", {}),
+    ("bbox None", "bbox", None, "accept", {"native dict": NATIVE_GEOMETRY, "native json": NATIVE_GEOMETRY}),
     ("area='x'", "area", "x", "reject", {}),
     ("area=True", "area", True, "reject", {}),
     ("iscrowd=1.5", "iscrowd", 1.5, "reject", {}),
@@ -215,6 +318,8 @@ def dt_outcomes(tmp_path, field, value, skip=()):
         "edited dict": lambda: edited(gt.load_res([DT]), field, value),
         "json": lambda: gt.load_res(str(path)),
         "streaming list": streamed(iou_type, [GT], [det]),
+        "native list": native(iou_type, lambda: native_gt(iou_type), lambda: Predictions.from_records([det])),
+        "native json": native(iou_type, lambda: native_gt(iou_type), lambda: Predictions.load(path)),
     }
     # [image_id, x, y, w, h, score, category_id]: a row holds numbers only, and
     # a box of four.
@@ -228,7 +333,18 @@ def dt_outcomes(tmp_path, field, value, skip=()):
         array = np.array([[row["image_id"], *row["bbox"], row["score"], row["category_id"]]], dtype=np.float64)
         paths["array"] = lambda: gt.load_res(array, **seg)
         paths["streaming array"] = streamed(iou_type, [GT], array, **seg)
-    return {name: outcome(load, "dt", iou_type) for name, load in paths.items() if name not in skip}
+        if not seg:
+            columns = {
+                "image_ids": [row["image_id"]],
+                "xywh": [row["bbox"]],
+                "scores": [row["score"]],
+                "labels": [row["category_id"]],
+            }
+            paths["native arrays"] = native(iou_type, native_gt, lambda: Predictions(**columns))
+    if (output := item(DT, field, value)) is not None:
+        paths["native items"] = native_items(ITEM_GT, output)
+    skip = skipped(skip)
+    return {name: outcome(load, role_of(name, "dt"), iou_type) for name, load in paths.items() if name not in skip}
 
 
 DT_CASES = [
@@ -246,7 +362,13 @@ DT_CASES = [
         "category_id",
         99,
         "accept",
-        {"streaming list": STREAMING_CATS, "streaming array": STREAMING_CATS},
+        {
+            "streaming list": STREAMING_CATS,
+            "streaming array": STREAMING_CATS,
+            "native list": NATIVE_CATS,
+            "native json": NATIVE_CATS,
+            "native arrays": NATIVE_CATS,
+        },
     ),
     ("score=NaN", "score", math.nan, "reject", {}),
     ("score=inf", "score", math.inf, "accept", {"json": INF_TOKEN}),
@@ -297,6 +419,35 @@ def test_ground_truth_segmentation(tmp_path, value, expect, skip):
 @pytest.mark.parametrize("value, expect, skip", [c[1:] for c in SEG_CASES], ids=[c[0] for c in SEG_CASES])
 def test_detection_segmentation(tmp_path, value, expect, skip):
     assert_agree(dt_outcomes(tmp_path, "segmentation", value, skip=skip), expect)
+
+
+# The masks `Masks` itself refuses. A record list or a file that holds one
+# loads all the same, on the native paths as on the others.
+UNREADABLE_MASKS = ["rle counts garbage", "polygon holding NaN"]
+UNREADABLE_MASK_CASES = [(name, value) for name, value, _, _ in SEG_CASES if name in UNREADABLE_MASKS]
+
+
+@pytest.mark.filterwarnings("error::hotcoco.DatasetWarning")
+@pytest.mark.parametrize("value", [c[1] for c in UNREADABLE_MASK_CASES], ids=[c[0] for c in UNREADABLE_MASK_CASES])
+def test_a_mask_the_native_loaders_cannot_read_is_one_warning_naming_it(value):
+    """The rows above have the native paths agree with the rest: the record
+    loads. What the native loaders add is one ``DatasetWarning`` that names the
+    record, where the door check itself, ``Masks``, still raises."""
+    assert len(UNREADABLE_MASK_CASES) == len(UNREADABLE_MASKS)
+    said = r"1 segmentation\(s\) could not be read as a mask \(first: annotation 0 \(id {}, image_id 1\): "
+    with pytest.warns(hotcoco.DatasetWarning, match=said.format(1)) as caught:
+        Dataset.from_dict(
+            {"images": IMAGES, "annotations": [with_field(GT, "segmentation", value)], "categories": CATS}
+        )
+    assert len(caught) == 1
+    with pytest.warns(hotcoco.DatasetWarning, match=said.format(0)) as caught:
+        Predictions.from_records([with_field(DT, "segmentation", value)])
+    assert len(caught) == 1
+    with pytest.raises(ValueError, match=r"rles\[0\]|mask 0"):
+        if isinstance(value, dict):
+            hotcoco.Masks.from_rle([value])
+        else:
+            hotcoco.Masks.from_polygons([value], height=100, width=100)
 
 
 # ---------------------------------------------------- images and categories
@@ -1042,3 +1193,73 @@ def test_confusion_matrix_checks_scores_as_evaluate_does(score):
     dt.dataset = {"images": IMAGES, "annotations": [{**with_field(DT, "score", score), "id": 1}], "categories": CATS}
     with pytest.raises(ValueError, match="score"):
         COCOeval(gt, dt, "bbox").confusion_matrix()
+
+
+# ------------------------------------------- the column a native run reads
+
+BOX_XYXY = [[10, 10, 30, 30]]
+PIXELS = np.ones((1, 100, 100), dtype=bool)
+
+
+def missing_geometry_paths(tmp_path, geometry, side):
+    """Every native way to give ``side`` rows without the column a ``geometry``
+    run reads, the other side whole: the two types, dicts, a records list, a
+    file, arrays, and a ``Dataset``."""
+    column = {"box": "bbox", "mask": "segmentation"}[geometry]
+    has = {"box": {"xyxy": BOX_XYXY}, "mask": {"masks": PIXELS}}[geometry]
+    key = {"box": {"boxes": BOX_XYXY}, "mask": {"masks": PIXELS}}[geometry]
+    # What the other geometry reads is there, so nothing else is missing: a
+    # box is not a mask, and a mask is not a box.
+    other = {"box": {"masks": PIXELS}, "mask": {"xyxy": BOX_XYXY}}[geometry]
+    other_key = {"box": {"masks": PIXELS}, "mask": {"boxes": BOX_XYXY}}[geometry]
+    whole_gt = {**GT, "segmentation": SQUARE}
+    whole_dt = {**DT, "segmentation": SQUARE}
+    bare_gt = {k: v for k, v in whole_gt.items() if k != column}
+    bare_dt = {k: v for k, v in whole_dt.items() if k != column}
+
+    def run(gt, pred):
+        def load():
+            ev = detection.DetectionEval(geometry)
+            ev.update(gt(), pred())
+            ev.compute()
+
+        return load
+
+    def dataset(ann):
+        return lambda: Dataset.from_dict({"images": IMAGES, "annotations": [ann], "categories": CATS})
+
+    def lists(truth, output):
+        return run(lambda: [truth], lambda: [output])
+
+    types_gt = hotcoco.Annotations(labels=[1], **has)
+    types_dt = Predictions(labels=[1], scores=[0.9], **has)
+    dict_gt, dict_dt = {"labels": [1], **key}, {"labels": [1], "scores": [0.9], **key}
+    if side == "gt":
+        path = tmp_path / "gt.json"
+        path.write_text(json.dumps({"images": IMAGES, "annotations": [bare_gt], "categories": CATS}))
+        pred = lambda: Predictions.from_records([whole_dt])  # noqa: E731
+        return {
+            "native dict": run(dataset(bare_gt), pred),
+            "native json": run(lambda: Dataset.load(path), pred),
+            "native items": lists({"labels": [1], **other_key}, dict_dt),
+            "native types": lists(hotcoco.Annotations(labels=[1], **other), types_dt),
+        }
+    path = tmp_path / "dt.json"
+    path.write_text(json.dumps([bare_dt]))
+    return {
+        "native list": run(dataset(whole_gt), lambda: Predictions.from_records([bare_dt])),
+        "native json": run(dataset(whole_gt), lambda: Predictions.load(path)),
+        "native arrays": run(dataset(whole_gt), lambda: Predictions(labels=[1], scores=[0.9], image_ids=[1], **other)),
+        "native items": lists(dict_gt, {"labels": [1], "scores": [0.9], **other_key}),
+        "native types": lists(types_gt, Predictions(labels=[1], scores=[0.9], **other)),
+    }
+
+
+@pytest.mark.parametrize("side", ["gt", "dt"])
+@pytest.mark.parametrize("geometry", ["box", "mask"])
+def test_a_native_run_without_the_column_it_reads(tmp_path, geometry, side):
+    """``COCOeval`` scores a box result in a mask run by drawing the box, as
+    pycocotools does. The native evaluator refuses, on every path, the side
+    that has rows and not the column its geometry reads."""
+    outcomes = {name: outcome(load, None) for name, load in missing_geometry_paths(tmp_path, geometry, side).items()}
+    assert_agree(outcomes, "reject")

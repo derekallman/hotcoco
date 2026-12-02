@@ -49,13 +49,30 @@ flags each protocol reads, boxes). A table is filled once, from annotation
 records or straight from an array, and is never edited: a changed dataset gets
 a new table.
 
+Ground truth can reach the matcher from columns as well as from records,
+mirroring the detections side. `GroundTruthColumns` in `coco.rs` holds a
+ground truth that arrived as columns (a `data::Dataset`), and `GtHandle` in
+`detection/dets.rs` is the evaluator's owned ground truth: either a `COCO`
+with the table filled from it, or those columns, whose table and index are
+built on first use. The records are built lazily too: `GtHandle::coco()`
+builds the indexed `COCO` the first time something needs a record, and a run
+that reads only the table never pays for it. Both are kept once built, so a
+second evaluation of the same ground truth builds neither.
+
 - The matcher and box IoU reach annotations only through `detection/dets.rs`
   (`Dets`, `Gts`). Do not add a `get_ann` call to `matching.rs`.
 - A field the matcher needs goes in a table, filled in `table.rs`, where the
   rule for reading it off a record lives once (`GtFlags::of`).
 - Masks, keypoints, and oriented boxes are read from records, and stay
   there: a mask cannot be copied into a column cheaply, and a keypoint row is
-  about 400 bytes. TIDE, the confusion matrix, and diagnostics read records
+  about 400 bytes. The exceptions are a columns-backed ground truth's
+  keypoints and masks, which already sit in the dataset's own columns: OKS
+  borrows the keypoints (`Gts::pose`), and the mask IoU reads each mask
+  through `Gts::mask`, an RLE the column holds borrowed and polygons
+  rasterized on the image's canvas, with no copy and no mask table. A row
+  whose record would not hold the column's mask (none, unreadable, or kept as
+  given) is read through `coco::rle_on_canvas`, the rule `ann_to_rle` uses,
+  so the two cannot drift. TIDE, the confusion matrix, and diagnostics read records
   too; they need each detection's image and category, which a table leaves to
   the index.
 - A table filled from records gets its box column at `evaluate()`, and only for

@@ -33,11 +33,12 @@ pub enum Error {
     UnknownAnnIds(Vec<u64>),
 
     /// Category ids in a batch handed to
-    /// [`StreamingEval::update`](crate::StreamingEval::update) that the
-    /// evaluator was not constructed with. Its own variant for the same
+    /// [`StreamingEval::update`](crate::StreamingEval::update) or
+    /// [`DetectionEval::update`](crate::DetectionEval::update) that the
+    /// evaluator's fixed categories do not have. Its own variant for the same
     /// reason as `UnknownAnnIds`.
     #[error(
-        "category id(s) {0:?} are not in this StreamingEval's categories; pass every \
+        "category id(s) {0:?} are not in the evaluator's categories; pass every \
          category the run will see to `categories`"
     )]
     UnknownCategoryIds(Vec<u64>),

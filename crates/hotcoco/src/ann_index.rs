@@ -357,25 +357,37 @@ pub(crate) struct Duplicates {
 
 impl IdIndex {
     pub(crate) fn build(anns: &[Annotation]) -> (Self, Option<Duplicates>) {
+        Self::from_ids(anns.len(), |i| anns[i].id)
+    }
+
+    /// The lookup of `n` annotations, annotation `i` with the id `id(i)`:
+    /// what [`build`](Self::build) reads off the records, for a caller that
+    /// holds the ids without them. One builder, so the two cannot resolve an
+    /// id differently.
+    pub(crate) fn from_ids(
+        n: usize,
+        id: impl Fn(usize) -> u64 + Sync,
+    ) -> (Self, Option<Duplicates>) {
         // `load_res` numbers its results `1..=N`, so a results set is
-        // usually dense; the check reads every record once, in parallel
-        // past the shared threshold.
-        let dense_at = |(i, ann): (usize, &Annotation)| ann.id == i as u64 + 1;
-        let dense = if worth_parallel(anns.len()) {
-            anns.par_iter().fork_safe().enumerate().all(dense_at)
+        // usually dense; the check reads every id once, in parallel past
+        // the shared threshold.
+        let dense_at = |i: usize| id(i) == i as u64 + 1;
+        let dense = if worth_parallel(n) {
+            (0..n).into_par_iter().fork_safe().all(dense_at)
         } else {
-            anns.iter().enumerate().all(dense_at)
+            (0..n).all(dense_at)
         };
         if dense {
-            return (IdIndex::Dense { len: anns.len() }, None);
+            return (IdIndex::Dense { len: n }, None);
         }
-        let mut map = FxHashMap::with_capacity_and_hasher(anns.len(), rustc_hash::FxBuildHasher);
+        let mut map = FxHashMap::with_capacity_and_hasher(n, rustc_hash::FxBuildHasher);
         let mut dups: Option<Duplicates> = None;
-        for (i, ann) in anns.iter().enumerate() {
-            if map.insert(ann.id, i).is_some() {
+        for i in 0..n {
+            let id = id(i);
+            if map.insert(id, i).is_some() {
                 dups.get_or_insert(Duplicates {
                     count: 0,
-                    first: ann.id,
+                    first: id,
                 })
                 .count += 1;
             }

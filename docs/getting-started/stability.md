@@ -12,10 +12,22 @@ deliberate allowance, described below, for results that were silently wrong.
 | Shims | The pycocotools and lvis-api surface — `COCO`, `COCOeval`, `Params`, `mask`, `LVISeval`, `LVISResults`, `init_as_pycocotools()`, `init_as_lvis()` — and panopticapi's `pq_compute` | Permanent. A shim copies its reference's answers, defaults, and output; where the reference crashes or returns garbage, it raises hotcoco's error instead |
 | Extras on the shims | hotcoco's own methods on `COCOeval` and the 1.4 readers on the family evaluators: `results()`, `report()`, `summary_lines()`, `stats`, `tide_errors()`, and the like | Working through 1.5, a deprecation warning from 1.6, removed at 2.0. Their replacements are on the native API |
 
+The [data model](../api/data.md) — `Dataset`, `Annotations`, `Predictions`,
+`Image`, `Masks`, `Classes`, and `Class` — and
+[`detection.DetectionEval`](../api/detection.md), new in 1.6, are a preview of
+the native API that 2.0 is built on. Their names, arguments, and return shapes
+might change in a minor release before 2.0, and the changelog says so when
+they do. `COCO` and `COCOeval` are unchanged and remain the stable way to
+evaluate detection.
+
 [`hotcoco.primitives`](../api/primitives.md) and
 [`hotcoco.metrics`](../api/metrics.md) are provisional: public so you can build
 on them, and free to grow, but their signatures freeze only once the metric
 families have exercised them.
+
+The [dataset browser](../guide/browse.md) — `coco explore` and
+`COCO.browse()` — is experimental: its options, its layout, and what it shows
+might change in any release.
 
 ## What a minor release may change
 

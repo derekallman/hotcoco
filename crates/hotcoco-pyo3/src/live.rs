@@ -306,14 +306,71 @@ impl LiveDataset {
 /// The dataset as the dict `COCO.dataset` returns: `images`, `annotations`,
 /// and `categories`, each a list of plain dicts.
 pub(crate) fn dataset_to_py(py: Python<'_>, ds: &hotcoco_core::Dataset) -> PyResult<Py<PyDict>> {
-    let dict = PyDict::new(py);
-    let images = PyList::new(
+    dataset_dict(py, ds, image_to_py, category_to_py)
+}
+
+/// The dataset as the records it holds, key for key what `save` writes: an
+/// image or category read without a key has none. What the native
+/// `Dataset.to_dict` returns.
+pub(crate) fn dataset_records_to_py(
+    py: Python<'_>,
+    dataset: &hotcoco_core::data::Dataset,
+) -> PyResult<Py<PyDict>> {
+    let images = dataset
+        .images()
+        .iter()
+        .map(|i| crate::convert::image_record_to_py(py, i))
+        .collect::<PyResult<Vec<_>>>()?;
+    let dict = records_dict(
         py,
-        ds.images
-            .iter()
-            .map(|i| image_to_py(py, i))
-            .collect::<PyResult<Vec<_>>>()?,
+        &dataset.to_records(),
+        images,
+        crate::convert::category_record_to_py,
     )?;
+    if let Some(info) = dataset.info_record() {
+        dict.set_item("info", crate::convert::json_to_py(py, &info)?)?;
+    }
+    let licenses = dataset.license_records();
+    if !licenses.is_empty() {
+        let licenses = serde_json::Value::Array(licenses);
+        dict.set_item("licenses", crate::convert::json_to_py(py, &licenses)?)?;
+    }
+    Ok(dict.unbind())
+}
+
+fn dataset_dict(
+    py: Python<'_>,
+    ds: &hotcoco_core::Dataset,
+    image: impl Fn(Python<'_>, &hotcoco_core::Image) -> PyResult<Py<PyAny>>,
+    category: impl Fn(Python<'_>, &hotcoco_core::Category) -> PyResult<Py<PyAny>>,
+) -> PyResult<Py<PyDict>> {
+    let images = ds
+        .images
+        .iter()
+        .map(|i| image(py, i))
+        .collect::<PyResult<Vec<_>>>()?;
+    let dict = records_dict(py, ds, images, category)?;
+    // As pycocotools' dict has them when the file does. Left out when the
+    // dataset has none, so a dataset built from records stays three keys.
+    if let Some(info) = &ds.info {
+        dict.set_item("info", crate::convert::block_to_py(py, info)?)?;
+    }
+    if !ds.licenses.is_empty() {
+        dict.set_item("licenses", crate::convert::block_to_py(py, &ds.licenses)?)?;
+    }
+    Ok(dict.unbind())
+}
+
+/// The three record lists of a dataset as a dict: `images` as given, one
+/// dict per image of `ds`, and the annotations and categories of `ds`.
+fn records_dict<'py>(
+    py: Python<'py>,
+    ds: &hotcoco_core::Dataset,
+    images: Vec<Py<PyAny>>,
+    category: impl Fn(Python<'_>, &hotcoco_core::Category) -> PyResult<Py<PyAny>>,
+) -> PyResult<Bound<'py, PyDict>> {
+    let dict = PyDict::new(py);
+    let images = PyList::new(py, images)?;
     let annotations = PyList::new(
         py,
         ds.annotations
@@ -325,19 +382,11 @@ pub(crate) fn dataset_to_py(py: Python<'_>, ds: &hotcoco_core::Dataset) -> PyRes
         py,
         ds.categories
             .iter()
-            .map(|c| category_to_py(py, c))
+            .map(|c| category(py, c))
             .collect::<PyResult<Vec<_>>>()?,
     )?;
     dict.set_item("images", images)?;
     dict.set_item("annotations", annotations)?;
     dict.set_item("categories", categories)?;
-    // As pycocotools' dict has them when the file does. Left out when the
-    // dataset has none, so a dataset built from records stays three keys.
-    if let Some(info) = &ds.info {
-        dict.set_item("info", crate::convert::block_to_py(py, info)?)?;
-    }
-    if !ds.licenses.is_empty() {
-        dict.set_item("licenses", crate::convert::block_to_py(py, &ds.licenses)?)?;
-    }
-    Ok(dict.unbind())
+    Ok(dict)
 }

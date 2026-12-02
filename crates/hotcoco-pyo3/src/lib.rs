@@ -9,9 +9,11 @@ use pyo3::types::{PyBytes, PyDict, PyList, PyString, PyTuple, PyType};
 use hotcoco_core::Annotation;
 
 mod convert;
+mod data;
 mod live;
 mod mask;
 mod metrics;
+mod native;
 mod panoptic;
 mod primitives;
 mod report;
@@ -123,7 +125,7 @@ pub(crate) fn warn<W: pyo3::PyTypeInfo>(py: Python<'_>, msg: &str) -> PyResult<(
 /// as Python warnings, where the user data came in: a constructor, the
 /// ``dataset`` setter, ``load_res``, ``from_arrays``, ``merge``, a converter.
 /// The library only records them.
-fn warn_on_load(py: Python<'_>, warnings: &[String]) -> PyResult<()> {
+pub(crate) fn warn_on_load(py: Python<'_>, warnings: &[String]) -> PyResult<()> {
     for w in warnings {
         warn::<DatasetWarning>(py, w)?;
     }
@@ -2201,7 +2203,7 @@ fn read_only_array<'py>(
     Ok(array)
 }
 
-fn parse_iou_type(s: &str) -> PyResult<hotcoco_core::IouType> {
+pub(crate) fn parse_iou_type(s: &str) -> PyResult<hotcoco_core::IouType> {
     s.parse::<hotcoco_core::IouType>()
         .map_err(pyo3::exceptions::PyValueError::new_err)
 }
@@ -4230,6 +4232,14 @@ fn hotcoco(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyParams>()?;
     m.add_class::<PyHierarchy>()?;
     m.add_class::<report::PyReport>()?;
+    m.add_class::<data::PyMasks>()?;
+    m.add_class::<data::PyClass_>()?;
+    m.add_class::<data::PyClasses>()?;
+    m.add_class::<data::PyAnnotations>()?;
+    m.add_class::<data::PyPredictions>()?;
+    m.add_class::<data::PyImage>()?;
+    m.add_class::<data::PyDataset>()?;
+    m.add_class::<native::PyDetectionEval>()?;
     m.add_function(wrap_pyfunction!(init_as_pycocotools, m)?)?;
     m.add_function(wrap_pyfunction!(init_as_lvis, m)?)?;
     m.add_function(wrap_pyfunction!(compare, m)?)?;

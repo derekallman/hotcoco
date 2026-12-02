@@ -14,6 +14,7 @@ use rustc_hash::{FxBuildHasher, FxHashMap};
 use crate::ann_index::{AnnIndex, Duplicates, IdIndex};
 use crate::error::Error;
 use crate::mask;
+use crate::predictions::BoxDetections;
 use crate::primitives::greedy::descending_score_key;
 use crate::primitives::sim::worth_parallel;
 use crate::types::{Annotation, Category, Dataset, Image, Rle, Segmentation, bbox_within_image};
@@ -120,6 +121,87 @@ fn fraction(name: &str, value: f64) -> crate::error::Result<()> {
     Err(Error::InvalidInput(format!(
         "{name} must be between 0 and 1, got {value}"
     )))
+}
+
+/// The image ids of each part of a split.
+pub(crate) struct SplitIds {
+    pub(crate) train: Vec<u64>,
+    pub(crate) val: Vec<u64>,
+    pub(crate) test: Option<Vec<u64>>,
+}
+
+/// Which images go to which part of a split: the one rule behind
+/// [`COCO::split`] and [`data::Dataset::split`](crate::data::Dataset::split).
+/// `img_ids` is every image's id, in file order; a part holds the images
+/// whose id it lists.
+pub(crate) fn split_image_ids(
+    mut img_ids: Vec<u64>,
+    val_frac: f64,
+    test_frac: Option<f64>,
+    seed: u64,
+) -> crate::error::Result<SplitIds> {
+    use rand::SeedableRng;
+    use rand::seq::SliceRandom;
+
+    fraction("val_frac", val_frac)?;
+    if let Some(test_frac) = test_frac {
+        fraction("test_frac", test_frac)?;
+        if val_frac + test_frac > 1.0 {
+            return Err(Error::InvalidInput(format!(
+                "val_frac + test_frac must be at most 1, got {val_frac} + {test_frac}"
+            )));
+        }
+    }
+
+    let mut rng = rand::rngs::SmallRng::seed_from_u64(seed);
+    img_ids.shuffle(&mut rng);
+
+    let n = img_ids.len();
+    let n_val = ((n as f64 * val_frac).round() as usize).min(n);
+    let n_test = test_frac.map_or(0, |f| {
+        ((n as f64 * f).round() as usize).min(n.saturating_sub(n_val))
+    });
+    let n_train = n.saturating_sub(n_val + n_test);
+
+    let test = test_frac.map(|_| img_ids[n_train + n_val..].to_vec());
+    let val = img_ids[n_train..n_train + n_val].to_vec();
+    img_ids.truncate(n_train);
+    Ok(SplitIds {
+        train: img_ids,
+        val,
+        test,
+    })
+}
+
+/// Which images a sample holds: the one rule behind [`COCO::sample`] and
+/// [`data::Dataset::sample`](crate::data::Dataset::sample). `img_ids` is
+/// every image's id, in file order.
+pub(crate) fn sample_image_ids(
+    mut img_ids: Vec<u64>,
+    n: Option<usize>,
+    frac: Option<f64>,
+    seed: u64,
+) -> crate::error::Result<Vec<u64>> {
+    use rand::SeedableRng;
+    use rand::seq::SliceRandom;
+
+    if let Some(frac) = frac {
+        fraction("frac", frac)?;
+    }
+
+    let total = img_ids.len();
+    let count = match (n, frac) {
+        (Some(n), _) => n.min(total),
+        // Truncated, past the float error in the product: `0.29 * 100` is
+        // 28.999…, which is 29 images, not 28.
+        (None, Some(f)) => ((total as f64 * f + 1e-9) as usize).min(total),
+        (None, None) => total,
+    };
+
+    let mut rng = rand::rngs::SmallRng::seed_from_u64(seed);
+    img_ids.shuffle(&mut rng);
+    img_ids.truncate(count);
+    Ok(img_ids)
 }
 
 /// Ground-truth annotations as columns, for [`COCO::from_arrays`]: parallel,
@@ -253,15 +335,148 @@ type Checked = ([Option<usize>; 3], (usize, usize));
 /// Why `load_res` rejects a NaN score, from a file and a list alike.
 /// The error for annotation `i` carrying a NaN score; `context` is the caller's
 /// prefix (`"load_res(): "`), empty for the evaluator.
-fn nan_score_error(context: &str, i: usize, id: u64, image_id: u64) -> Error {
+pub(crate) fn nan_score_error(context: &str, i: usize, id: u64, image_id: u64) -> Error {
     Error::InvalidInput(format!(
         "{context}annotation {i} (id {id}, image_id {image_id}) has a NaN score. {NAN_SCORE_WHY}"
     ))
 }
 
-const NAN_SCORE_WHY: &str = "Scores order the detection ranking, and NaN makes that order \
+pub(crate) const NAN_SCORE_WHY: &str = "Scores order the detection ranking, and NaN makes that order \
      undefined — every metric downstream would be meaningless. Filter or repair these \
      detections before evaluating.";
+
+/// [`COCO::check_scores`] over `anns`: every one has a score, and none is
+/// NaN.
+pub(crate) fn check_scores(anns: &[Annotation]) -> crate::error::Result<()> {
+    // Every `evaluate()` runs this over the whole results set, which at
+    // validation scale is a walk over a million records: in parallel past
+    // the shared threshold, still naming the first offender.
+    let unrankable = |ann: &Annotation| ann.score.is_none_or(f64::is_nan);
+    let first = if worth_parallel(anns.len()) {
+        anns.par_iter().fork_safe().position_first(unrankable)
+    } else {
+        anns.iter().position(unrankable)
+    };
+    match first {
+        Some(i) if anns[i].score.is_none() => Err(Error::InvalidInput(format!(
+            "annotation {i} (id {}, image_id {}) has no score. Detections are ranked \
+             by score, so each needs one: a null, or an Infinity token in a JSON \
+             file, reads as none.",
+            anns[i].id, anns[i].image_id
+        ))),
+        Some(i) => Err(nan_score_error("", i, anns[i].id, anns[i].image_id)),
+        None => Ok(()),
+    }
+}
+
+/// Give every category of `categories` without a `name` its
+/// [`placeholder_cat_name`](COCO::placeholder_cat_name); returns how many.
+/// What indexing a [`COCO`] does to its categories.
+pub(crate) fn name_unnamed(categories: &mut [Category]) -> usize {
+    let mut unnamed = 0;
+    for cat in categories {
+        if cat.name.is_empty() {
+            cat.name = COCO::placeholder_cat_name(cat.id);
+            unnamed += 1;
+        }
+    }
+    unnamed
+}
+
+/// [`COCO::check_results`] against a ground truth read through lookups:
+/// `size_of` gives an image id's `(width, height)`, or `None` for an image
+/// the ground truth lacks; `has_cats` says whether it has any category, and
+/// `has_cat` whether it has one. A ground truth held as columns answers them
+/// without its records, so results checked against either raise and warn
+/// alike.
+fn check_results_against<'a>(
+    size_of: impl Fn(u64) -> Option<(u32, u32)> + Sync,
+    has_cats: bool,
+    has_cat: impl Fn(u64) -> bool + Sync,
+    n: usize,
+    census: bool,
+    at: impl Fn(usize) -> ResultFields<'a> + Sync,
+) -> crate::error::Result<Vec<String>> {
+    // Results usually come image by image, so the image is looked up
+    // again only when it changes: `memo` holds the last one.
+    let check = |memo: &mut Option<(u64, Option<(u32, u32)>)>, i: usize| {
+        let ann = at(i);
+        let img = match *memo {
+            Some((id, img)) if id == ann.image_id => img,
+            _ => {
+                let img = size_of(ann.image_id);
+                *memo = Some((ann.image_id, img));
+                img
+            }
+        };
+        let firsts = [
+            ann.score.is_some_and(f64::is_nan).then_some(i),
+            img.is_none().then_some(i),
+            (has_cats && !has_cat(ann.category_id)).then_some(i),
+        ];
+        let reading = match (census, ann.bbox, img) {
+            (true, Some(b), Some((width, height))) => reads_as_corner_pair(b, width, height),
+            _ => None,
+        };
+        (firsts, reading.map_or((0, 0), |r| (1, usize::from(r))))
+    };
+    let combine = |(a, (n, m)): Checked, (b, (n2, m2)): Checked| {
+        let firsts = std::array::from_fn(|j| match (a[j], b[j]) {
+            (Some(x), Some(y)) => Some(x.min(y)),
+            (x, y) => x.or(y),
+        });
+        (firsts, (n + n2, m + m2))
+    };
+    let none: Checked = ([None; 3], (0, 0));
+    let ([first_nan, first_img, first_cat], (n, m)) = if worth_parallel(n) {
+        (0..n)
+            .into_par_iter()
+            .fork_safe()
+            .fold(
+                || (none, None),
+                |(acc, mut memo), i| {
+                    let checked = check(&mut memo, i);
+                    (combine(acc, checked), memo)
+                },
+            )
+            .map(|(acc, _)| acc)
+            .reduce(|| none, combine)
+    } else {
+        let mut memo = None;
+        (0..n).fold(none, |acc, i| combine(acc, check(&mut memo, i)))
+    };
+    if let Some(i) = first_nan {
+        let ann = at(i);
+        return Err(nan_score_error("load_res(): ", i, ann.id, ann.image_id));
+    }
+    let mut warnings = Vec::new();
+    if 2 * m > n {
+        warnings.push(format!(
+                "load_res() warning — {m} of {n} detection boxes run past their image \
+                 when read as [x, y, width, height] and fit it when read as \
+                 [x1, y1, x2, y2]. COCO boxes are [x, y, width, height]; corner-pair \
+                 boxes evaluate to plausible but wrong numbers. If yours are corner \
+                 pairs, convert them before evaluating: \
+                 https://derekallman.github.io/hotcoco/getting-started/troubleshooting/#bbox-format-x1-y1-x2-y2-vs-x-y-w-h"
+            ));
+    }
+    if let Some(i) = first_img {
+        warnings.push(format!(
+            "load_res() warning — found annotation with image_id {} not in the \
+                 GT dataset. These DTs will never match. Check your results file matches the \
+                 correct GT split.",
+            at(i).image_id
+        ));
+    }
+    if let Some(i) = first_cat {
+        warnings.push(format!(
+            "load_res() warning — found annotation with category_id {} not \
+                 in the GT dataset. These DTs will never match.",
+            at(i).category_id
+        ));
+    }
+    Ok(warnings)
+}
 
 impl COCO {
     /// Load a COCO annotation JSON file and build indices.
@@ -292,7 +507,7 @@ impl COCO {
     }
 
     /// Record a non-fatal problem for [`load_warnings`](Self::load_warnings).
-    fn warn(&mut self, msg: String) {
+    pub(crate) fn warn(&mut self, msg: String) {
         self.warnings.push(msg);
     }
 
@@ -721,14 +936,7 @@ impl COCO {
     /// Part of every index rebuild, so an indexed dataset never carries an
     /// empty name. Idempotent: zero on any rebuild after the first.
     fn fill_placeholder_cat_names(&mut self) -> usize {
-        let mut unnamed = 0;
-        for cat in &mut self.dataset.categories {
-            if cat.name.is_empty() {
-                cat.name = Self::placeholder_cat_name(cat.id);
-                unnamed += 1;
-            }
-        }
-        unnamed
+        name_unnamed(&mut self.dataset.categories)
     }
 
     /// The stand-in name for a category that has none: `cat_{id}`.
@@ -769,16 +977,6 @@ impl COCO {
         &self.anns
     }
 
-    /// How many (image, category) pairs hold an annotation.
-    pub(crate) fn nonempty_pair_count(&self) -> usize {
-        self.index.pair_count()
-    }
-
-    /// The categories one image has annotations in, ascending.
-    pub(crate) fn cat_ids_of_img(&self, img_id: u64) -> impl Iterator<Item = u64> + '_ {
-        self.index.cats_of(img_id)
-    }
-
     /// Returns image IDs that have at least one annotation (any category), in
     /// first-seen order.
     pub fn nonempty_img_ids(&self) -> impl Iterator<Item = u64> + '_ {
@@ -791,21 +989,9 @@ impl COCO {
     /// with an `annotations` field. The result COCO object shares the images
     /// and categories from self.
     pub fn load_res(&self, res_file: &Path) -> crate::error::Result<COCO> {
-        let (anns, non_finite) = crate::json::read_results(res_file)?;
-        if let Some(line) = non_finite.nan_score_line {
-            return Err(Error::InvalidInput(format!(
-                "load_res(): {} has a NaN score at line {line}. {NAN_SCORE_WHY}",
-                res_file.display()
-            )));
-        }
+        let (anns, warning) = crate::predictions::read_results_file(res_file, "load_res(): ")?;
         let mut res = self.load_res_anns(anns)?;
-        let n_fixed = non_finite.rewritten;
-        if n_fixed > 0 {
-            res.warn(format!(
-                "normalized {n_fixed} non-finite float value(s) (NaN/Infinity) to null while loading {}",
-                res_file.display()
-            ));
-        }
+        res.warnings.extend(warning);
         Ok(res)
     }
 
@@ -990,89 +1176,12 @@ impl COCO {
         census: bool,
         at: impl Fn(usize) -> ResultFields<'a> + Sync,
     ) -> crate::error::Result<Vec<String>> {
-        let has_cats = !self.cats.is_empty();
-        // Results usually come image by image, so the image is looked up
-        // again only when it changes: `memo` holds the last one.
-        let check = |memo: &mut Option<(u64, Option<usize>)>, i: usize| {
-            let ann = at(i);
-            let img = match *memo {
-                Some((id, img)) if id == ann.image_id => img,
-                _ => {
-                    let img = self.imgs.get(&ann.image_id).copied();
-                    *memo = Some((ann.image_id, img));
-                    img
-                }
-            };
-            let firsts = [
-                ann.score.is_some_and(f64::is_nan).then_some(i),
-                img.is_none().then_some(i),
-                (has_cats && !self.cats.contains_key(&ann.category_id)).then_some(i),
-            ];
-            let reading = match (census, ann.bbox, img) {
-                (true, Some(b), Some(img)) => {
-                    let img = &self.dataset.images[img];
-                    reads_as_corner_pair(b, img.width, img.height)
-                }
-                _ => None,
-            };
-            (firsts, reading.map_or((0, 0), |r| (1, usize::from(r))))
+        let size_of = |image_id: u64| {
+            let img = &self.dataset.images[*self.imgs.get(&image_id)?];
+            Some((img.width, img.height))
         };
-        let combine = |(a, (n, m)): Checked, (b, (n2, m2)): Checked| {
-            let firsts = std::array::from_fn(|j| match (a[j], b[j]) {
-                (Some(x), Some(y)) => Some(x.min(y)),
-                (x, y) => x.or(y),
-            });
-            (firsts, (n + n2, m + m2))
-        };
-        let none: Checked = ([None; 3], (0, 0));
-        let ([first_nan, first_img, first_cat], (n, m)) = if worth_parallel(n) {
-            (0..n)
-                .into_par_iter()
-                .fork_safe()
-                .fold(
-                    || (none, None),
-                    |(acc, mut memo), i| {
-                        let checked = check(&mut memo, i);
-                        (combine(acc, checked), memo)
-                    },
-                )
-                .map(|(acc, _)| acc)
-                .reduce(|| none, combine)
-        } else {
-            let mut memo = None;
-            (0..n).fold(none, |acc, i| combine(acc, check(&mut memo, i)))
-        };
-        if let Some(i) = first_nan {
-            let ann = at(i);
-            return Err(nan_score_error("load_res(): ", i, ann.id, ann.image_id));
-        }
-        let mut warnings = Vec::new();
-        if 2 * m > n {
-            warnings.push(format!(
-                "load_res() warning — {m} of {n} detection boxes run past their image \
-                 when read as [x, y, width, height] and fit it when read as \
-                 [x1, y1, x2, y2]. COCO boxes are [x, y, width, height]; corner-pair \
-                 boxes evaluate to plausible but wrong numbers. If yours are corner \
-                 pairs, convert them before evaluating: \
-                 https://derekallman.github.io/hotcoco/getting-started/troubleshooting/#bbox-format-x1-y1-x2-y2-vs-x-y-w-h"
-            ));
-        }
-        if let Some(i) = first_img {
-            warnings.push(format!(
-                "load_res() warning — found annotation with image_id {} not in the \
-                 GT dataset. These DTs will never match. Check your results file matches the \
-                 correct GT split.",
-                at(i).image_id
-            ));
-        }
-        if let Some(i) = first_cat {
-            warnings.push(format!(
-                "load_res() warning — found annotation with category_id {} not \
-                 in the GT dataset. These DTs will never match.",
-                at(i).category_id
-            ));
-        }
-        Ok(warnings)
+        let has_cat = |category_id: u64| self.cats.contains_key(&category_id);
+        check_results_against(size_of, !self.cats.is_empty(), has_cat, n, census, at)
     }
 
     /// Fill in `area` on every annotation that has none, the way a ground
@@ -1170,24 +1279,9 @@ impl COCO {
     /// Image lookups go through the GT `COCO` (`self`), since detection results
     /// share its images and therefore its dimensions.
     fn derive_from_segmentation(&self, ann: &mut Annotation) {
-        let Some(rle @ mask::RleRef::Compressed { .. }) =
-            ann.segmentation.as_ref().and_then(Segmentation::rle_ref)
-        else {
-            return;
-        };
         // `ann_to_rle`'s gate: no mask for an image with no record.
-        if self.raster_dims(ann).is_none() {
-            return;
-        }
-        // A given box is kept, as pycocotools keeps it; only the area comes
-        // from the mask.
-        if ann.bbox.is_some() {
-            if let Ok(area) = rle.area() {
-                ann.area = Some(area as f64);
-            }
-        } else if let Ok((area, bbox)) = rle.area_and_bbox() {
-            ann.area = Some(area as f64);
-            ann.bbox = Some(bbox);
+        if self.raster_dims(ann).is_some() {
+            derive_mask_result(ann);
         }
     }
 
@@ -1242,7 +1336,7 @@ impl COCO {
     ///
     /// Polygons, rectangles, and bbox-only records take their raster size from
     /// the image; either RLE form carries its own `size`.
-    fn needs_image_dims(ann: &Annotation) -> bool {
+    pub(crate) fn needs_image_dims(ann: &Annotation) -> bool {
         match &ann.segmentation {
             Some(Segmentation::Polygon(_) | Segmentation::Rect(_)) => true,
             Some(Segmentation::CompressedRle { .. } | Segmentation::UncompressedRle { .. }) => {
@@ -1269,26 +1363,7 @@ impl COCO {
     ///
     /// `Error::InvalidInput` naming the first such annotation.
     pub fn check_scores(&self) -> crate::error::Result<()> {
-        let anns = &self.dataset.annotations;
-        // Every `evaluate()` runs this over the whole results set, which at
-        // validation scale is a walk over a million records: in parallel past
-        // the shared threshold, still naming the first offender.
-        let unrankable = |ann: &Annotation| ann.score.is_none_or(f64::is_nan);
-        let first = if worth_parallel(anns.len()) {
-            anns.par_iter().fork_safe().position_first(unrankable)
-        } else {
-            anns.iter().position(unrankable)
-        };
-        match first {
-            Some(i) if anns[i].score.is_none() => Err(Error::InvalidInput(format!(
-                "annotation {i} (id {}, image_id {}) has no score. Detections are ranked \
-                 by score, so each needs one: a null, or an Infinity token in a JSON \
-                 file, reads as none.",
-                anns[i].id, anns[i].image_id
-            ))),
-            Some(i) => Err(nan_score_error("", i, anns[i].id, anns[i].image_id)),
-            None => Ok(()),
-        }
+        check_scores(&self.dataset.annotations)
     }
 
     /// Check that every mask an evaluation of `img_ids` and `cat_ids` would
@@ -1334,23 +1409,7 @@ impl COCO {
                 bad.insert(ann.image_id);
             }
         }
-        if bad.is_empty() {
-            return Ok(());
-        }
-        let shown: Vec<String> = bad.iter().take(10).map(u64::to_string).collect();
-        let more = if bad.len() > 10 {
-            format!(", and {} more", bad.len() - 10)
-        } else {
-            String::new()
-        };
-        Err(Error::InvalidInput(format!(
-            "segmentation evaluation needs `height` and `width` on every image whose \
-             annotations are polygons or boxes; {} image(s) lack them (ids {}{more}). \
-             Add the fields to the image records, or pass masks as RLE, which carries \
-             its own size.",
-            bad.len(),
-            shown.join(", "),
-        )))
+        mask_dims_result(&bad)
     }
 
     /// Keep each image's `max_det` highest-scoring annotations, across every
@@ -1480,18 +1539,8 @@ impl COCO {
     /// `width` — a 0×0 canvas holds no mask, and [`check_mask_dims`](Self::check_mask_dims)
     /// is how a caller turns that into an error up front.
     pub fn ann_to_rle(&self, ann: &Annotation) -> Option<Rle> {
-        let (h, w) = self.raster_dims(ann)?;
-        match &ann.segmentation {
-            // Either RLE spelling is validated on the way: a string that does
-            // not decode, or runs past `h * w`, is no mask.
-            Some(seg) => seg.to_rle(h, w).ok(),
-            None => {
-                // For bbox-only annotations, convert bbox to RLE
-                ann.bbox
-                    .as_ref()
-                    .and_then(|bb| mask::fr_bbox(bb, h, w).ok())
-            }
-        }
+        let img = self.get_img(ann.image_id)?;
+        rle_on_canvas(ann, img.height, img.width)
     }
 
     /// The `(height, width)` [`ann_to_rle`](Self::ann_to_rle) rasterizes
@@ -1771,41 +1820,11 @@ impl COCO {
         test_frac: Option<f64>,
         seed: u64,
     ) -> crate::error::Result<(Dataset, Dataset, Option<Dataset>)> {
-        use rand::SeedableRng;
-        use rand::seq::SliceRandom;
-
-        fraction("val_frac", val_frac)?;
-        if let Some(test_frac) = test_frac {
-            fraction("test_frac", test_frac)?;
-            if val_frac + test_frac > 1.0 {
-                return Err(Error::InvalidInput(format!(
-                    "val_frac + test_frac must be at most 1, got {val_frac} + {test_frac}"
-                )));
-            }
-        }
-
-        let mut img_ids: Vec<u64> = self.dataset.images.iter().map(|img| img.id).collect();
-        let mut rng = rand::rngs::SmallRng::seed_from_u64(seed);
-        img_ids.shuffle(&mut rng);
-
-        let n = img_ids.len();
-        let n_val = ((n as f64 * val_frac).round() as usize).min(n);
-        let n_test = test_frac.map_or(0, |f| {
-            ((n as f64 * f).round() as usize).min(n.saturating_sub(n_val))
-        });
-        let n_train = n.saturating_sub(n_val + n_test);
-
-        let train_ids = &img_ids[..n_train];
-        let val_ids = &img_ids[n_train..n_train + n_val];
-        let test_ids = if test_frac.is_some() {
-            Some(&img_ids[n_train + n_val..])
-        } else {
-            None
-        };
-
-        let train = self.subset_by_img_ids(train_ids);
-        let val = self.subset_by_img_ids(val_ids);
-        let test = test_ids.map(|ids| self.subset_by_img_ids(ids));
+        let img_ids: Vec<u64> = self.dataset.images.iter().map(|img| img.id).collect();
+        let parts = split_image_ids(img_ids, val_frac, test_frac, seed)?;
+        let train = self.subset_by_img_ids(&parts.train);
+        let val = self.subset_by_img_ids(&parts.val);
+        let test = parts.test.map(|ids| self.subset_by_img_ids(&ids));
 
         Ok((train, val, test))
     }
@@ -1824,27 +1843,8 @@ impl COCO {
         frac: Option<f64>,
         seed: u64,
     ) -> crate::error::Result<Dataset> {
-        use rand::SeedableRng;
-        use rand::seq::SliceRandom;
-
-        if let Some(frac) = frac {
-            fraction("frac", frac)?;
-        }
-
-        let total = self.dataset.images.len();
-        let count = match (n, frac) {
-            (Some(n), _) => n.min(total),
-            // Truncated, past the float error in the product: `0.29 * 100` is
-            // 28.999…, which is 29 images, not 28.
-            (None, Some(f)) => ((total as f64 * f + 1e-9) as usize).min(total),
-            (None, None) => total,
-        };
-
-        let mut img_ids: Vec<u64> = self.dataset.images.iter().map(|img| img.id).collect();
-        let mut rng = rand::rngs::SmallRng::seed_from_u64(seed);
-        img_ids.shuffle(&mut rng);
-
-        Ok(self.subset_by_img_ids(&img_ids[..count]))
+        let img_ids: Vec<u64> = self.dataset.images.iter().map(|img| img.id).collect();
+        Ok(self.subset_by_img_ids(&sample_image_ids(img_ids, n, frac, seed)?))
     }
 
     /// Run a health check on this dataset.
@@ -1856,6 +1856,509 @@ impl COCO {
     pub fn healthcheck_compatibility(&self, dt: &COCO) -> crate::quality::HealthReport {
         crate::quality::healthcheck_compatibility(&self.dataset, &dt.dataset)
     }
+}
+
+/// What `load_res` derives of a mask result on an image the ground truth
+/// has: from a compressed RLE, the area, and the box unless one is given,
+/// as pycocotools does. Anything else is left as it is. The one rule, for
+/// results held as records or as columns.
+pub(crate) fn derive_mask_result(ann: &mut Annotation) {
+    let Some(rle @ mask::RleRef::Compressed { .. }) =
+        ann.segmentation.as_ref().and_then(Segmentation::rle_ref)
+    else {
+        return;
+    };
+    // A given box is kept, as pycocotools keeps it; only the area comes
+    // from the mask.
+    if ann.bbox.is_some() {
+        if let Ok(area) = rle.area() {
+            ann.area = Some(area as f64);
+        }
+    } else if let Ok((area, bbox)) = rle.area_and_bbox() {
+        ann.area = Some(area as f64);
+        ann.bbox = Some(bbox);
+    }
+}
+
+/// [`COCO::ann_to_rle`] for `ann` on an image of `h × w`: `None` when its
+/// mask is drawn on the image's canvas and the image has no size, when its
+/// RLE counts overrun the mask, and when it has neither a segmentation nor a
+/// box. The one rule, for a ground truth held as records or as columns.
+pub(crate) fn rle_on_canvas(ann: &Annotation, h: u32, w: u32) -> Option<Rle> {
+    if (h == 0 || w == 0) && COCO::needs_image_dims(ann) {
+        return None;
+    }
+    match &ann.segmentation {
+        // Either RLE spelling is validated on the way: a string that does
+        // not decode, or runs past `h * w`, is no mask.
+        Some(seg) => seg.to_rle(h, w).ok(),
+        None => {
+            // For bbox-only annotations, convert bbox to RLE
+            ann.bbox
+                .as_ref()
+                .and_then(|bb| mask::fr_bbox(bb, h, w).ok())
+        }
+    }
+}
+
+/// What [`COCO::check_mask_dims`] says of the images in `bad`: nothing when
+/// there is none, and otherwise the error naming them. Its wording has this
+/// one owner, for a ground truth held either way.
+pub(crate) fn mask_dims_result(bad: &std::collections::BTreeSet<u64>) -> crate::error::Result<()> {
+    if bad.is_empty() {
+        return Ok(());
+    }
+    let shown: Vec<String> = bad.iter().take(10).map(u64::to_string).collect();
+    let more = if bad.len() > 10 {
+        format!(", and {} more", bad.len() - 10)
+    } else {
+        String::new()
+    };
+    Err(Error::InvalidInput(format!(
+        "segmentation evaluation needs `height` and `width` on every image whose \
+         annotations are polygons or boxes; {} image(s) lack them (ids {}{more}). \
+         Add the fields to the image records, or pass masks as RLE, which carries \
+         its own size.",
+        bad.len(),
+        shown.join(", "),
+    )))
+}
+
+/// What a box, keypoint, or mask evaluation reads of a ground truth, with no
+/// record in it: the table and index its records would get, and the facts
+/// about its images and categories that pairing predictions with it and the
+/// LVIS protocol read. Each row's keypoints and mask stay with the source,
+/// which lends them ([`GroundTruthColumns::keypoints`],
+/// [`GroundTruthColumns::mask_rle`]).
+pub(crate) struct GtView {
+    /// Each annotation's area, flags, and box, in array order. An annotation
+    /// without an area has the one an evaluator's fill gives its record.
+    pub(crate) table: crate::table::GroundTruthTable,
+    /// The id lookup [`COCO::create_index`] builds over the records.
+    pub(crate) ids: IdIndex,
+    /// The grouping it builds, from the same keys by the same code.
+    pub(crate) index: AnnIndex,
+    /// Every image's id, in list order.
+    pub(crate) image_ids: Vec<u64>,
+    /// Image id to `(width, height)`. The last image with an id is the one
+    /// kept, as in [`COCO`]'s lookup.
+    image_sizes: FxHashMap<u64, (u32, u32)>,
+    /// The categories as an indexed [`COCO`] holds them: an unnamed one has
+    /// its placeholder name.
+    pub(crate) categories: Vec<Category>,
+    category_ids: rustc_hash::FxHashSet<u64>,
+    /// The categories the annotations are in, ascending, each once.
+    pub(crate) labels: Vec<u64>,
+    /// Whether any annotation has a box.
+    pub(crate) has_boxes: bool,
+    /// Whether any annotation has keypoints.
+    pub(crate) has_keypoints: bool,
+    /// Whether any annotation's record has a segmentation.
+    pub(crate) has_masks: bool,
+    /// `(image id, neg_category_ids, not_exhaustive_category_ids)` in list
+    /// order, for each image with an entry in either list: what the LVIS
+    /// protocol reads of an image.
+    pub(crate) lists: Vec<(u64, Vec<u64>, Vec<u64>)>,
+}
+
+impl GtView {
+    pub(crate) fn new(
+        table: crate::table::GroundTruthTable,
+        ids: IdIndex,
+        index: AnnIndex,
+        images: impl Iterator<Item = (u64, (u32, u32))>,
+        categories: Vec<Category>,
+        mut labels: Vec<u64>,
+        has_boxes: bool,
+    ) -> Self {
+        let mut image_ids = Vec::with_capacity(images.size_hint().0);
+        let mut image_sizes =
+            FxHashMap::with_capacity_and_hasher(images.size_hint().0, FxBuildHasher);
+        for (id, size) in images {
+            image_ids.push(id);
+            image_sizes.insert(id, size);
+        }
+        labels.sort_unstable();
+        labels.dedup();
+        GtView {
+            table,
+            ids,
+            index,
+            image_ids,
+            image_sizes,
+            category_ids: categories.iter().map(|c| c.id).collect(),
+            categories,
+            labels,
+            has_boxes,
+            has_keypoints: false,
+            has_masks: false,
+            lists: Vec::new(),
+        }
+    }
+
+    /// How many annotations.
+    pub(crate) fn len(&self) -> usize {
+        self.table.len()
+    }
+}
+
+/// A ground truth that is not held as records, for
+/// [`GroundTruthColumns`] to read both ways.
+///
+/// Unwind safety is a supertrait so that an evaluator holding one keeps the
+/// auto traits it has always had: a `dyn` source would otherwise lose them
+/// for [`COCOeval`](crate::COCOeval), which is a semver break.
+pub(crate) trait GroundTruthSource:
+    Send + Sync + std::panic::UnwindSafe + std::panic::RefUnwindSafe
+{
+    /// The ground truth as an indexed [`COCO`].
+    fn to_coco(&self) -> COCO;
+    /// What an evaluation reads of [`to_coco`](Self::to_coco) and no more:
+    /// the same annotations in the same order with the same ids, each with
+    /// the area an evaluator's fill gives its record, and with its
+    /// segmentation only when `masks`.
+    fn evaluated_coco(&self, masks: bool) -> COCO;
+    /// What a box, keypoint, or mask evaluation reads of it; the same
+    /// annotations in the same order as [`to_coco`](Self::to_coco)'s, with
+    /// the same ids.
+    fn view(&self) -> GtView;
+    /// The keypoints of the annotation at `row` of [`view`](Self::view), as
+    /// its record holds them; empty for one without.
+    fn keypoints(&self, row: usize) -> &[f64];
+    /// What [`COCO::ann_to_rle`] gives for the record of the annotation at
+    /// `row` of [`view`](Self::view): borrowed when the source holds that
+    /// RLE, rasterized otherwise.
+    fn mask_rle(&self, row: usize) -> Option<std::borrow::Cow<'_, Rle>>;
+    /// What [`COCO::check_mask_dims`] says of [`to_coco`](Self::to_coco).
+    fn check_mask_dims(&self, img_ids: &[u64], cat_ids: Option<&[u64]>)
+    -> crate::error::Result<()>;
+}
+
+/// A ground truth held as columns, as an evaluator reads it: the mirror of
+/// [`DetectionColumns`].
+///
+/// A box, keypoint, or mask evaluation under the COCO or LVIS protocol reads
+/// a table and an index and no record, so it is given those, built from the
+/// columns on first use; keypoints and masks are lent by the source, not
+/// copied. Anything that reads a record (an oriented box, the Open Images
+/// protocol) asks for the ground truth as an indexed [`COCO`], which is
+/// built on the first call. Each is kept, so a second evaluation of the same ground truth builds
+/// none.
+///
+/// Made by [`data::Dataset::ground_truth`](crate::data::Dataset::ground_truth).
+/// Plumbing between this crate and its Python bindings, not an API to build
+/// on: its shape follows what the evaluator reads.
+#[doc(hidden)]
+pub struct GroundTruthColumns {
+    source: Box<dyn GroundTruthSource>,
+    view: OnceLock<GtView>,
+    coco: OnceLock<Arc<COCO>>,
+    /// [`GroundTruthSource::evaluated_coco`], without masks and with.
+    evaluated: [OnceLock<Arc<COCO>>; 2],
+    results_base: OnceLock<Arc<COCO>>,
+    /// Each annotation's mask once a second run has drawn it, one slot a
+    /// row: see [`mask_rle`](Self::mask_rle).
+    drawn: OnceLock<Vec<DrawnSlot>>,
+}
+
+/// One annotation's slot in [`GroundTruthColumns`]' kept masks: whether a
+/// run has drawn its mask, and the mask once kept.
+#[derive(Debug, Default)]
+struct DrawnSlot {
+    seen: std::sync::atomic::AtomicBool,
+    kept: OnceLock<Drawn>,
+}
+
+/// The masks a run drew are tens of thousands of strings, freed off the
+/// caller's thread as a large [`COCO`]'s annotations are.
+impl Drop for GroundTruthColumns {
+    fn drop(&mut self) {
+        if let Some(drawn) = self.drawn.take() {
+            crate::primitives::sim::drop_in_background(drawn);
+        }
+    }
+}
+
+/// A ground-truth mask as [`GroundTruthColumns`] keeps it once drawn: the
+/// compressed string of its runs, which holds them in a fraction of their
+/// size and decodes far faster than polygons draw, or that there is none.
+#[derive(Debug)]
+enum Drawn {
+    Mask { h: u32, w: u32, counts: Box<str> },
+    None,
+}
+
+impl GroundTruthColumns {
+    pub(crate) fn new(source: Box<dyn GroundTruthSource>) -> Self {
+        GroundTruthColumns {
+            source,
+            view: OnceLock::new(),
+            coco: OnceLock::new(),
+            evaluated: [OnceLock::new(), OnceLock::new()],
+            results_base: OnceLock::new(),
+            drawn: OnceLock::new(),
+        }
+    }
+
+    /// What `load_res` reads of a ground truth, as a [`COCO`] with no
+    /// annotations: each image's id and size and the categories, from
+    /// [`view`](Self::view). Results loaded against it are checked, filled,
+    /// and numbered as against [`coco`](Self::coco), and carry these images
+    /// in place of its image records. Built on the first call.
+    fn results_base(&self) -> &Arc<COCO> {
+        self.results_base.get_or_init(|| {
+            let view = self.view();
+            let images = (view.image_ids.iter())
+                .map(|&id| {
+                    let (width, height) = view.image_sizes.get(&id).copied().unwrap_or((0, 0));
+                    Image {
+                        id,
+                        height,
+                        width,
+                        ..Default::default()
+                    }
+                })
+                .collect();
+            Arc::new(COCO::from_dataset(Dataset {
+                images,
+                categories: view.categories.clone(),
+                ..Default::default()
+            }))
+        })
+    }
+
+    /// The records an evaluation of `iou_type` reads: [`coco`](Self::coco)'s
+    /// annotations under the same ids, their areas filled, without what no
+    /// evaluation reads, and without their segmentations unless the run is a
+    /// mask run. A record costs less to build and to free without its
+    /// polygons, and a keypoint or box run never reads them. Built on the
+    /// first call for each of the two, and kept.
+    pub(crate) fn evaluated_coco(&self, iou_type: crate::params::IouType) -> &Arc<COCO> {
+        let masks = iou_type == crate::params::IouType::Segm;
+        self.evaluated[usize::from(masks)]
+            .get_or_init(|| Arc::new(self.source.evaluated_coco(masks)))
+    }
+
+    /// The ground truth as an indexed [`COCO`]. Built on the first call.
+    pub fn coco(&self) -> &Arc<COCO> {
+        self.coco.get_or_init(|| Arc::new(self.source.to_coco()))
+    }
+
+    /// Whether [`coco`](Self::coco) has been built.
+    #[cfg(test)]
+    pub(crate) fn has_records(&self) -> bool {
+        self.coco.get().is_some() || self.evaluated.iter().any(|coco| coco.get().is_some())
+    }
+
+    /// What a box, keypoint, or mask evaluation reads. Built on the first
+    /// call.
+    pub(crate) fn view(&self) -> &GtView {
+        self.view.get_or_init(|| self.source.view())
+    }
+
+    /// The keypoints of the annotation at `row` of [`view`](Self::view),
+    /// borrowed from the source; empty for one without.
+    pub(crate) fn keypoints(&self, row: usize) -> &[f64] {
+        self.source.keypoints(row)
+    }
+
+    /// The mask of the annotation at `row` of [`view`](Self::view), as
+    /// [`COCO::ann_to_rle`] gives it for its record.
+    ///
+    /// A mask the source holds as runs is lent. One it draws, from polygons
+    /// or a box, is kept as its compressed string when it is drawn a second
+    /// time, so every run of the same ground truth after that decodes it
+    /// rather than drawing it again; that there is no mask is kept too. A
+    /// ground truth evaluated once keeps nothing. On COCO val2017 the
+    /// drawing is about a third of a mask run, and the strings take less
+    /// memory than the polygons they were drawn from.
+    pub(crate) fn mask_rle(&self, row: usize) -> Option<std::borrow::Cow<'_, Rle>> {
+        use std::borrow::Cow;
+        use std::sync::atomic::Ordering;
+        let drawn = self.drawn.get_or_init(|| {
+            let n = self.view().len();
+            std::iter::repeat_with(DrawnSlot::default).take(n).collect()
+        });
+        let Some(slot) = drawn.get(row) else {
+            return self.source.mask_rle(row);
+        };
+        if let Some(kept) = slot.kept.get() {
+            return match kept {
+                Drawn::Mask { h, w, counts } => {
+                    let rle = mask::rle_from_string(counts, *h, *w)
+                        .expect("a string this cache encoded decodes");
+                    Some(Cow::Owned(rle))
+                }
+                Drawn::None => None,
+            };
+        }
+        let rle = self.source.mask_rle(row);
+        // The first draw is only noted: a ground truth evaluated once pays
+        // nothing for the strings.
+        if !slot.seen.swap(true, Ordering::Relaxed) {
+            return rle;
+        }
+        match &rle {
+            Some(Cow::Owned(drawn)) => {
+                let _ = slot.kept.set(Drawn::Mask {
+                    h: drawn.h,
+                    w: drawn.w,
+                    counts: mask::rle_to_boxed_str(drawn),
+                });
+            }
+            None => {
+                let _ = slot.kept.set(Drawn::None);
+            }
+            Some(Cow::Borrowed(_)) => {}
+        }
+        rle
+    }
+
+    /// How many masks [`mask_rle`](Self::mask_rle) has kept.
+    #[cfg(test)]
+    pub(crate) fn kept_masks(&self) -> usize {
+        (self.drawn.get()).map_or(0, |slots| {
+            slots
+                .iter()
+                .filter(|slot| matches!(slot.kept.get(), Some(Drawn::Mask { .. })))
+                .count()
+        })
+    }
+
+    /// What [`COCO::check_mask_dims`] says of [`coco`](Self::coco), without
+    /// building it.
+    pub(crate) fn check_mask_dims(
+        &self,
+        img_ids: &[u64],
+        cat_ids: Option<&[u64]>,
+    ) -> crate::error::Result<()> {
+        self.source.check_mask_dims(img_ids, cat_ids)
+    }
+}
+
+/// The ground truth an evaluation or a results set is given: records, or
+/// columns whose records are built when something reads one.
+#[derive(Clone)]
+pub(crate) enum GtSource {
+    Records(Arc<COCO>),
+    Columns(Arc<GroundTruthColumns>),
+}
+
+impl GtSource {
+    /// The `(height, width)` of the image with `id`, as the ground truth's
+    /// lookup finds it, or `None` for an image it lacks.
+    pub(crate) fn image_size(&self, id: u64) -> Option<(u32, u32)> {
+        match self {
+            GtSource::Records(coco) => coco.get_img(id).map(|img| (img.height, img.width)),
+            GtSource::Columns(columns) => {
+                (columns.view().image_sizes.get(&id)).map(|&(width, height)| (height, width))
+            }
+        }
+    }
+
+    /// The ground truth as records. For columns, this call is what builds
+    /// them.
+    pub(crate) fn coco(&self) -> &Arc<COCO> {
+        match self {
+            GtSource::Records(coco) => coco,
+            GtSource::Columns(columns) => columns.coco(),
+        }
+    }
+
+    /// The [`COCO`] to call `load_res` on for results against this ground
+    /// truth: the records, or for columns their images and categories alone
+    /// ([`GroundTruthColumns::results_base`]), which builds no annotation
+    /// record.
+    pub(crate) fn results_base(&self) -> &Arc<COCO> {
+        match self {
+            GtSource::Records(coco) => coco,
+            GtSource::Columns(columns) => columns.results_base(),
+        }
+    }
+
+    /// The categories, as an indexed [`COCO`] holds them.
+    pub(crate) fn categories(&self) -> &[Category] {
+        match self {
+            GtSource::Records(coco) => &coco.dataset.categories,
+            GtSource::Columns(columns) => &columns.view().categories,
+        }
+    }
+
+    /// Every image's id, in list order.
+    pub(crate) fn image_ids(&self) -> Box<dyn Iterator<Item = u64> + '_> {
+        match self {
+            GtSource::Records(coco) => Box::new(coco.dataset.images.iter().map(|img| img.id)),
+            GtSource::Columns(columns) => Box::new(columns.view().image_ids.iter().copied()),
+        }
+    }
+
+    /// The category of every annotation; for columns, each category once.
+    pub(crate) fn labels(&self) -> Box<dyn Iterator<Item = u64> + '_> {
+        match self {
+            GtSource::Records(coco) => {
+                Box::new(coco.dataset.annotations.iter().map(|a| a.category_id))
+            }
+            GtSource::Columns(columns) => Box::new(columns.view().labels.iter().copied()),
+        }
+    }
+
+    /// [`COCO::check_results`] against this ground truth, without its
+    /// records when it is held as columns.
+    fn check_results<'a>(
+        &self,
+        n: usize,
+        census: bool,
+        at: impl Fn(usize) -> ResultFields<'a> + Sync,
+    ) -> crate::error::Result<Vec<String>> {
+        match self {
+            GtSource::Records(coco) => coco.check_results(n, census, at),
+            GtSource::Columns(columns) => {
+                let view = columns.view();
+                check_results_against(
+                    |image_id| view.image_sizes.get(&image_id).copied(),
+                    !view.categories.is_empty(),
+                    |category_id| view.category_ids.contains(&category_id),
+                    n,
+                    census,
+                    at,
+                )
+            }
+        }
+    }
+}
+
+/// Box detections that are not held as records and carry more than a box,
+/// for a [`DetectionColumns`] to read both ways: the mirror of
+/// [`GroundTruthSource`].
+///
+/// Unwind safety is a supertrait for the reason it is one there.
+pub(crate) trait DetectionSource:
+    std::fmt::Debug + Send + Sync + std::panic::UnwindSafe + std::panic::RefUnwindSafe
+{
+    /// The detections as records, as given: what `load_res` is handed.
+    fn records(&self) -> Vec<Annotation>;
+    /// The keypoints of the detection at `row`, as its record holds them;
+    /// empty for one without.
+    fn keypoints(&self, row: usize) -> &[f64];
+    /// The image of the detection at `row`.
+    fn image_id(&self, row: usize) -> u64;
+    /// What [`COCO::ann_to_rle`] gives for the record `load_res` makes of
+    /// the detection at `row`, a box result, on its image of `h × w`: the
+    /// segmentation given, or the box drawn as one when there is none.
+    fn mask_rle(&self, row: usize, h: u32, w: u32) -> Option<std::borrow::Cow<'_, Rle>>;
+    /// Whether that record's mask is drawn on its image's canvas, as
+    /// [`COCO::check_mask_dims`] asks of it.
+    fn mask_needs_canvas(&self, row: usize) -> bool;
+    /// Whether any record, as given, has the geometry a run of `iou_type`
+    /// reads: a box (every one has), keypoints, or a segmentation.
+    fn has_geometry(&self, iou_type: crate::params::IouType) -> bool;
+    /// The record of the detection at `row`, as given.
+    fn record(&self, row: usize) -> Annotation;
+    /// The area and box `load_res` gives the record of the detection at
+    /// `row` in a set of mask results, its image the ground truth's when
+    /// `known`: [`derive_mask_result`]'s, without the record where the
+    /// source holds what it reads.
+    fn mask_result(&self, row: usize, known: bool) -> (Option<f64>, Option<[f64; 4]>);
 }
 
 /// Box detections held as rows: what [`COCO::load_res_anns`] makes of a
@@ -1878,7 +2381,7 @@ impl COCO {
 pub struct DetectionColumns {
     /// The ground truth `load_res` was called on: the images and categories
     /// [`coco`](Self::coco) copies, as `load_res_anns` does.
-    gt: Arc<COCO>,
+    gt: GtSource,
     /// What an evaluator reads of each detection, in row order.
     pub(crate) table: crate::table::DetectionTable,
     /// Row `i` is id `i + 1`, as `load_res_anns` numbers its results.
@@ -1887,6 +2390,10 @@ pub struct DetectionColumns {
     /// `1..=len`, built from the rows by the same code.
     pub(crate) index: AnnIndex,
     warnings: Vec<String>,
+    /// What the detections hold beside their boxes, for those that came with
+    /// keypoints or masks: OKS and the mask IoU borrow a row's from here,
+    /// and the records are built from the source's own.
+    source: Option<Arc<dyn DetectionSource>>,
     /// The results `COCO`, once something has asked for it: built once, and
     /// shared by every reader — an evaluator and the Python wrapper alike.
     coco: OnceLock<Arc<COCO>>,
@@ -1924,40 +2431,233 @@ impl DetectionColumns {
         ncols: usize,
     ) -> crate::error::Result<Self> {
         let n = detection_row_count(rows, ncols);
-        // The records `detections_from_rows` would write, as the check reads
-        // them: id 0 until `load_res_anns` numbers them, and a box on every
-        // one, which makes the results set's kind `Bbox` and turns the
-        // corner-pair census on.
-        let warnings = gt.check_results(n, n > 0, |i| {
-            let row = &rows[i * ncols..(i + 1) * ncols];
-            ResultFields {
-                id: 0,
-                image_id: row[0] as u64,
-                category_id: detection_category(row, ncols),
-                score: Some(row[5]),
-                bbox: <&[f64; 4]>::try_from(&row[1..5]).ok(),
-            }
-        })?;
-        // The image and category of each row go to the index, read from the
-        // rows as `detections_from_rows` reads them; the rest is kept.
-        let index = AnnIndex::from_keys(n, |i| {
-            let row = &rows[i * ncols..(i + 1) * ncols];
-            (row[0] as u64, detection_category(row, ncols), i as u64 + 1)
-        });
         let fields = |row: &[f64]| ([row[1], row[2], row[3], row[4]], row[5]);
         let (boxes, scores): (Vec<[f64; 4]>, Vec<f64>) = if worth_parallel(n) {
             rows.par_chunks_exact(ncols).fork_safe().map(fields).unzip()
         } else {
             rows.chunks_exact(ncols).map(fields).unzip()
         };
+        // Each row's image and category, read as `detections_from_rows`
+        // reads them.
+        let keys = |i: usize| {
+            let row = &rows[i * ncols..(i + 1) * ncols];
+            (row[0] as u64, detection_category(row, ncols))
+        };
+        Self::from_parts(GtSource::Records(gt), n, keys, boxes, scores, None)
+    }
+
+    /// The columns of box detections loaded as [`Predictions`](crate::Predictions),
+    /// their boxes already `[x, y, w, h]`: what
+    /// [`from_checked_rows`](Self::from_checked_rows) builds from the same
+    /// detections written as rows.
+    ///
+    /// `source` is given for detections that hold more than `dets` says, row
+    /// for row: a box on every row makes them box results to `load_res`,
+    /// whatever else they carry, so the table and the index are those of
+    /// `dets`, and the source lends each row's keypoints and gives the
+    /// records.
+    pub(crate) fn from_box_detections(
+        gt: GtSource,
+        dets: &BoxDetections,
+        source: Option<Arc<dyn DetectionSource>>,
+    ) -> crate::error::Result<Self> {
+        let keys = |i: usize| (dets.image_ids[i], dets.category_ids[i]);
+        Self::from_parts(
+            gt,
+            dets.image_ids.len(),
+            keys,
+            dets.boxes.clone(),
+            dets.scores.clone(),
+            source,
+        )
+    }
+
+    /// `n` box detections, `keys(i)` the image and category of the `i`th:
+    /// `load_res`'s checks, then the columns.
+    fn from_parts(
+        gt: GtSource,
+        n: usize,
+        keys: impl Fn(usize) -> (u64, u64) + Sync,
+        boxes: Vec<[f64; 4]>,
+        scores: Vec<f64>,
+        source: Option<Arc<dyn DetectionSource>>,
+    ) -> crate::error::Result<Self> {
+        // The records `detections_from_rows` would write, as the check reads
+        // them: id 0 until `load_res_anns` numbers them, and a box on every
+        // one, which makes the results set's kind `Bbox` and turns the
+        // corner-pair census on.
+        let warnings = gt.check_results(n, n > 0, |i| {
+            let (image_id, category_id) = keys(i);
+            ResultFields {
+                id: 0,
+                image_id,
+                category_id,
+                score: Some(scores[i]),
+                bbox: Some(&boxes[i]),
+            }
+        })?;
+        let index = AnnIndex::from_keys(n, |i| {
+            let (image_id, category_id) = keys(i);
+            (image_id, category_id, i as u64 + 1)
+        });
         Ok(DetectionColumns {
             gt,
             table: crate::table::DetectionTable::from_boxes(boxes, scores),
             ids: IdIndex::Dense { len: n },
             index,
             warnings,
+            source,
             coco: OnceLock::new(),
         })
+    }
+
+    /// Mask results held as rows, their masks lent by `source`: the results
+    /// set `load_res_anns` makes of `source.records()` when the first has a
+    /// segmentation and none has a box, without its records. Each row's
+    /// area and box are what `load_res` derives from its mask
+    /// ([`derive_mask_result`]), and an area still missing is the one the
+    /// evaluator's fill gives the record, by the same rule.
+    pub(crate) fn from_mask_results(
+        gt: GtSource,
+        dets: &crate::predictions::MaskResults,
+        source: Arc<dyn DetectionSource>,
+    ) -> crate::error::Result<Self> {
+        let n = dets.image_ids.len();
+        // A score is never NaN here, so the id an error would name is not
+        // read: the records' as given would be.
+        let warnings = gt.check_results(n, false, |i| ResultFields {
+            id: 0,
+            image_id: dets.image_ids[i],
+            category_id: dets.category_ids[i],
+            score: Some(dets.scores[i]),
+            bbox: None,
+        })?;
+        let one = |i: usize| source.mask_result(i, gt.image_size(dets.image_ids[i]).is_some());
+        let derived: Vec<(Option<f64>, Option<[f64; 4]>)> = if worth_parallel(n) {
+            (0..n).into_par_iter().fork_safe().map(one).collect()
+        } else {
+            (0..n).map(one).collect()
+        };
+        let mut areas: Vec<f64> = derived
+            .iter()
+            .map(|(area, _)| area.unwrap_or(0.0))
+            .collect();
+        // The evaluator fills an area still missing, from the record as
+        // `load_res` left it, on its image: the rule's own run over the few
+        // records without one, on the images they are on.
+        let missing: Vec<usize> = (0..n).filter(|&i| derived[i].0.is_none()).collect();
+        if !missing.is_empty() {
+            let records: Vec<Annotation> = (missing.iter())
+                .map(|&i| Annotation {
+                    area: None,
+                    bbox: derived[i].1,
+                    ..source.record(i)
+                })
+                .collect();
+            let on: rustc_hash::FxHashSet<u64> = records.iter().map(|r| r.image_id).collect();
+            let images = (gt.results_base().dataset.images.iter())
+                .filter(|image| on.contains(&image.id))
+                .cloned()
+                .collect();
+            let fill = COCO::from_dataset(Dataset {
+                images,
+                annotations: records,
+                ..Default::default()
+            });
+            for (at, area) in fill.missing_areas(AreaRule::Result) {
+                areas[missing[at]] = area;
+            }
+        }
+        let boxes = crate::table::BoxColumn::sparse(
+            derived
+                .iter()
+                .map(|(_, bbox)| bbox.unwrap_or([0.0; 4]))
+                .collect(),
+            Some(derived.iter().map(|(_, bbox)| bbox.is_none()).collect()),
+        );
+        let index = AnnIndex::from_keys(n, |i| {
+            (dets.image_ids[i], dets.category_ids[i], i as u64 + 1)
+        });
+        Ok(DetectionColumns {
+            gt,
+            table: crate::table::DetectionTable::from_parts(dets.scores.clone(), areas, boxes),
+            ids: IdIndex::Dense { len: n },
+            index,
+            warnings,
+            source: Some(source),
+            coco: OnceLock::new(),
+        })
+    }
+
+    /// The keypoints of the detection at `row`, borrowed from the source the
+    /// detections came with; empty for a row without. `None` for detections
+    /// that came as boxes alone, whose records hold no keypoints either.
+    pub(crate) fn keypoints(&self, row: usize) -> Option<&[f64]> {
+        self.source.as_ref().map(|source| source.keypoints(row))
+    }
+
+    /// Whether [`coco`](Self::coco) has been built.
+    #[cfg(test)]
+    pub(crate) fn has_records(&self) -> bool {
+        self.coco.get().is_some()
+    }
+
+    /// Whether a keypoint evaluation reads these columns without their
+    /// records: whether [`keypoints`](Self::keypoints) lends.
+    pub(crate) fn lends_keypoints(&self) -> bool {
+        self.source.is_some()
+    }
+
+    /// Whether a mask evaluation reads these columns without their records:
+    /// whether [`mask_rle`](Self::mask_rle) lends.
+    pub(crate) fn lends_masks(&self) -> bool {
+        self.source.is_some()
+    }
+
+    /// The mask of the detection at `row`, as [`COCO::ann_to_rle`] gives it
+    /// for its record in [`coco`](Self::coco), on its image's canvas: `None`
+    /// on an image the ground truth lacks, and for detections that lend no
+    /// masks.
+    pub(crate) fn mask_rle(&self, row: usize) -> Option<std::borrow::Cow<'_, Rle>> {
+        let source = self.source.as_ref()?;
+        let (h, w) = self.gt.image_size(source.image_id(row))?;
+        source.mask_rle(row, h, w)
+    }
+
+    /// What [`COCO::check_mask_dims`] says of [`coco`](Self::coco), for
+    /// detections that lend their masks, without building it.
+    pub(crate) fn check_mask_dims(
+        &self,
+        img_ids: &[u64],
+        cat_ids: Option<&[u64]>,
+    ) -> crate::error::Result<()> {
+        let Some(source) = &self.source else {
+            return self.coco().check_mask_dims(img_ids, cat_ids);
+        };
+        let imgs: rustc_hash::FxHashSet<u64> = img_ids.iter().copied().collect();
+        let cats: Option<rustc_hash::FxHashSet<u64>> =
+            cat_ids.map(|ids| ids.iter().copied().collect());
+        let sized = |id: u64| {
+            self.gt
+                .image_size(id)
+                .is_some_and(|(h, w)| h != 0 && w != 0)
+        };
+        let mut bad = std::collections::BTreeSet::new();
+        for (img_id, cat_id) in self.index.pairs() {
+            let in_scope =
+                imgs.contains(&img_id) && cats.as_ref().is_none_or(|c| c.contains(&cat_id));
+            if !in_scope || sized(img_id) {
+                continue;
+            }
+            let rows = self.index.for_img_cat(img_id, cat_id).iter();
+            if rows
+                .map(|&id| (id - 1) as usize)
+                .any(|row| source.mask_needs_canvas(row))
+            {
+                bad.insert(img_id);
+            }
+        }
+        mask_dims_result(&bad)
     }
 
     /// How many detections.
@@ -1970,6 +2670,12 @@ impl DetectionColumns {
         self.table.len() == 0
     }
 
+    /// Whether any image holds more than `max_det` detections: whether
+    /// [`COCO::cap_detections_per_image`] would drop one.
+    pub(crate) fn any_image_over(&self, max_det: usize) -> bool {
+        (self.index.img_ids()).any(|img_id| self.index.for_img(img_id).len() > max_det)
+    }
+
     /// The warnings `load_res` records for these detections, as
     /// [`COCO::load_warnings`] lists them on the results `COCO`.
     pub fn load_warnings(&self) -> &[String] {
@@ -1980,7 +2686,7 @@ impl DetectionColumns {
     /// categories are the results `COCO`'s, which `load_res_anns` copies
     /// from it, so a read of those alone need not build the results.
     pub fn ground_truth(&self) -> &Arc<COCO> {
-        &self.gt
+        self.gt.coco()
     }
 
     /// [`coco`](Self::coco)`.`[`reindexed`](COCO::reindexed)`(dataset)`,
@@ -1999,6 +2705,12 @@ impl DetectionColumns {
     }
 
     fn build_coco(&self) -> COCO {
+        let checked = "from_parts ran load_res's checks on these rows";
+        if let Some(source) = &self.source {
+            // The records route itself, over the records as given.
+            let base = self.gt.results_base();
+            return base.load_res_anns(source.records()).expect(checked);
+        }
         // Each detection's image and category, from the (image, category)
         // group of the index that holds its id: every id is in exactly one.
         let n = self.table.len();
@@ -2019,9 +2731,7 @@ impl DetectionColumns {
                 ..Default::default()
             })
             .collect();
-        self.gt
-            .load_res_anns(anns)
-            .expect("from_checked_rows ran load_res's checks on these rows")
+        self.gt.results_base().load_res_anns(anns).expect(checked)
     }
 }
 

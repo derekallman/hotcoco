@@ -271,10 +271,10 @@ pub fn compare(
             // `COCO::cat_name` owns the unnamed-category fallback, so a category
             // neither side has a record for renders as `cat_7` here and in the
             // confusion matrix alike, rather than as a bare `7`.
-            let cat_name = if eval_a.coco_gt.get_cat(cat_id).is_some() {
-                eval_a.coco_gt.cat_name(cat_id)
+            let cat_name = if eval_a.coco_gt().get_cat(cat_id).is_some() {
+                eval_a.coco_gt().cat_name(cat_id)
             } else {
-                eval_b.coco_gt.cat_name(cat_id)
+                eval_b.coco_gt().cat_name(cat_id)
             };
             Some(CategoryDelta {
                 cat_id,

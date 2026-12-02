@@ -367,7 +367,7 @@ impl COCOeval {
         }
 
         for (&gt_id, &status) in &index.gt_status {
-            let Some(ann) = self.coco_gt.get_ann(gt_id) else {
+            let Some(ann) = self.coco_gt().get_ann(gt_id) else {
                 continue;
             };
             let Some(bbox) = ann.bbox else {

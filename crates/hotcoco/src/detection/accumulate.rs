@@ -1,4 +1,5 @@
 use std::collections::HashSet;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, PoisonError};
 
 use rayon::prelude::*;
@@ -416,26 +417,43 @@ pub(super) fn accumulate_impl(
         /// The slab into its `(k_idx, a_idx)` cells of `out`. The M slots of
         /// an output cell are contiguous, so it lands as `m`-runs of each
         /// `(t, r)`.
-        fn write_out(&self, out: &mut AccumulatedEval, k_idx: usize, a_idx: usize) {
+        fn write_out(&self, out: &Outputs<'_>, k_idx: usize, a_idx: usize) {
             let shape = out.shape;
             let (t, r, m) = (shape.t, shape.r, shape.m);
+            let put = |cells: &[AtomicU64], at: usize, value: f64| {
+                cells[at].store(value.to_bits(), Ordering::Relaxed);
+            };
             for t_idx in 0..t {
                 for r_idx in 0..r {
                     let base = shape.precision_idx(t_idx, r_idx, k_idx, a_idx, 0);
                     for m_idx in 0..m {
                         let i = (m_idx * t + t_idx) * r + r_idx;
-                        out.precision[base + m_idx] = self.precision[i];
-                        out.scores[base + m_idx] = self.scores[i];
+                        put(out.precision, base + m_idx, self.precision[i]);
+                        put(out.scores, base + m_idx, self.scores[i]);
                     }
                 }
                 let base = shape.recall_idx(t_idx, k_idx, a_idx, 0);
                 for m_idx in 0..m {
                     let (recall, ap) = self.recall[m_idx * t + t_idx];
-                    out.recall[base + m_idx] = recall;
-                    out.ap_all_points[base + m_idx] = ap;
+                    put(out.recall, base + m_idx, recall);
+                    put(out.ap_all_points, base + m_idx, ap);
                 }
             }
         }
+    }
+
+    /// The four output arrays, as the bits of their `f64`s, while the K
+    /// slots write them. Each `(k, a)` slab writes cells no other slab
+    /// does, so a store each needs no lock: one lock over every slab's
+    /// writes, scattered through arrays of tens of megabytes at an LVIS
+    /// category count, held the threads in line. The pool's join orders
+    /// every store before the arrays are read.
+    struct Outputs<'o> {
+        precision: &'o [AtomicU64],
+        scores: &'o [AtomicU64],
+        recall: &'o [AtomicU64],
+        ap_all_points: &'o [AtomicU64],
+        shape: EvalShape,
     }
 
     /// `rows` as one run of consecutive evaluate-time rows, when it is one —
@@ -633,26 +651,27 @@ pub(super) fn accumulate_impl(
     // The two `[T x R x K x A x M]` arrays are megabytes each at a
     // detector's category count; filled in parallel past the shared
     // threshold, since `-1.0` is not the zero a fresh page holds.
-    let filled = |len: usize| -> Vec<f64> {
+    let missing = (-1.0f64).to_bits();
+    let filled = |len: usize| -> Vec<AtomicU64> {
         if crate::primitives::sim::worth_parallel(len) {
-            (0..len).into_par_iter().fork_safe().map(|_| -1.0).collect()
+            (0..len)
+                .into_par_iter()
+                .fork_safe()
+                .map(|_| AtomicU64::new(missing))
+                .collect()
         } else {
-            vec![-1.0; len]
+            (0..len).map(|_| AtomicU64::new(missing)).collect()
         }
     };
-    let outputs = Mutex::new(AccumulatedEval {
-        precision: filled(total),
-        recall: vec![-1.0; total_recall],
-        ap_all_points: vec![-1.0; total_recall],
-        scores: filled(total),
+    let (precision, scores) = (filled(total), filled(total));
+    let (recall, ap_all_points) = (filled(total_recall), filled(total_recall));
+    let outputs = Outputs {
+        precision: &precision,
+        scores: &scores,
+        recall: &recall,
+        ap_all_points: &ap_all_points,
         shape,
-        cat_ids: if params.use_cats {
-            params.cat_ids.clone()
-        } else {
-            Vec::new()
-        },
-        params: params.clone(),
-    });
+    };
     let cap = params.max_det();
 
     // Each K slot's working buffers: its pairs, its shared ranking, its
@@ -790,10 +809,8 @@ pub(super) fn accumulate_impl(
                 }
             }
 
-            // A poisoned lock means another item panicked, which rayon propagates.
-            let mut out = outputs.lock().unwrap_or_else(PoisonError::into_inner);
             for (slab, &(a_idx, _)) in staged.iter().zip(active.iter()) {
-                slab.write_out(&mut out, k_idx, a_idx);
+                slab.write_out(&outputs, k_idx, a_idx);
             }
             return;
         }
@@ -966,9 +983,7 @@ pub(super) fn accumulate_impl(
                     }
                 }
 
-                // A poisoned lock means another item panicked, which rayon propagates.
-                let mut out = outputs.lock().unwrap_or_else(PoisonError::into_inner);
-                staged.write_out(&mut out, k_idx, a_idx);
+                staged.write_out(&outputs, k_idx, a_idx);
             });
     };
     (0..k).into_par_iter().fork_safe().for_each(|k_idx| {
@@ -980,7 +995,25 @@ pub(super) fn accumulate_impl(
             .push(scratch);
     });
 
-    outputs.into_inner().unwrap_or_else(PoisonError::into_inner)
+    // The bits back as the `f64`s they are, each array in place.
+    let floats = |bits: Vec<AtomicU64>| -> Vec<f64> {
+        bits.into_iter()
+            .map(|cell| f64::from_bits(cell.into_inner()))
+            .collect()
+    };
+    AccumulatedEval {
+        precision: floats(precision),
+        recall: floats(recall),
+        ap_all_points: floats(ap_all_points),
+        scores: floats(scores),
+        shape,
+        cat_ids: if params.use_cats {
+            params.cat_ids.clone()
+        } else {
+            Vec::new()
+        },
+        params: params.clone(),
+    }
 }
 
 impl COCOeval {

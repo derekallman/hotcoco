@@ -155,6 +155,24 @@ class TestEditsReachTheIndex:
         saved = json.loads((tmp_path / "out.json").read_text())
         assert saved["annotations"][0]["area"] == 11.0
 
+    def test_save_writes_an_image_with_its_name_size_and_lvis_lists(self, tmp_path):
+        """``COCO.save`` writes these five keys on every image, as 1.5.0 did,
+        whether or not the source had them. The native ``Dataset.save`` is the
+        one that writes a record back with the keys it was given."""
+        ours = COCO({"images": [{"id": 30}], "annotations": [], "categories": []})
+        ours.save(str(tmp_path / "out.json"))
+        saved = json.loads((tmp_path / "out.json").read_text())
+        assert saved["images"] == [
+            {
+                "id": 30,
+                "file_name": "",
+                "height": 0,
+                "width": 0,
+                "neg_category_ids": [],
+                "not_exhaustive_category_ids": [],
+            }
+        ]
+
 
 class TestEditsReachTheEvaluator:
     def test_torchmetrics_area_switch_then_evaluate(self):

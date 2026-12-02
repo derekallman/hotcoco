@@ -307,6 +307,94 @@ hotcoco runs its parallel work on one thread pool per process, sized the first t
 
 Analyses that need per-image records — TIDE, the confusion matrix, calibration, per-image diagnostics — need a batch `COCOeval`; the [API reference](../api/cocoeval.md#streamingeval) has what the finalized evaluator supports and the restrictions.
 
+## The native API
+
+!!! note "Preview"
+    New in 1.6. Names, arguments, and return shapes might change before 2.0;
+    see [Stability and versions](../getting-started/stability.md). `COCO` and
+    `COCOeval` are unchanged and remain the stable API.
+
+The preceding sections use the pycocotools surface. hotcoco's own API loads
+the ground truth and the predictions separately, takes them in as many updates
+as suit, and returns one [`Report`](../api/report.md). The numbers are
+`COCOeval`'s.
+
+```python
+from hotcoco import Dataset, Predictions
+from hotcoco.detection import DetectionEval
+
+gt = Dataset.load("instances_val2017.json")
+pred = Predictions.load("detections.json")   # no ground truth needed to load
+
+ev = DetectionEval("box")     # "box", "mask", "keypoints", or "obb"
+ev.update(gt, pred)
+report = ev.compute()
+print(report)                 # pycocotools' table
+report.metrics["AP"]
+```
+
+The first argument names the geometry in hotcoco's words: `"box"` and `"mask"`
+where pycocotools says `"bbox"` and `"segm"`. `protocol="lvis"` evaluates by
+the [LVIS protocol](lvis-open-images.md).
+
+To evaluate part of the data, filter both sides. A filter on `labels` keeps
+every image, so a prediction on an image with no person still counts against
+the model:
+
+```python
+ev = DetectionEval("box")
+ev.update(gt.filter(labels=1), pred.filter(labels=1))
+```
+
+[Dataset operations](datasets.md#the-preview-data-model) covers `Dataset` and
+`Predictions` on their own.
+
+### In a validation loop
+
+`update` also takes a batch as two lists, one item per image. An item can be a
+dict of arrays under torchvision's names, so a detection model's targets and
+outputs go in as they are:
+
+```python
+ev = DetectionEval("box", categories=val.classes)
+for images, targets in loader:
+    outputs = model(images)       # per image: {"boxes", "labels", "scores"}
+    ev.update(targets, outputs)   # per image: {"boxes", "labels", "image_id"}
+report = ev.compute()
+```
+
+`boxes` are `[x1, y1, x2, y2]`. A value is a numpy array or anything
+`numpy.asarray` reads, such as a CPU tensor, so move a batch off the GPU
+first. An item can also be an `Annotations` or a `Predictions` made from
+arrays, where the keyword names the box layout:
+
+```python
+from hotcoco import Annotations, Predictions
+
+target = Annotations(xywh=gt_boxes, labels=gt_labels)
+output = Predictions(cxcywh=boxes, labels=labels, scores=scores)
+ev.update([target], [output])
+```
+
+Three things to know about the loop form:
+
+- **Image ids.** A dict's optional `image_id` is used as the image's id, and
+  the result is then the same as one update with the whole dataset, whatever
+  order the loader yields. Without ids, images are numbered as they arrive.
+  Tied scores can then rank differently from a whole-file run, which moves AP
+  slightly.
+- **Categories.** `categories=` takes a dataset's `classes` or a list of
+  category records. Without it, a loop over dicts has only the labels it has
+  seen, and the report names them `cat_<id>`.
+- **LVIS.** Under `protocol="lvis"` each ground-truth item must carry the
+  image's two lists of labels: an `Image` from a `Dataset`, or a dict with
+  both `absent_labels` and `partial_labels`.
+
+Each rank of a distributed run updates its own evaluator, and one rank calls
+`merge()` with the others, which pickle. Give the images ids when evaluating
+across processes. [detection](../api/detection.md) has the signatures and the
+full rules.
+
 ## Where to next
 
 - [LVIS and Open Images](lvis-open-images.md) — federated AP, category hierarchies, and group-of matching

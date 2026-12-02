@@ -45,13 +45,12 @@ impl COCOeval {
         // set of pairs to build and no sort, which at 10x COCO val2017 took a
         // third of `evaluate()`, on one thread.
         let img_ids = super::sorted_unique(self.params.img_ids.clone());
-        let dt_index = self.dets().index();
+        let (gt_index, dt_index) = (self.gts().index(), self.dets().index());
         if !self.params.use_cats {
             return img_ids
                 .into_iter()
                 .filter(|&img_id| {
-                    !self.coco_gt.get_ann_ids_for_img(img_id).is_empty()
-                        || !dt_index.for_img(img_id).is_empty()
+                    !gt_index.for_img(img_id).is_empty() || !dt_index.for_img(img_id).is_empty()
                 })
                 .map(|img_id| (img_id, super::POOLED_CAT))
                 .collect();
@@ -59,15 +58,13 @@ impl COCOeval {
         let allowed_cats: rustc_hash::FxHashSet<u64> = cat_ids.iter().copied().collect();
         let lvis = self.eval_mode == EvalMode::Lvis;
         // At most every pair of both indexes, so the list never regrows.
-        let mut pairs =
-            Vec::with_capacity(self.coco_gt.nonempty_pair_count() + dt_index.pair_count());
+        let mut pairs = Vec::with_capacity(gt_index.pair_count() + dt_index.pair_count());
         for img_id in img_ids {
             // LVIS keeps a category only the detections have where the image
             // lists it as confirmed absent.
             let neg = neg_cats.get(&img_id);
-            let mut gt = self
-                .coco_gt
-                .cat_ids_of_img(img_id)
+            let mut gt = gt_index
+                .cats_of(img_id)
                 .filter(|cat| allowed_cats.contains(cat))
                 .peekable();
             let mut dt = dt_index
@@ -117,9 +114,8 @@ impl COCOeval {
         let mut gt_ids = Vec::new();
         let mut dt_ids = Vec::new();
         for &(img_id, cat_id) in sparse_pairs {
-            let gt = Self::get_anns_static(self.coco_gt.ann_index(), &self.params, img_id, cat_id);
-            let dt =
-                Self::get_anns_static(self.coco_dt().ann_index(), &self.params, img_id, cat_id);
+            let gt = Self::get_anns_static(self.gts().index(), &self.params, img_id, cat_id);
+            let dt = Self::get_anns_static(self.dets().index(), &self.params, img_id, cat_id);
             if !gt.is_empty() && !dt.is_empty() {
                 gt_ids.extend_from_slice(&gt);
                 dt_ids.extend_from_slice(&dt);
@@ -157,8 +153,8 @@ impl COCOeval {
             // rasterized. `use_cats = false` pools every category.
             let (img_ids, cat_ids) = self.resolved_ids();
             let cat_ids = self.params.use_cats.then_some(&*cat_ids);
-            self.coco_gt.check_mask_dims(&img_ids, cat_ids)?;
-            self.coco_dt().check_mask_dims(&img_ids, cat_ids)?;
+            self.gt.check_mask_dims(&img_ids, cat_ids)?;
+            self.dt.check_mask_dims(&img_ids, cat_ids)?;
         }
         Ok(())
     }
@@ -205,22 +201,23 @@ impl COCOeval {
     pub fn evaluate(&mut self) -> crate::error::Result<()> {
         self.needs_datasets("evaluate()")?;
         self.check_inputs()?;
+
         // OID: expand GT (and optionally DT) using hierarchy — this replaces
         // the `coco_gt`/`coco_dt` handles; see the method docs above.
         if self.eval_mode == EvalMode::OpenImages {
             let hierarchy = self.hierarchy.clone().unwrap_or_else(|| {
                 crate::detection::hierarchy::Hierarchy::from_categories(
-                    &self.coco_gt.dataset.categories,
+                    &self.coco_gt().dataset.categories,
                 )
             });
             // Expanding an expansion adds nothing, so the ground truth expands in
             // place. The detections expand from the original kept aside while
             // they are expanded, so turning `expand_dt` off restores it.
-            self.unexpanded_gt
-                .get_or_insert_with(|| Arc::clone(&self.coco_gt));
-            self.coco_gt = Arc::new(super::expand::expand_annotations(&self.coco_gt, &hierarchy));
-            self.gt_table =
-                crate::table::GroundTruthTable::from_records(&self.coco_gt.dataset.annotations);
+            let coco_gt = Arc::clone(self.coco_gt());
+            self.gt = super::dets::GtHandle::records(Arc::new(super::expand::expand_annotations(
+                &coco_gt, &hierarchy,
+            )));
+            self.unexpanded_gt.get_or_insert(coco_gt);
             let unexpanded = self.unexpanded_dt.take();
             if self.params.expand_dt {
                 let dt = unexpanded.unwrap_or_else(|| Arc::clone(self.coco_dt()));
@@ -251,15 +248,12 @@ impl COCOeval {
         let (neg_cats, not_exhaustive) = if self.eval_mode == EvalMode::Lvis {
             let mut neg: HashMap<u64, HashSet<u64>> = HashMap::new();
             let mut not_ex: HashMap<u64, HashSet<u64>> = HashMap::new();
-            for img in &self.coco_gt.dataset.images {
-                if !img.neg_category_ids.is_empty() {
-                    neg.insert(img.id, img.neg_category_ids.iter().copied().collect());
+            for (img_id, neg_ids, not_exhaustive_ids) in self.gt.image_lists() {
+                if !neg_ids.is_empty() {
+                    neg.insert(img_id, neg_ids.iter().copied().collect());
                 }
-                if !img.not_exhaustive_category_ids.is_empty() {
-                    not_ex.insert(
-                        img.id,
-                        img.not_exhaustive_category_ids.iter().copied().collect(),
-                    );
+                if !not_exhaustive_ids.is_empty() {
+                    not_ex.insert(img_id, not_exhaustive_ids.iter().copied().collect());
                 }
             }
             (neg, not_ex)
@@ -279,21 +273,19 @@ impl COCOeval {
         use crate::primitives::sim::SimKind;
         self.segm_rles = (SimKind::from(self.params.iou_type) == SimKind::Mask).then(|| {
             let (gt_ids, dt_ids) = self.segm_cell_ann_ids(&sparse_pairs);
-            super::iou::SegmRles::prepare(&self.coco_gt, self.coco_dt(), &gt_ids, &dt_ids)
+            super::iou::SegmRles::prepare(self.gts(), self.dets(), &gt_ids, &dt_ids)
         });
 
         // What the IoU kernel reads is made ready before the fan-out. A box
         // run reads the tables' box columns. Every other geometry is read off
-        // the records, which detections kept as columns build on first use:
-        // that build fans out on the same pool, so started by a worker inside
-        // the fan-out below, it holds every other worker at its lock and can
-        // be handed one of their pairs while it waits on its own work.
-        if SimKind::from(self.params.iou_type) == SimKind::Bbox {
-            self.dt.fill_boxes();
-            self.gt_table.fill_boxes(&self.coco_gt.dataset.annotations);
-        } else {
-            let _ = self.coco_dt();
-        }
+        // the records, which a side kept as columns builds on first use
+        // unless it holds the geometry itself: that build fans out on the
+        // same pool, so started by a worker inside the fan-out below, it
+        // holds every other worker at its lock and can be handed one of
+        // their pairs while it waits on its own work.
+        let kind = SimKind::from(self.params.iou_type);
+        self.gt.prepare(kind);
+        self.dt.prepare(kind);
 
         // Compute IoUs only for pairs where both GT and DT are non-empty.
         // Pairs with only GT or only DT produce empty IoU matrices — skip storing them.
@@ -347,7 +339,7 @@ impl COCOeval {
     /// against both datasets' annotation counts. A small `StreamingEval` batch
     /// stays on the calling thread.
     fn parallel_pairs(&self) -> bool {
-        worth_parallel(self.coco_gt.dataset.annotations.len() + self.dets().len())
+        worth_parallel(self.gts().len() + self.dets().len())
     }
 
     /// Run `f` with the per-cell context for `params`, reading the IoU cache

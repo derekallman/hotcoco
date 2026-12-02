@@ -52,6 +52,12 @@ impl BoxColumn {
         BoxColumn { xywh, missing }
     }
 
+    /// A column of `xywh`, without a box on the rows `missing` flags.
+    pub(crate) fn sparse(xywh: Vec<[f64; 4]>, missing: Option<Vec<bool>>) -> Self {
+        let missing = missing.filter(|m| m.contains(&true));
+        BoxColumn { xywh, missing }
+    }
+
     /// The box of row `i`.
     pub(crate) fn get(&self, i: usize) -> Option<[f64; 4]> {
         match &self.missing {
@@ -307,6 +313,19 @@ impl DetectionTable {
         }
     }
 
+    /// The table of results that never were records, whose areas and boxes
+    /// were worked out as `load_res` and the evaluator's fill would give
+    /// their records: `0.0` for a row without an area, as
+    /// [`from_records`](Self::from_records) reads one.
+    pub(crate) fn from_parts(score: Vec<f64>, area: Vec<f64>, boxes: BoxColumn) -> Self {
+        debug_assert_eq!(score.len(), area.len());
+        DetectionTable {
+            score,
+            area,
+            boxes: Some(boxes),
+        }
+    }
+
     pub(crate) fn len(&self) -> usize {
         self.score.len()
     }
@@ -331,6 +350,30 @@ impl DetectionTable {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct GtFlags(u8);
 
+/// The fields of a ground truth its [`GtFlags`] are read from: a record's, or
+/// one row's of a dataset held as columns.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct FlagFields<'a> {
+    pub(crate) iscrowd: bool,
+    pub(crate) is_group_of: Option<bool>,
+    /// The `ignore` key, which rides in a record's `extra`.
+    pub(crate) ignore: Option<&'a serde_json::Value>,
+    pub(crate) num_keypoints: Option<u32>,
+    pub(crate) keypoints: Option<&'a [f64]>,
+}
+
+impl<'a> FlagFields<'a> {
+    fn of(ann: &'a Annotation) -> Self {
+        FlagFields {
+            iscrowd: ann.iscrowd,
+            is_group_of: ann.is_group_of,
+            ignore: ann.extra.get("ignore"),
+            num_keypoints: ann.num_keypoints,
+            keypoints: ann.keypoints.as_deref(),
+        }
+    }
+}
+
 impl GtFlags {
     const CROWD: u8 = 1;
     const GROUP_OF: u8 = 2;
@@ -339,12 +382,19 @@ impl GtFlags {
 
     /// The flags of `ann`.
     pub(crate) fn of(ann: &Annotation) -> Self {
+        Self::of_fields(FlagFields::of(ann))
+    }
+
+    /// The flags of a ground truth with these fields: the one rule, for a
+    /// record and for a row of columns alike.
+    pub(crate) fn of_fields(fields: FlagFields<'_>) -> Self {
         let bit = |on: bool, bit: u8| if on { bit } else { 0 };
+        let labeled = crate::types::labeled_keypoints(fields.num_keypoints, fields.keypoints);
         GtFlags(
-            bit(ann.iscrowd, Self::CROWD)
-                | bit(ann.is_group_of.unwrap_or(false), Self::GROUP_OF)
-                | bit(lvis_ignore(ann), Self::LVIS_IGNORE)
-                | bit(ann.num_visible_keypoints() == 0, Self::NO_LABELED_KEYPOINTS),
+            bit(fields.iscrowd, Self::CROWD)
+                | bit(fields.is_group_of.unwrap_or(false), Self::GROUP_OF)
+                | bit(lvis_ignore(fields.ignore), Self::LVIS_IGNORE)
+                | bit(labeled == 0, Self::NO_LABELED_KEYPOINTS),
         )
     }
 
@@ -369,12 +419,12 @@ impl GtFlags {
     }
 }
 
-/// lvis-api's `if g["ignore"]`: the annotation's `ignore` key, by Python
-/// truthiness. `ignore` is not a COCO schema field, so it rides in `extra`;
+/// lvis-api's `if g["ignore"]`: the value of the annotation's `ignore` key,
+/// by Python truthiness. `ignore` is not a COCO schema field, so it rides in `extra`;
 /// real LVIS files do not carry it and this is one lookup in an empty map.
-fn lvis_ignore(ann: &Annotation) -> bool {
+fn lvis_ignore(ignore: Option<&serde_json::Value>) -> bool {
     use serde_json::Value;
-    match ann.extra.get("ignore") {
+    match ignore {
         None | Some(Value::Null) => false,
         Some(Value::Bool(b)) => *b,
         Some(Value::Number(n)) => n.as_f64().is_some_and(|x| x != 0.0),
@@ -405,6 +455,26 @@ impl GroundTruthTable {
             flags,
             boxes: None,
         }
+    }
+
+    /// The table of a ground truth that is held as columns, row `i` from
+    /// `areas[i]`, `flags[i]`, and `boxes`' row `i`: what
+    /// [`from_records`](Self::from_records) and
+    /// [`fill_boxes`](Self::fill_boxes) give for the records of the same
+    /// rows, once every record without an area has been given one. Each
+    /// row's flags are [`GtFlags::of_fields`]'s.
+    pub(crate) fn from_columns(areas: Vec<f64>, flags: Vec<GtFlags>, boxes: BoxColumn) -> Self {
+        debug_assert_eq!(areas.len(), flags.len());
+        debug_assert_eq!(areas.len(), boxes.xywh.len());
+        GroundTruthTable {
+            area: areas,
+            flags,
+            boxes: Some(boxes),
+        }
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.area.len()
     }
 
     /// Fill the box column from the records the table was filled from, if it

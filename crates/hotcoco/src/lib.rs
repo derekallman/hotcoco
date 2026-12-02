@@ -24,6 +24,8 @@
 //! |---|---|
 //! | [`types`] | The COCO schema — `Dataset`, `Image`, `Annotation`, `Category`, `Rle`. |
 //! | [`coco`] | The dataset object: load, index, query, filter, merge, split, sample. |
+//! | [`predictions`] | A model's detections, loaded without the ground truth. |
+//! | [`data`] | The native data model: masks, classes, and the columns an evaluator reads. Preview. |
 //! | [`mask`], [`geometry`] | RLE codec and rotated-rect mechanics. |
 //! | [`primitives`] | Matching kernels — similarity, greedy assignment, LSAP. |
 //! | [`metrics`] | Metric functions over flat arrays — AP, calibration, confusion, bootstrap. |
@@ -67,6 +69,7 @@
 mod ann_index;
 pub mod coco;
 pub mod convert;
+pub mod data;
 pub mod detection;
 pub mod error;
 pub mod geometry;
@@ -75,6 +78,7 @@ pub mod mask;
 pub mod metrics;
 pub mod panoptic;
 pub mod params;
+pub mod predictions;
 pub mod primitives;
 pub mod quality;
 pub mod report;
@@ -89,16 +93,16 @@ pub mod types;
 /// per-run setup stays noise.
 pub(crate) const RUNS_PER_THREAD: usize = 4;
 
-pub use coco::{AnnotationColumns, COCO, DetectionColumns};
+pub use coco::{AnnotationColumns, COCO, DetectionColumns, GroundTruthColumns};
 pub use convert::{
     ConvertError, CvatImportStats, CvatStats, DotaStats, OidStats, VocStats, YoloStats,
 };
 pub use detection::{
     AccumulatedEval, AnnotationIndex, COCOeval, CalibrationResult, CategoryDelta, CompareOpts,
-    ComparisonResult, ConfusionMatrix, DtStatus, ErrorProfile, EvalImg, EvalMode, EvalParams,
-    EvalResults, EvalShape, FreqGroup, GtStatus, ImageDiagnostics, ImageSummary, IouMatrix,
-    LabelError, LabelErrorType, MetricDef, POOLED_CAT, Replay, SliceResult, SlicedResults,
-    StreamingEval, TideErrors, compare,
+    ComparisonResult, ConfusionMatrix, DetectionEval, DtStatus, ErrorProfile, EvalImg, EvalMode,
+    EvalParams, EvalResults, EvalShape, FreqGroup, GtStatus, ImageDiagnostics, ImageSummary,
+    IouMatrix, LabelError, LabelErrorType, MetricDef, POOLED_CAT, Replay, SliceResult,
+    SlicedResults, StreamingEval, TideErrors, compare,
 };
 pub use error::Error;
 // Re-exported at the root because it is the shape of `EvalImg`'s per-threshold
@@ -115,6 +119,7 @@ pub use metrics::bootstrap::BootstrapCI;
 pub use metrics::calibration::CalibrationBin;
 pub use panoptic::{PanopticDataset, PanopticEval, PanopticResult, PanopticResults};
 pub use params::{AreaRange, IouType, Params};
+pub use predictions::{BoxDetections, BoxFormat, Predictions};
 pub use quality::{
     CategoryStats, DatasetStats, DatasetSummary, Finding, HealthReport, Layer, SummaryStats,
 };

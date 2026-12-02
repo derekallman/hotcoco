@@ -110,7 +110,22 @@ def test_top_level_exports_covered():
 FALLBACK_ATTRIBUTES = {"COCO": {"imgToAnns", "catToImgs", "img_ann_map", "cat_img_map"}}
 
 
-@pytest.mark.parametrize("name", ["COCO", "COCOeval", "Params", "Hierarchy"])
+@pytest.mark.parametrize(
+    "name",
+    [
+        "COCO",
+        "COCOeval",
+        "Params",
+        "Hierarchy",
+        "Masks",
+        "Class",
+        "Classes",
+        "Annotations",
+        "Predictions",
+        "Image",
+        "Dataset",
+    ],
+)
 def test_members_covered(name):
     """Each stubbed top-level object and its stub must list the same members.
 
@@ -222,12 +237,19 @@ def test_mask_importable_both_ways():
     assert hasattr(hotcoco.mask, "iou")
 
 
+# The names the detection namespace defines itself, as every family namespace
+# defines its evaluator. The rest are the top-level objects, re-exported.
+DETECTION_OWN = {"DetectionEval"}
+
+
 def test_detection_namespace_reexports_are_the_same_objects():
-    """The namespace is additive sugar, not a parallel implementation."""
+    """A re-export is the top-level object, not a parallel implementation."""
     from hotcoco import detection
 
-    for name in detection.__all__:
+    for name in set(detection.__all__) - DETECTION_OWN:
         assert getattr(detection, name) is getattr(hotcoco, name), f"hotcoco.detection.{name} is not hotcoco.{name}"
+    for name in DETECTION_OWN:
+        assert not hasattr(hotcoco, name), f"{name} belongs to hotcoco.detection, not the top level"
 
 
 def test_detection_stub_matches_runtime():
@@ -235,12 +257,24 @@ def test_detection_stub_matches_runtime():
     stubbed: set[str] = set()
     for node in ast.iter_child_nodes(stub):
         if isinstance(node, ast.ImportFrom):
-            stubbed.update(alias.asname or alias.name for alias in node.names)
+            stubbed.update(alias.asname or alias.name for alias in node.names if alias.asname)
+        elif isinstance(node, ast.ClassDef):
+            stubbed.add(node.name)
 
     from hotcoco import detection
 
     missing = set(detection.__all__) - stubbed
     assert not missing, f"Names missing from detection.pyi: {sorted(missing)}"
+    phantom = stubbed - set(detection.__all__)
+    assert not phantom, f"Names stubbed in detection.pyi but not exported: {sorted(phantom)}"
+
+    for cls in DETECTION_OWN:
+        runtime_members = _public_names(getattr(detection, cls))
+        stub_members = _parse_stub_file("detection.pyi")[cls]
+        missing = runtime_members - stub_members
+        assert not missing, f"{cls} members missing from stub: {sorted(missing)}"
+        phantom = {m for m in stub_members if not m.startswith("_")} - runtime_members
+        assert not phantom, f"{cls} members stubbed but not defined: {sorted(phantom)}"
 
 
 # ---------------------------------------------------------------------------
@@ -589,6 +623,7 @@ def test_cocoeval_accepts_pycocotools_constructor_keywords():
 # Stub file -> the module it describes. `detection.pyi` only re-exports.
 SIGNATURE_STUBS = {
     "__init__.pyi": "hotcoco",
+    "detection.pyi": "hotcoco.detection",
     "mask.pyi": "hotcoco.mask",
     "metrics.pyi": "hotcoco.metrics",
     "primitives.pyi": "hotcoco.primitives",

@@ -7756,3 +7756,48 @@ fn from_arrays_equals_from_dataset_and_checks_its_columns() {
         "area is required with segmentation",
     );
 }
+
+/// What `COCO.save` writes for an image, pinned: `file_name`, `height`,
+/// `width`, and the two LVIS lists always, as 1.5.0 wrote them, whether or
+/// not the source record had the key; an optional field only when it has a
+/// value. `data::Dataset::save` is the writer that keeps a source's keys.
+#[test]
+fn a_saved_image_record_always_has_its_name_size_and_lvis_lists() {
+    let bare: Image = serde_json::from_str(r#"{"id": 30}"#).unwrap();
+    assert_eq!(
+        serde_json::to_string(&bare).unwrap(),
+        r#"{"id":30,"file_name":"","height":0,"width":0,"neg_category_ids":[],"not_exhaustive_category_ids":[]}"#
+    );
+    let full = Image {
+        id: 1,
+        file_name: "a.jpg".into(),
+        height: 4,
+        width: 5,
+        license: Some(2),
+        coco_url: Some("c".into()),
+        flickr_url: Some("f".into()),
+        date_captured: Some("d".into()),
+        neg_category_ids: vec![3],
+        not_exhaustive_category_ids: vec![4],
+        extra: hotcoco::Extra::default(),
+    };
+    assert_eq!(
+        serde_json::to_string(&full).unwrap(),
+        r#"{"id":1,"file_name":"a.jpg","height":4,"width":5,"license":2,"coco_url":"c","flickr_url":"f","date_captured":"d","neg_category_ids":[3],"not_exhaustive_category_ids":[4]}"#
+    );
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("out.json");
+    let coco = COCO::from_dataset(Dataset {
+        images: vec![bare],
+        ..Default::default()
+    });
+    hotcoco::report::save_json(&coco.dataset, &path).unwrap();
+    let saved: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    assert_eq!(
+        saved["images"][0],
+        serde_json::json!({"id": 30, "file_name": "", "height": 0, "width": 0,
+            "neg_category_ids": [], "not_exhaustive_category_ids": []})
+    );
+}

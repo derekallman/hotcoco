@@ -104,12 +104,22 @@ impl COCOeval {
                 // with no mask gets zero IoU in every cell, as the scaffold
                 // behind every kernel gives it.
                 zero_if_short(Self::compute_segm_iou_static(
-                    coco_gt,
-                    coco_dt,
+                    |id| {
+                        let ann = coco_gt.get_ann(id)?;
+                        let convert = || coco_gt.ann_to_rle(ann).map(std::borrow::Cow::Owned);
+                        let rle = super::iou::SegmRles::gt_rle_or_convert(segm_rles, id, convert)?;
+                        Some((rle, crate::table::GtFlags::of(ann)))
+                    },
+                    |id| {
+                        let convert = || {
+                            let ann = coco_dt.get_ann(id)?;
+                            coco_dt.ann_to_rle(ann).map(std::borrow::Cow::Owned)
+                        };
+                        super::iou::SegmRles::dt_rle_or_convert(segm_rles, id, convert)
+                    },
                     dt_ann_ids,
                     gt_ann_ids,
                     super::EvalMode::Coco,
-                    segm_rles,
                 ))
             }
             SimKind::Obb => zero_if_short(Self::compute_obb_iou_static(
@@ -270,7 +280,7 @@ impl COCOeval {
         // the handles with hierarchy-expanded copies, and matching against
         // those reported a perfect detection as its parent category's box
         // predicted as the child, with the child's own box missed.
-        let coco_gt = self.unexpanded_gt.as_ref().unwrap_or(&self.coco_gt);
+        let coco_gt = self.unexpanded_gt.as_ref().unwrap_or(self.coco_gt());
         let coco_dt = self.unexpanded_dt.as_ref().unwrap_or(self.coco_dt());
         // Populated iff the last `evaluate()` was a segm run; per-id fallback
         // inside `cross_category_iou` covers the standalone-call case. Keyed
@@ -372,7 +382,7 @@ impl COCOeval {
         // `COCO::cat_name` owns the unnamed-category fallback.
         let cat_names: Vec<String> = cat_ids
             .iter()
-            .map(|&id| self.coco_gt.cat_name(id))
+            .map(|&id| self.coco_gt().cat_name(id))
             .collect();
 
         Ok(ConfusionMatrix {

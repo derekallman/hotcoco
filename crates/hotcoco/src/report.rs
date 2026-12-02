@@ -334,12 +334,27 @@ pub fn save_json<T: serde::Serialize>(
     value: &T,
     path: &std::path::Path,
 ) -> crate::error::Result<()> {
+    write_json(value, path, true)
+}
+
+/// [`save_json`], indented when `pretty` and on one line otherwise: a
+/// dataset's coordinates, one per line, more than double a file.
+pub(crate) fn write_json<T: serde::Serialize>(
+    value: &T,
+    path: &std::path::Path,
+    pretty: bool,
+) -> crate::error::Result<()> {
     use std::io::Write;
     let io = |e: std::io::Error| {
         crate::error::Error::io(e, format_args!("cannot write {}", path.display()))
     };
     let mut writer = std::io::BufWriter::new(std::fs::File::create(path).map_err(io)?);
-    serde_json::to_writer_pretty(&mut writer, value).map_err(|e| {
+    let written = if pretty {
+        serde_json::to_writer_pretty(&mut writer, value)
+    } else {
+        serde_json::to_writer(&mut writer, value)
+    };
+    written.map_err(|e| {
         if e.is_io() {
             io(e.into())
         } else {

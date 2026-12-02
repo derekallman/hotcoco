@@ -73,7 +73,12 @@ pub(super) fn accumulate_and_summarize(
 ) -> (AccumulatedEval, Vec<f64>) {
     let ev = grouping.eval();
     let acc = accumulate_impl(grouping, img_filter);
-    let stats = summarize_impl(&acc, ev.eval_mode, &ev.coco_gt.dataset.categories, metrics);
+    let stats = summarize_impl(
+        &acc,
+        ev.eval_mode,
+        &ev.coco_gt().dataset.categories,
+        metrics,
+    );
     (acc, stats)
 }
 
@@ -108,6 +113,39 @@ fn ap_samples<'a>(
     })
 }
 
+/// The values of [`ap_samples`] that were computed, into `out`, in the same
+/// order: the samples `mean_of_valid` keeps. COCO and LVIS read them in
+/// plain loops over the precision array, which a chain of iterators per
+/// sample read several times slower at an LVIS category count.
+fn ap_valid_into(
+    eval: &AccumulatedEval,
+    eval_mode: EvalMode,
+    t_indices: Range<usize>,
+    k_indices: &[usize],
+    (a_idx, m_idx): (usize, usize),
+    out: &mut Vec<f64>,
+) {
+    out.clear();
+    if eval_mode == EvalMode::OpenImages {
+        let samples = ap_samples(eval, eval_mode, t_indices, k_indices, a_idx, m_idx);
+        out.extend(samples.filter(|&v| crate::metrics::is_computed(v)));
+        return;
+    }
+    let stride = eval.shape.a * eval.shape.m;
+    let precision = &eval.precision;
+    for t_idx in t_indices {
+        for r_idx in 0..eval.shape.r {
+            let base = eval.precision_idx(t_idx, r_idx, 0, a_idx, m_idx);
+            for &k_idx in k_indices {
+                let v = precision[base + k_idx * stride];
+                if crate::metrics::is_computed(v) {
+                    out.push(v);
+                }
+            }
+        }
+    }
+}
+
 /// Per-category mean AP — over every IoU and recall threshold, at area `"all"`
 /// and the M slot holding the detection cap ([`Params::max_det_idx`](crate::Params::max_det_idx), not the
 /// last slot) — paired with its category id; `-1.0` for a category with no
@@ -121,16 +159,100 @@ fn ap_samples<'a>(
 pub(super) fn per_cat_ap_static(eval: &AccumulatedEval, eval_mode: EvalMode) -> Vec<(u64, f64)> {
     let a_idx = eval.params.all_area_idx();
     let m_idx = eval.params.max_det_idx();
-    let mut scratch = Vec::new();
-    eval.cat_ids
-        .iter()
-        .enumerate()
-        .map(|(k_idx, &cat_id)| {
-            let k_one = [k_idx];
-            let samples = ap_samples(eval, eval_mode, 0..eval.shape.t, &k_one, a_idx, m_idx);
-            (cat_id, mean_of_valid(samples, &mut scratch))
+    let n_k = eval.cat_ids.len();
+    // No category, no AP: and with none, the K axis may be empty too, so
+    // the count below would read a slot that is not there.
+    if n_k == 0 {
+        return Vec::new();
+    }
+    let all_k: Vec<usize> = (0..n_k).collect();
+    // One walk over every category's samples, `k` fastest as the array is
+    // laid out, rather than one strided walk per category: each category's
+    // valid samples land in its own window of `kept`, in the `(t, r)` order a
+    // walk of that category alone reads them, so each pairwise sum is the
+    // same to the bit.
+    let per_cat = ap_samples(eval, eval_mode, 0..eval.shape.t, &[0], a_idx, m_idx).count();
+    let mut kept = vec![0.0; n_k * per_cat];
+    let mut len = vec![0usize; n_k];
+    let samples = ap_samples(eval, eval_mode, 0..eval.shape.t, &all_k, a_idx, m_idx);
+    for (at, v) in samples.enumerate() {
+        let k = at % n_k;
+        if crate::metrics::is_computed(v) {
+            kept[k * per_cat + len[k]] = v;
+            len[k] += 1;
+        }
+    }
+    (eval.cat_ids.iter().enumerate())
+        .map(|(k, &cat_id)| {
+            let valid = &kept[k * per_cat..k * per_cat + len[k]];
+            let ap = mean_or_missing(crate::metrics::sum::pairwise_sum(valid), valid.len());
+            (cat_id, ap)
         })
         .collect()
+}
+
+/// [`per_cat_ap_static`], and the mean precision over the K slots at each
+/// IoU and recall threshold, at area `"all"` and the cap's M slot: the
+/// precision curves a report draws, `-1.0` at a point no slot has a value.
+///
+/// COCO and LVIS read both from the same samples, so one walk over the
+/// precision array gives both, each category's samples and each point's in
+/// the order a walk of their own reads them. Open Images integrates its AP
+/// over every point instead, and reads the two apart.
+pub(super) fn per_cat_ap_and_curves(
+    eval: &AccumulatedEval,
+    eval_mode: EvalMode,
+) -> (Vec<(u64, f64)>, Vec<Vec<f64>>) {
+    let a_idx = eval.params.all_area_idx();
+    let m_idx = eval.params.max_det_idx();
+    let (n_t, n_r, n_k) = (eval.shape.t, eval.shape.r, eval.shape.k);
+    let mut point = Vec::with_capacity(n_k);
+    let curve_point = |t_idx: usize, r_idx: usize, point: &mut Vec<f64>| {
+        let samples = (0..n_k)
+            .map(|k_idx| eval.precision[eval.precision_idx(t_idx, r_idx, k_idx, a_idx, m_idx)]);
+        mean_of_valid(samples, point)
+    };
+    if eval_mode == EvalMode::OpenImages {
+        let curves = (0..n_t)
+            .map(|t| (0..n_r).map(|r| curve_point(t, r, &mut point)).collect())
+            .collect();
+        return (per_cat_ap_static(eval, eval_mode), curves);
+    }
+    let n_cats = eval.cat_ids.len().min(n_k);
+    let per_cat = n_t * n_r;
+    let mut kept = vec![0.0; n_cats * per_cat];
+    let mut len = vec![0usize; n_cats];
+    let mut curves = Vec::with_capacity(n_t);
+    for t_idx in 0..n_t {
+        let mut curve = Vec::with_capacity(n_r);
+        for r_idx in 0..n_r {
+            point.clear();
+            for k_idx in 0..n_k {
+                let v = eval.precision[eval.precision_idx(t_idx, r_idx, k_idx, a_idx, m_idx)];
+                if !crate::metrics::is_computed(v) {
+                    continue;
+                }
+                point.push(v);
+                if k_idx < n_cats {
+                    kept[k_idx * per_cat + len[k_idx]] = v;
+                    len[k_idx] += 1;
+                }
+            }
+            curve.push(mean_or_missing(
+                crate::metrics::sum::pairwise_sum(&point),
+                point.len(),
+            ));
+        }
+        curves.push(curve);
+    }
+    let aps = (eval.cat_ids.iter().take(n_cats).enumerate())
+        .map(|(k, &cat_id)| {
+            let valid = &kept[k * per_cat..k * per_cat + len[k]];
+            let ap = mean_or_missing(crate::metrics::sum::pairwise_sum(valid), valid.len());
+            (cat_id, ap)
+        })
+        .collect();
+    (aps, curves)
 }
 
 /// Pure computation of summary statistics from accumulated eval data.
@@ -191,8 +313,15 @@ pub(super) fn summarize_impl(
         // way. With pairwise summation on top, every stat is `np.mean`'s to the
         // last bit.
         if m.ap {
-            let samples = ap_samples(eval, eval_mode, t_indices, k_indices, a_idx, m_idx);
-            mean_of_valid(samples, scratch)
+            ap_valid_into(
+                eval,
+                eval_mode,
+                t_indices,
+                k_indices,
+                (a_idx, m_idx),
+                scratch,
+            );
+            mean_or_missing(crate::metrics::sum::pairwise_sum(scratch), scratch.len())
         } else {
             let samples = t_indices.flat_map(|t_idx| {
                 k_indices

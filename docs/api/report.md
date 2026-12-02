@@ -16,7 +16,7 @@ report.metrics["mIoU"]             # a float, or None where nothing was computed
 ```
 
 `compute()` exists on [`SemanticEval`](semantic.md), [`TrackingEval`](tracking.md),
-and [`PanopticEval`](panoptic.md). A `Report` has no public constructor: an
+[`PanopticEval`](panoptic.md), and, in preview, [`DetectionEval`](detection.md). A `Report` has no public constructor: an
 evaluator or [`Report.load`](#load) makes it, so its `provenance` is always the
 producer's.
 
@@ -51,8 +51,8 @@ or `pandas.DataFrame(report.per_class).T`. An edit to one is what
 
 ### `print(report)`
 
-The family's table, the lines `summarize()` prints: panopticapi's table for
-panoptic, one row per class for semantic, TrackEval's four tables for tracking.
+The family's table, the lines `summarize()` prints: pycocotools' table for
+detection, panopticapi's table for panoptic, one row per class for semantic, TrackEval's four tables for tracking.
 
 ### `to_dict`
 

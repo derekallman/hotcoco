@@ -371,6 +371,18 @@ def test_an_empty_axis_is_an_error_not_a_panic(name):
         assert ev.image_diagnostics()["dt_status"] == {}
 
 
+def test_per_class_results_without_categories_are_empty_not_a_panic():
+    """A dataset with no category has an empty K axis, and the per-class
+    reader indexed its first slot and panicked."""
+    gt = COCO({"images": [{"id": 1, "width": 100, "height": 100}], "annotations": [], "categories": []})
+    ev = COCOeval(gt, gt.loadRes([]), "bbox")
+    quiet(ev.evaluate)
+    quiet(ev.accumulate)
+    quiet(ev.summarize)
+    assert quiet(lambda: ev.results(per_class=True))["per_class"] == {}
+    assert quiet(lambda: ev.get_results(per_class=True)) == quiet(ev.get_results)
+
+
 @pytest.mark.parametrize(
     ("edit", "named"),
     [

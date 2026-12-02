@@ -472,7 +472,10 @@ pub(crate) fn from_py_json<T: serde::de::DeserializeOwned>(
 /// - The recursion needs no limit of its own. Every `Value` in an [`Extra`]
 ///   was parsed by `serde_json`, which stops at 128 levels, or built by
 ///   [`to_json`], which stops at [`MAX_JSON_DEPTH`].
-fn json_to_py<'py>(py: Python<'py>, value: &serde_json::Value) -> PyResult<Bound<'py, PyAny>> {
+pub(crate) fn json_to_py<'py>(
+    py: Python<'py>,
+    value: &serde_json::Value,
+) -> PyResult<Bound<'py, PyAny>> {
     use serde_json::Value;
     let object = match value {
         Value::Null => py.None().into_bound(py),
@@ -521,10 +524,32 @@ fn merge_extra(dict: &Bound<'_, PyDict>, extra: &Extra) -> PyResult<()> {
     Ok(())
 }
 
-pub fn annotation_to_py(py: Python<'_>, ann: &Annotation) -> PyResult<Py<PyAny>> {
+/// A record's custom keys as a new dict, in file order: what `.extra` reads
+/// as on the native classes.
+pub(crate) fn extra_to_py<'py>(py: Python<'py>, extra: &Extra) -> PyResult<Bound<'py, PyDict>> {
     let dict = PyDict::new(py);
-    dict.set_item(pyo3::intern!(py, "id"), ann.id)?;
-    dict.set_item(pyo3::intern!(py, "image_id"), ann.image_id)?;
+    merge_extra(&dict, extra)?;
+    Ok(dict)
+}
+
+pub fn annotation_to_py(py: Python<'_>, ann: &Annotation) -> PyResult<Py<PyAny>> {
+    record_to_py(py, ann, hotcoco_core::data::RecordKeys::ALL)
+}
+
+/// A record as a dict with the fields it holds and `keys` names: the rule a
+/// saved file follows, which core owns (`record_keys`).
+pub(crate) fn record_to_py(
+    py: Python<'_>,
+    ann: &Annotation,
+    keys: hotcoco_core::data::RecordKeys,
+) -> PyResult<Py<PyAny>> {
+    let dict = PyDict::new(py);
+    if keys.id {
+        dict.set_item(pyo3::intern!(py, "id"), ann.id)?;
+    }
+    if keys.image_id {
+        dict.set_item(pyo3::intern!(py, "image_id"), ann.image_id)?;
+    }
     dict.set_item(pyo3::intern!(py, "category_id"), ann.category_id)?;
     if let Some(ref bbox) = ann.bbox {
         dict.set_item(pyo3::intern!(py, "bbox"), &bbox[..])?;
@@ -538,7 +563,9 @@ pub fn annotation_to_py(py: Python<'_>, ann: &Annotation) -> PyResult<Py<PyAny>>
             segmentation_to_py(py, seg)?,
         )?;
     }
-    dict.set_item(pyo3::intern!(py, "iscrowd"), ann.iscrowd as u8)?;
+    if keys.iscrowd(ann) {
+        dict.set_item(pyo3::intern!(py, "iscrowd"), ann.iscrowd as u8)?;
+    }
     if let Some(ref kpts) = ann.keypoints {
         dict.set_item(pyo3::intern!(py, "keypoints"), kpts)?;
     }
@@ -720,12 +747,51 @@ pub fn py_to_segmentation(obj: &Bound<'_, PyAny>) -> PyResult<Segmentation> {
     Ok(Segmentation::Polygon(polys))
 }
 
+/// An image as the dict `COCO` hands out: `file_name`, `height`, and `width`
+/// always, and each LVIS list when it holds something.
 pub fn image_to_py(py: Python<'_>, img: &Image) -> PyResult<Py<PyAny>> {
+    use hotcoco_core::data::ImageKeys;
+    let keys = ImageKeys::default()
+        .with(ImageKeys::FILE_NAME, true)
+        .with(ImageKeys::HEIGHT, true)
+        .with(ImageKeys::WIDTH, true)
+        .with(
+            ImageKeys::NEG_CATEGORY_IDS,
+            !img.neg_category_ids.is_empty(),
+        )
+        .with(
+            ImageKeys::NOT_EXHAUSTIVE_CATEGORY_IDS,
+            !img.not_exhaustive_category_ids.is_empty(),
+        );
+    image_dict(py, img, keys)
+}
+
+/// An image of a native `Dataset` as the record it holds, by the rule a
+/// saved file follows (`data::Image::written`): a key the record was read
+/// without is left out.
+pub(crate) fn image_record_to_py(
+    py: Python<'_>,
+    img: &hotcoco_core::data::Image,
+) -> PyResult<Py<PyAny>> {
+    image_dict(py, img.record(), img.written())
+}
+
+fn image_dict(
+    py: Python<'_>,
+    img: &Image,
+    keys: hotcoco_core::data::ImageKeys,
+) -> PyResult<Py<PyAny>> {
     let dict = PyDict::new(py);
     dict.set_item(pyo3::intern!(py, "id"), img.id)?;
-    dict.set_item(pyo3::intern!(py, "file_name"), &img.file_name)?;
-    dict.set_item(pyo3::intern!(py, "height"), img.height)?;
-    dict.set_item(pyo3::intern!(py, "width"), img.width)?;
+    if keys.has(hotcoco_core::data::ImageKeys::FILE_NAME) {
+        dict.set_item(pyo3::intern!(py, "file_name"), &img.file_name)?;
+    }
+    if keys.has(hotcoco_core::data::ImageKeys::HEIGHT) {
+        dict.set_item(pyo3::intern!(py, "height"), img.height)?;
+    }
+    if keys.has(hotcoco_core::data::ImageKeys::WIDTH) {
+        dict.set_item(pyo3::intern!(py, "width"), img.width)?;
+    }
     if let Some(license) = img.license {
         dict.set_item(pyo3::intern!(py, "license"), license)?;
     }
@@ -738,10 +804,10 @@ pub fn image_to_py(py: Python<'_>, img: &Image) -> PyResult<Py<PyAny>> {
     if let Some(ref dc) = img.date_captured {
         dict.set_item(pyo3::intern!(py, "date_captured"), dc)?;
     }
-    if !img.neg_category_ids.is_empty() {
+    if keys.has(hotcoco_core::data::ImageKeys::NEG_CATEGORY_IDS) {
         dict.set_item(pyo3::intern!(py, "neg_category_ids"), &img.neg_category_ids)?;
     }
-    if !img.not_exhaustive_category_ids.is_empty() {
+    if keys.has(hotcoco_core::data::ImageKeys::NOT_EXHAUSTIVE_CATEGORY_IDS) {
         dict.set_item(
             pyo3::intern!(py, "not_exhaustive_category_ids"),
             &img.not_exhaustive_category_ids,
@@ -752,9 +818,21 @@ pub fn image_to_py(py: Python<'_>, img: &Image) -> PyResult<Py<PyAny>> {
 }
 
 pub fn category_to_py(py: Python<'_>, cat: &Category) -> PyResult<Py<PyAny>> {
+    category_dict(py, cat, true)
+}
+
+/// A category as the record it holds: one without a name has no `name` key,
+/// as a saved file has none.
+pub(crate) fn category_record_to_py(py: Python<'_>, cat: &Category) -> PyResult<Py<PyAny>> {
+    category_dict(py, cat, !cat.name.is_empty())
+}
+
+fn category_dict(py: Python<'_>, cat: &Category, name: bool) -> PyResult<Py<PyAny>> {
     let dict = PyDict::new(py);
     dict.set_item(pyo3::intern!(py, "id"), cat.id)?;
-    dict.set_item(pyo3::intern!(py, "name"), &cat.name)?;
+    if name {
+        dict.set_item(pyo3::intern!(py, "name"), &cat.name)?;
+    }
     if let Some(ref sc) = cat.supercategory {
         dict.set_item(pyo3::intern!(py, "supercategory"), sc)?;
     }
@@ -1023,18 +1101,41 @@ pub(crate) fn extract_rle_list(obj: &Bound<'_, PyAny>) -> PyResult<Vec<Rle>> {
 /// is a custom key for `extra`. The one place a dict key becomes an image
 /// field, as [`set_ann_field`] is for annotations, with the same rule for
 /// `None`.
-fn set_image_field(img: &mut Image, key: &str, value: &Bound<'_, PyAny>) -> PyResult<bool> {
+///
+/// `given` collects the keys the dict has among those whose field cannot say
+/// so itself, for the native `Dataset`, which writes a record back with them.
+fn set_image_field(
+    img: &mut Image,
+    given: &mut hotcoco_core::data::ImageKeys,
+    key: &str,
+    value: &Bound<'_, PyAny>,
+) -> PyResult<bool> {
     match key {
         "id" => img.id = extract_int(value)?,
-        "file_name" => img.file_name = value.extract()?,
-        "height" => img.height = extract_int(value)?,
-        "width" => img.width = extract_int(value)?,
+        "file_name" => {
+            img.file_name = value.extract()?;
+            given.insert(hotcoco_core::data::ImageKeys::FILE_NAME);
+        }
+        "height" => {
+            img.height = extract_int(value)?;
+            given.insert(hotcoco_core::data::ImageKeys::HEIGHT);
+        }
+        "width" => {
+            img.width = extract_int(value)?;
+            given.insert(hotcoco_core::data::ImageKeys::WIDTH);
+        }
         "license" => img.license = optional(value, extract_int)?,
         "coco_url" => img.coco_url = value.extract()?,
         "flickr_url" => img.flickr_url = value.extract()?,
         "date_captured" => img.date_captured = value.extract()?,
-        "neg_category_ids" => img.neg_category_ids = extract_id_list(value)?,
-        "not_exhaustive_category_ids" => img.not_exhaustive_category_ids = extract_id_list(value)?,
+        "neg_category_ids" => {
+            img.neg_category_ids = extract_id_list(value)?;
+            given.insert(hotcoco_core::data::ImageKeys::NEG_CATEGORY_IDS);
+        }
+        "not_exhaustive_category_ids" => {
+            img.not_exhaustive_category_ids = extract_id_list(value)?;
+            given.insert(hotcoco_core::data::ImageKeys::NOT_EXHAUSTIVE_CATEGORY_IDS);
+        }
         _ => return Ok(false),
     }
     Ok(true)
@@ -1068,6 +1169,14 @@ fn set_category_field(cat: &mut Category, key: &str, value: &Bound<'_, PyAny>) -
 /// Read every key of `dict` in one pass: schema keys set their fields, the
 /// rest are the image's custom keys.
 pub fn py_to_image(dict: &Bound<'_, PyDict>) -> PyResult<Image> {
+    py_to_keyed_image(dict).map(|(img, _)| img)
+}
+
+/// [`py_to_image`], and the keys the dict has among those an image record
+/// cannot tell from an empty value.
+pub(crate) fn py_to_keyed_image(
+    dict: &Bound<'_, PyDict>,
+) -> PyResult<(Image, hotcoco_core::data::ImageKeys)> {
     // Only `id` is required. pycocotools' assignment flow (`coco.dataset = d;
     // coco.createIndex()`) builds images as bare `{"id": …}` — that is what
     // torchmetrics' pycocotools backend passes. Dimensions are only consumed
@@ -1075,8 +1184,11 @@ pub fn py_to_image(dict: &Bound<'_, PyDict>) -> PyResult<Image> {
     // them.
     req!(dict, "id");
     let mut img = Image::default();
-    img.extra = extract_extra(dict, |key, value| set_image_field(&mut img, key, value))?;
-    Ok(img)
+    let mut given = hotcoco_core::data::ImageKeys::default();
+    img.extra = extract_extra(dict, |key, value| {
+        set_image_field(&mut img, &mut given, key, value)
+    })?;
+    Ok((img, given))
 }
 
 /// [`py_to_image`] for a category.
@@ -1235,7 +1347,17 @@ fn extract_dict_list<'py, T>(
 }
 
 pub fn py_to_dataset(dict: &Bound<'_, PyDict>) -> PyResult<Dataset> {
-    let images = extract_dict_list(dict, "images", py_to_image)?;
+    py_to_keyed_dataset(dict).map(|(dataset, _)| dataset)
+}
+
+/// [`py_to_dataset`], and the keys each image dict has: what the native
+/// `Dataset.from_dict` reads.
+pub(crate) fn py_to_keyed_dataset(
+    dict: &Bound<'_, PyDict>,
+) -> PyResult<(Dataset, Vec<hotcoco_core::data::ImageKeys>)> {
+    let (images, given): (Vec<_>, Vec<_>) = extract_dict_list(dict, "images", py_to_keyed_image)?
+        .into_iter()
+        .unzip();
     let annotations = extract_dict_list(dict, "annotations", py_to_record)?;
     let categories = extract_dict_list(dict, "categories", py_to_category)?;
 
@@ -1256,13 +1378,14 @@ pub fn py_to_dataset(dict: &Bound<'_, PyDict>) -> PyResult<Dataset> {
     let blocks: Dataset = serde_json::from_value(blocks.into())
         .map_err(|e| pyo3::exceptions::PyValueError::new_err(e.to_string()))?;
 
-    Ok(Dataset {
+    let dataset = Dataset {
         info: blocks.info,
         images,
         annotations,
         categories,
         licenses: blocks.licenses,
-    })
+    };
+    Ok((dataset, given))
 }
 
 /// A serializable block of the dataset — `info`, `licenses` — as the Python
@@ -1536,6 +1659,33 @@ pub(crate) fn numeric_array<'py, D: numpy::ndarray::Dimension>(
     numpy_array::<f64, D>(obj, name, NUMERIC_KINDS, Layout::Any)
 }
 
+/// A value the array readers take, from one that may be neither an array
+/// nor a sequence: a numpy array, a list, or a tuple as it is, and anything
+/// else through `numpy.asarray`, which reads whatever has `__array__` (a CPU
+/// torch tensor) without this crate naming its library.
+///
+/// Whatever `asarray` raises is a `TypeError` naming `name`: the value is
+/// the wrong kind of argument, whichever exception its library chose.
+pub(crate) fn as_array<'py>(obj: &Bound<'py, PyAny>, name: &str) -> PyResult<Bound<'py, PyAny>> {
+    let py = obj.py();
+    if obj.is_instance_of::<numpy::PyUntypedArray>()
+        || obj.is_instance_of::<PyList>()
+        || obj.is_instance_of::<PyTuple>()
+    {
+        return Ok(obj.clone());
+    }
+    py.import("numpy")?
+        .getattr(pyo3::intern!(py, "asarray"))?
+        .call1((obj,))
+        .map_err(|e| {
+            pyo3::exceptions::PyTypeError::new_err(format!(
+                "{name} cannot be read as an array (got {}): {}",
+                type_name(obj),
+                e.value(py)
+            ))
+        })
+}
+
 /// A 1-D float argument: a numpy array of any integer or float dtype in one
 /// pass ([`numeric_array`]), anything else via the list path.
 ///
@@ -1729,6 +1879,129 @@ pub fn flag_vec(obj: &Bound<'_, PyAny>, name: &str) -> PyResult<Vec<bool>> {
         ))
     })?;
     iter.map(|item| extract_flag(&item?)).collect()
+}
+
+/// A batch of masks read by [`mask_stack`]: `n` masks of `h × w` pixels,
+/// row-major and back to back, any nonzero byte foreground.
+pub(crate) struct MaskStack<'py> {
+    pixels: Contiguous<'py, u8, numpy::IxDyn>,
+    pub(crate) n: usize,
+    pub(crate) h: u32,
+    pub(crate) w: u32,
+}
+
+impl MaskStack<'_> {
+    /// The pixels, mask `i` at `[i * h * w..(i + 1) * h * w]`.
+    pub(crate) fn as_slice(&self) -> &[u8] {
+        self.pixels.as_slice()
+    }
+}
+
+/// An `(n, H, W)` stack of masks, or one `(H, W)` mask as a stack of one, of
+/// dtype bool or uint8, in any memory layout.
+///
+/// A C-contiguous array is borrowed where it is, a bool one through a
+/// `uint8` view of the same bytes; any other layout (Fortran order, a strided
+/// or reversed view) is one row-major numpy copy ([`contiguous_array`]). The
+/// one-byte limit is `mask.encode`'s: a wider dtype is a `TypeError` naming
+/// it, because casting an `int16` 256 to `uint8` would clear a pixel without
+/// a word. A list, a tuple, or an object with `__array__` (a CPU torch
+/// tensor) goes through `numpy.asarray` first and is then held to the same
+/// rule.
+pub(crate) fn mask_stack<'py>(obj: &Bound<'py, PyAny>, name: &str) -> PyResult<MaskStack<'py>> {
+    let py = obj.py();
+    let array = if obj.is_instance_of::<numpy::PyUntypedArray>() {
+        obj.clone()
+    } else if obj.is_instance_of::<PyList>()
+        || obj.is_instance_of::<PyTuple>()
+        || obj.hasattr(pyo3::intern!(py, "__array__"))?
+    {
+        py.import("numpy")?
+            .getattr(pyo3::intern!(py, "asarray"))?
+            .call1((obj,))?
+    } else {
+        return Err(pyo3::exceptions::PyTypeError::new_err(format!(
+            "{name} must be a numpy array of dtype bool or uint8, got {}",
+            type_name(obj)
+        )));
+    };
+    let arr = array.cast::<numpy::PyUntypedArray>()?;
+    let dtype = arr.dtype();
+    let bytes = match (dtype.kind(), dtype.itemsize()) {
+        (b'u', 1) => array.clone(),
+        (b'b', 1) => array.call_method1(pyo3::intern!(py, "view"), (numpy::dtype::<u8>(py),))?,
+        _ => {
+            return Err(pyo3::exceptions::PyTypeError::new_err(format!(
+                "{name} has dtype {}; masks are bool or uint8 arrays (compare first, such as \
+                 `array > 0`, so no value is cut to fit)",
+                dtype.getattr(pyo3::intern!(py, "name"))?
+            )));
+        }
+    };
+    let shape = arr.shape();
+    let (n, h, w) = match *shape {
+        [h, w] => (1, h, w),
+        [n, h, w] => (n, h, w),
+        _ => {
+            return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                "{name} must have shape (n, H, W) or (H, W), got {shape:?}"
+            )));
+        }
+    };
+    let side = |v: usize| {
+        u32::try_from(v).map_err(|_| {
+            pyo3::exceptions::PyValueError::new_err(format!(
+                "{name} has a side of {v} pixels; a mask side is at most 2**32 - 1"
+            ))
+        })
+    };
+    let (h, w) = (side(h)?, side(w)?);
+    let pixels = contiguous_array::<u8, numpy::IxDyn>(&bytes, name, b"")?
+        .expect("a uint8 array of at most three dimensions is read");
+    Ok(MaskStack { pixels, n, h, w })
+}
+
+/// An `(n, K, 3)` keypoint argument as one flat `[x, y, v, ...]` list per
+/// row: a numpy array of any integer or float dtype in one pass
+/// ([`numeric_array`]), a nested sequence through `numpy.asarray` first.
+pub(crate) fn keypoints_arg(obj: &Bound<'_, PyAny>, name: &str) -> PyResult<Vec<Vec<f64>>> {
+    let py = obj.py();
+    let wrong_kind = || {
+        pyo3::exceptions::PyTypeError::new_err(format!(
+            "{name} must be an (n, K, 3) array of numbers, got {}",
+            type_name(obj)
+        ))
+    };
+    let array = if obj.is_instance_of::<numpy::PyUntypedArray>() {
+        obj.clone()
+    } else if obj.is_instance_of::<PyList>() || obj.is_instance_of::<PyTuple>() {
+        py.import("numpy")?
+            .getattr(pyo3::intern!(py, "asarray"))?
+            .call1((obj,))?
+    } else {
+        return Err(wrong_kind());
+    };
+    let arr = array.cast::<numpy::PyUntypedArray>()?;
+    let shape = arr.shape().to_vec();
+    if arr.is_empty() && shape.first() == Some(&0) {
+        return Ok(Vec::new());
+    }
+    if shape.len() != 3 || shape[2] != 3 {
+        return Err(pyo3::exceptions::PyValueError::new_err(format!(
+            "{name} must have shape (n, K, 3), got {shape:?}"
+        )));
+    }
+    let Some(values) = numeric_array::<numpy::Ix3>(&array, name)? else {
+        return Err(pyo3::exceptions::PyTypeError::new_err(format!(
+            "{name} has dtype {}; keypoints are numbers",
+            arr.dtype()
+        )));
+    };
+    Ok(values
+        .as_array()
+        .outer_iter()
+        .map(|row| row.iter().copied().collect())
+        .collect())
 }
 
 /// A 1-D bool argument — see [`f64_vec`]. The fast path matters even more

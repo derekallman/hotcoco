@@ -18,8 +18,12 @@ matrix), ``u64_vec`` (an id column), ``f64_vec`` and ``f64_matrix_arg`` (a
 float column, a box table, the similarity matrix, scores, and thresholds of
 ``primitives.greedy_match``, and the MOTChallenge rows of
 ``TrackingEval.update``), ``anns_from_array`` (a detection table),
-``flag_vec`` (``iscrowd``, ``gt_ignore``, ``dt_ignore``), ``bool_vec`` (``matched``), and the
-numpy scalars that ``extract_int`` reads inside a record.
+``flag_vec`` (``iscrowd``, ``gt_ignore``, ``dt_ignore``), ``bool_vec`` (``matched``),
+``mask_stack`` and ``keypoints_arg`` (the mask and keypoint columns of ``Masks``,
+``Annotations``, and ``Predictions``), the dict items of ``DetectionEval.update``
+(``boxes``, ``labels``, ``scores``, ``masks``, ``iscrowd``, ``area``, through
+``as_array`` and then the readers above), and the numpy scalars that
+``extract_int`` reads inside a record.
 
 ``fuzz_dropin.py`` does this for a dataset's spellings; this is the array
 half, small enough to run in CI. Add a row here for every spelling a review
@@ -30,7 +34,7 @@ from __future__ import annotations
 
 import numpy as np
 import pytest
-from hotcoco import COCO, metrics, primitives, semantic, tracking
+from hotcoco import COCO, Annotations, Masks, Predictions, detection, metrics, primitives, semantic, tracking
 
 INT_DTYPES = [np.int8, np.int16, np.int32, np.int64, np.uint8, np.uint16, np.uint32, np.uint64]
 FLOAT_DTYPES = [np.float16, np.float32, np.float64]
@@ -471,3 +475,204 @@ def test_a_numpy_scalar_frame_count_reads_as_the_int(value):
     ev = tracking.TrackingEval()
     ev.update("seq-a", [[1, 1, 0, 0, 5, 5]], [[1, 1, 0, 0, 5, 5]], num_frames=value)
     assert ev.compute().per_group["seq-a"]["Frames"] == 1
+
+
+# --- the data model: Annotations, Predictions, and Masks -------------------------
+
+# Each class reads every column through the readers above. A row here holds one
+# column in every spelling to what the same values give as plain lists.
+OBJECT_CLASSES = [Annotations, Predictions]
+
+
+def objects(cls, **columns):
+    columns.setdefault("labels", CATEGORY_IDS.tolist())
+    return cls(**columns)
+
+
+@pytest.mark.parametrize("keyword", ["xyxy", "xywh", "cxcywh"])
+@pytest.mark.parametrize("cls", OBJECT_CLASSES, ids=lambda c: c.__name__)
+@pytest.mark.parametrize("layout", LAYOUTS)
+@pytest.mark.parametrize("dtype", INT_DTYPES + FLOAT_DTYPES, ids=lambda d: np.dtype(d).name)
+def test_object_boxes_read_the_same_in_every_spelling(dtype, layout, cls, keyword):
+    want = objects(cls, **{keyword: BOXES.tolist()})
+    got = objects(cls, **{keyword: spelled(BOXES, dtype, layout)})
+    assert np.array_equal(getattr(want, keyword), BOXES)
+    for name in ("xyxy", "xywh", "cxcywh"):
+        assert np.array_equal(getattr(got, name), getattr(want, name))
+    assert not np.array_equal(want.xyxy, objects(cls, **{keyword: BOXES.T.copy().tolist()}).xyxy)
+
+
+@pytest.mark.parametrize("cls", OBJECT_CLASSES, ids=lambda c: c.__name__)
+@pytest.mark.parametrize("layout", COLUMN_LAYOUTS)
+@pytest.mark.parametrize("dtype", INT_DTYPES + FLOAT_DTYPES, ids=lambda d: np.dtype(d).name)
+def test_object_id_columns_read_the_same_in_every_spelling(dtype, layout, cls):
+    got = cls(labels=spelled_column(CATEGORY_IDS, dtype, layout), image_ids=spelled_column(IMAGE_IDS, dtype, layout))
+    assert got.labels.dtype == np.int64 and got.labels.tolist() == CATEGORY_IDS.tolist()
+    assert got.image_ids.dtype == np.int64 and got.image_ids.tolist() == IMAGE_IDS.tolist()
+
+
+@pytest.mark.parametrize("cls", OBJECT_CLASSES, ids=lambda c: c.__name__)
+@pytest.mark.parametrize("layout", COLUMN_LAYOUTS)
+@pytest.mark.parametrize("dtype", INT_DTYPES + FLOAT_DTYPES, ids=lambda d: np.dtype(d).name)
+def test_an_object_area_column_reads_the_same_in_every_spelling(dtype, layout, cls):
+    got = objects(cls, area=spelled_column(AREAS, dtype, layout))
+    assert got.area.dtype == np.float64 and got.area.tolist() == AREAS.tolist()
+
+
+@pytest.mark.parametrize("layout", COLUMN_LAYOUTS)
+@pytest.mark.parametrize("dtype", FLOAT_DTYPES, ids=lambda d: np.dtype(d).name)
+def test_a_prediction_score_column_reads_the_same_in_every_spelling(dtype, layout):
+    got = objects(Predictions, scores=spelled_column(SCORES, dtype, layout))
+    assert got.scores.dtype == np.float64 and got.scores.tolist() == SCORES.tolist()
+
+
+@pytest.mark.parametrize("cls", OBJECT_CLASSES, ids=lambda c: c.__name__)
+@pytest.mark.parametrize("layout", COLUMN_LAYOUTS)
+@pytest.mark.parametrize("dtype", [np.bool_] + INT_DTYPES, ids=lambda d: np.dtype(d).name)
+def test_an_object_crowd_column_reads_the_same_in_every_spelling(dtype, layout, cls):
+    got = objects(cls, crowd=spelled_column(FLAGS, dtype, layout))
+    assert got.crowd.dtype == np.bool_ and got.crowd.tolist() == MATCHED
+
+
+# Multiples of 1/8, exact in every float dtype; (4, 2, 3) is not square on any
+# pair of axes, so a buffer read in the wrong order cannot keep its values.
+KEYPOINTS = (np.arange(24, dtype=np.float64) / 8).reshape(4, 2, 3)
+
+
+@pytest.mark.parametrize("cls", OBJECT_CLASSES, ids=lambda c: c.__name__)
+@pytest.mark.parametrize("layout", LAYOUTS)
+@pytest.mark.parametrize("dtype", FLOAT_DTYPES, ids=lambda d: np.dtype(d).name)
+def test_object_keypoints_read_the_same_in_every_spelling(dtype, layout, cls):
+    got = objects(cls, keypoints=spelled(KEYPOINTS, dtype, layout))
+    assert got.keypoints.dtype == np.float64 and np.array_equal(got.keypoints, KEYPOINTS)
+    assert np.array_equal(objects(cls, keypoints=KEYPOINTS.tolist()).keypoints, KEYPOINTS)
+
+
+# Four masks of 5 by 7 pixels: no two axes are the same length, so a stack read
+# column-major, or along the wrong axis, is a different set of masks.
+MASKS = RNG.integers(0, 2, (4, 5, 7), dtype=np.int64).astype(bool)
+MASK_DTYPES = [np.bool_, np.uint8]
+
+
+def test_the_mask_stack_tells_its_spellings_apart():
+    """A buffer read in the wrong order must change the answer, or a misread one would pass."""
+    want = Masks.from_arrays(MASKS)
+    assert want.to_arrays().dtype == np.bool_ and np.array_equal(want.to_arrays(), MASKS)
+    assert want.area.tolist() == MASKS.sum(axis=(1, 2)).tolist()
+    column_major = np.ascontiguousarray(MASKS.transpose(0, 2, 1)).reshape(MASKS.shape)
+    assert Masks.from_arrays(column_major).to_rle() != want.to_rle()
+
+
+@pytest.mark.parametrize("layout", LAYOUTS)
+@pytest.mark.parametrize("dtype", MASK_DTYPES, ids=lambda d: np.dtype(d).name)
+def test_a_mask_stack_reads_the_same_in_every_spelling(dtype, layout):
+    want = Masks.from_arrays(MASKS)
+    got = Masks.from_arrays(spelled(MASKS, dtype, layout))
+    assert got.to_rle() == want.to_rle()
+    assert np.array_equal(got.to_arrays(), MASKS)
+    # One mask is a batch of one, in every spelling too.
+    one = Masks.from_arrays(spelled(MASKS[1], dtype, layout))
+    assert one.to_rle() == want[1].to_rle()
+
+
+@pytest.mark.parametrize("cls", OBJECT_CLASSES, ids=lambda c: c.__name__)
+@pytest.mark.parametrize("layout", LAYOUTS)
+@pytest.mark.parametrize("dtype", MASK_DTYPES, ids=lambda d: np.dtype(d).name)
+def test_an_object_mask_column_reads_the_same_in_every_spelling(dtype, layout, cls):
+    got = objects(cls, masks=spelled(MASKS, dtype, layout))
+    assert got.masks.to_rle() == Masks.from_arrays(MASKS).to_rle()
+
+
+def test_a_uint8_mask_stack_takes_any_nonzero_byte_as_foreground():
+    assert np.array_equal(Masks.from_arrays(MASKS.astype(np.uint8) * 255).to_arrays(), MASKS)
+
+
+@pytest.mark.parametrize("shape", [(0, 5, 7), (3, 0, 7), (3, 5, 0), (0, 0, 0), (1, 1, 1)], ids=str)
+@pytest.mark.parametrize("dtype", MASK_DTYPES, ids=lambda d: np.dtype(d).name)
+def test_a_degenerate_mask_stack_is_that_many_empty_masks(shape, dtype):
+    got = Masks.from_arrays(np.zeros(shape, dtype))
+    assert len(got) == shape[0] and got.area.tolist() == [0] * shape[0]
+    assert got.sizes.tolist() == [list(shape[1:])] * shape[0]
+
+
+# --- DetectionEval.update with dict items ---------------------------------------
+
+# A training loop's batch is two lists of dicts of arrays, read by the same
+# readers as the columns above. A row here holds one key in every spelling to
+# the report the same values give as plain lists.
+CORNERS = BOXES.copy()
+CORNERS[:, 2:] += CORNERS[:, :2]  # [x1, y1, x2, y2]; fits every integer dtype
+
+
+def dict_report(geometry="box", **spelled_keys):
+    """One image, its four objects predicted exactly, with ``spelled_keys``
+    replacing a key of the ground truth (``boxes``, ``labels``, ``masks``) or of
+    the predictions (``pred_boxes``, ``pred_labels``, ``pred_masks``, ``scores``)."""
+    truth = {"boxes": CORNERS.tolist(), "labels": CATEGORY_IDS.tolist()}
+    output = {"boxes": CORNERS.tolist(), "labels": CATEGORY_IDS.tolist(), "scores": SCORES.tolist()}
+    if geometry == "mask":
+        truth["masks"], output["masks"] = MASKS.copy(), MASKS.copy()
+    for key, value in spelled_keys.items():
+        if key.startswith("pred_") or key == "scores":
+            output[key.removeprefix("pred_")] = value
+        else:
+            truth[key] = value
+    ev = detection.DetectionEval(geometry, categories=CATEGORIES)
+    ev.update([truth], [output])
+    return ev.compute().to_dict()
+
+
+def test_the_dict_report_tells_its_values_apart():
+    """A key read in the wrong order must change the report, or a misread one would pass."""
+    want = dict_report()
+    assert want["metrics"]["AP"] == 1.0
+    assert dict_report(boxes=CORNERS.T.copy().tolist()) != want
+    assert dict_report(labels=CATEGORY_IDS[::-1].tolist()) != want
+    assert dict_report(scores=SCORES[::-1].tolist()) == want, "every prediction is right, so rank changes nothing"
+    assert dict_report(pred_labels=[1, 1, 1, 2], scores=SCORES.tolist()) != dict_report(
+        pred_labels=[1, 1, 1, 2], scores=SCORES[::-1].tolist()
+    )
+    assert dict_report("mask")["metrics"]["AP"] == 1.0
+    column_major = np.ascontiguousarray(MASKS.transpose(0, 2, 1)).reshape(MASKS.shape)
+    assert dict_report("mask", masks=column_major) != dict_report("mask")
+
+
+@pytest.mark.parametrize("key", ["boxes", "pred_boxes"])
+@pytest.mark.parametrize("layout", LAYOUTS)
+@pytest.mark.parametrize("dtype", INT_DTYPES + FLOAT_DTYPES, ids=lambda d: np.dtype(d).name)
+def test_dict_boxes_read_the_same_in_every_spelling(dtype, layout, key):
+    assert dict_report(**{key: spelled(CORNERS, dtype, layout)}) == dict_report()
+
+
+@pytest.mark.parametrize("key", ["labels", "pred_labels"])
+@pytest.mark.parametrize("layout", COLUMN_LAYOUTS)
+@pytest.mark.parametrize("dtype", INT_DTYPES + FLOAT_DTYPES, ids=lambda d: np.dtype(d).name)
+def test_dict_labels_read_the_same_in_every_spelling(dtype, layout, key):
+    assert dict_report(**{key: spelled_column(CATEGORY_IDS, dtype, layout)}) == dict_report()
+
+
+@pytest.mark.parametrize("layout", COLUMN_LAYOUTS)
+@pytest.mark.parametrize("dtype", FLOAT_DTYPES, ids=lambda d: np.dtype(d).name)
+def test_dict_scores_read_the_same_in_every_spelling(dtype, layout):
+    wrong = {"pred_labels": [1, 1, 1, 2]}  # a wrong label, so the ranking decides AP
+    got = dict_report(scores=spelled_column(SCORES, dtype, layout), **wrong)
+    assert got == dict_report(**wrong)
+
+
+@pytest.mark.parametrize("key", ["masks", "pred_masks"])
+@pytest.mark.parametrize("layout", LAYOUTS)
+@pytest.mark.parametrize("dtype", MASK_DTYPES, ids=lambda d: np.dtype(d).name)
+def test_dict_masks_read_the_same_in_every_spelling(dtype, layout, key):
+    assert dict_report("mask", **{key: spelled(MASKS, dtype, layout)}) == dict_report("mask")
+
+
+@pytest.mark.parametrize("layout", COLUMN_LAYOUTS)
+@pytest.mark.parametrize("dtype", [np.bool_] + INT_DTYPES + FLOAT_DTYPES, ids=lambda d: np.dtype(d).name)
+def test_dict_crowd_flags_and_areas_read_the_same_in_every_spelling(dtype, layout):
+    flags = [0, 1, 0, 0]
+    want = dict_report(iscrowd=flags, area=AREAS.tolist())
+    assert want != dict_report(iscrowd=[1, 0, 0, 0], area=AREAS.tolist())
+    got = dict_report(iscrowd=spelled_column(flags, dtype, layout), area=AREAS.tolist())
+    assert got == want
+    if dtype is not np.bool_:
+        assert dict_report(iscrowd=flags, area=spelled_column(AREAS, dtype, layout)) == want

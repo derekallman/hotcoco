@@ -21,7 +21,7 @@ import warnings
 import hotcoco
 import numpy as np
 import pytest
-from hotcoco import COCO, COCOeval, __version__, panoptic, semantic, tracking
+from hotcoco import COCO, COCOeval, Dataset, Predictions, __version__, detection, panoptic, semantic, tracking
 
 IMAGES = [{"id": 1, "width": 100, "height": 100}]
 CATS = [{"id": 1, "name": "thing", "isthing": 1}]
@@ -52,6 +52,15 @@ def _run_detection(ev):
     ev.summarize()
 
 
+def _native_detection():
+    return detection.DetectionEval("box")
+
+
+def _update_native_detection(ev):
+    gt = Dataset.from_dict({"images": IMAGES, "annotations": [GT], "categories": CATS})
+    ev.update(gt, Predictions.from_records([DT]))
+
+
 def _panoptic():
     return panoptic.PanopticEval(_gt(), _gt())
 
@@ -77,6 +86,7 @@ def _update_tracking(ev):
 # family -> (a fresh evaluator, the step that gives it something to report)
 FAMILIES = {
     "detection": (_detection, _run_detection),
+    "detection-native": (_native_detection, _update_native_detection),
     "panoptic": (_panoptic, lambda ev: ev.evaluate()),
     "semantic": (_semantic, _update_semantic),
     "tracking": (_tracking, _update_tracking),
@@ -88,6 +98,7 @@ RESULT_READERS = {
     "panoptic": ["stats", "results", "report", "summarize", "summary_lines", "eval_imgs"],
     "semantic": ["stats", "results", "report", "summarize", "summary_lines"],
     "tracking": ["compute", "sequence_curves"],
+    "detection-native": ["compute"],
 }
 RESULT_READERS["semantic"].append("compute")
 
@@ -148,6 +159,8 @@ NOT_RESULT_READERS = {
         "class_names",
     },
     "tracking": {"update", "update_folders", "merge", "benchmark", "clear_threshold", "identity_threshold"},
+    # `categories` is the evaluator's own state: None until something fixes them.
+    "detection-native": {"update", "merge", "geometry", "protocol", "categories"},
 }
 # Panoptic's `compute()` evaluates first when `evaluate()` has not run, so it
 # is a step, not a reader that raises.
@@ -248,7 +261,7 @@ REPORT_MEMBERS = {
     "save",
     "load",
 }
-COMPUTING = ["panoptic", "semantic", "tracking"]
+COMPUTING = ["detection-native", "panoptic", "semantic", "tracking"]
 
 
 def _computed(family):
@@ -265,7 +278,7 @@ def test_compute_returns_the_one_report(family):
     ev, report = _computed(family)
     assert type(report) is hotcoco.Report
     assert {n for n in dir(report) if not n.startswith("_")} == REPORT_MEMBERS
-    assert report.task == family
+    assert report.task == family.removesuffix("-native")
     assert report.hotcoco_version == __version__
     assert report.metrics is report.metrics, "the same dict on every read"
     assert all(v is None or isinstance(v, float) for v in report.metrics.values())

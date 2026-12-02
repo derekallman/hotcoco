@@ -9,9 +9,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- **A data model, in preview.** `hotcoco.Dataset` reads as a list of `Image`s, with
+  its `Annotations` as numpy columns and its `Classes` keyed by label; `Predictions`
+  adds `scores`, and `Masks` holds arrays, RLE, or polygons. All are immutable, with
+  `filter`, `split`, `sample`, `merge`, `map_labels`, `stats`, and `healthcheck`.
+  Names might change before 2.0. See [Data model](https://derekallman.github.io/hotcoco/api/data/).
+- **`hotcoco.detection.DetectionEval`, in preview.** `DetectionEval("box")` takes a
+  `Dataset` and `Predictions`, or a validation loop's batch as two lists of
+  torchvision-style dicts, in any number of `update()` calls; it `merge()`s shards,
+  pickles, and returns a `Report` from `compute()` with `COCOeval`'s numbers.
+  See [detection](https://derekallman.github.io/hotcoco/api/detection/).
+- **Rust: `Predictions`, `BoxDetections`, `BoxFormat`, and `DetectionEval`**, the core
+  of the same API. `COCO::load_res` now reads its file through `Predictions`'s reader.
+
 ### Changed
 
+- **`COCO.save` writes each record with the fields it has.** An optional annotation
+  or image field with no value, such as `segmentation`, `keypoints`, `score`, or
+  `coco_url`, is left out where 1.5 wrote `null`. `iscrowd` is written as `0` or `1`,
+  `info` is omitted when there is none, and `licenses` when it is empty. A reader
+  that indexes an optional key directly needs `.get()`.
+- The [dataset browser](https://derekallman.github.io/hotcoco/guide/browse/) is
+  documented as experimental in
+  [Stability and versions](https://derekallman.github.io/hotcoco/getting-started/stability/).
+
 ### Fixed
+
+- The `TrackingEval` docstring showed `summarize()` and `results()`, which 1.5 removed
+  from it; it now shows `compute()`.
 
 ## [1.5.0] - 2026-11-23
 

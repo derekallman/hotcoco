@@ -20,6 +20,7 @@ mod compare;
 mod confusion;
 mod dets;
 mod diagnostics;
+mod eval;
 mod evaluate;
 pub mod expand;
 pub mod hierarchy;
@@ -42,6 +43,7 @@ pub use diagnostics::{
     AnnotationIndex, DtStatus, ErrorProfile, GtStatus, ImageDiagnostics, ImageSummary, LabelError,
     LabelErrorType,
 };
+pub use eval::{DetectionEval, ImageUpdate};
 pub use matching::{EvalImg, IouMatrix};
 pub use mode::{EvalMode, FreqGroup};
 pub use results::{EvalParams, EvalResults};
@@ -53,7 +55,7 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use crate::coco::{AreaRule, COCO};
+use crate::coco::{AreaRule, COCO, GtSource};
 use crate::detection::hierarchy::Hierarchy;
 use crate::error::Error;
 use crate::params::{IouType, Params};
@@ -201,9 +203,11 @@ impl Stage {
 /// # }
 /// ```
 pub struct COCOeval {
-    coco_gt: Arc<COCO>,
-    /// What the matcher reads of `coco_gt`, filled whenever it is assigned.
-    gt_table: crate::table::GroundTruthTable,
+    /// The ground truth: a `COCO` and the table filled from it, or the
+    /// columns of a `data::Dataset` — see [`dets::GtHandle`]. Read through
+    /// [`coco_gt`](Self::coco_gt), or [`gts`](Self::gts) on the paths that
+    /// can take the columns.
+    gt: dets::GtHandle,
     /// The detections: a results `COCO`, or the columns `load_res` kept for
     /// an array of boxes — see [`dets::DtHandle`]. Read through
     /// [`coco_dt`](Self::coco_dt), or [`dets`](Self::dets) on the paths that
@@ -288,20 +292,49 @@ impl COCOeval {
     /// `params.max_dets`, which `LVISEval` does not pass to `LVISResults`.
     /// A set [`COCO::cap_detections_per_image`] already capped is kept as is.
     fn with_mode(
-        coco_gt: impl Into<Arc<COCO>>,
+        gt: GtSource,
         dt: dets::DtSource,
         params: Params,
         eval_mode: EvalMode,
         hierarchy: Option<Hierarchy>,
     ) -> Self {
-        let mut coco_gt: Arc<COCO> = coco_gt.into();
-        // A missing area would read as 0 and put the object in `small`.
-        fill_areas(&mut coco_gt, AreaRule::Instance);
+        // A ground truth held as columns has the table a box, keypoint, or
+        // mask evaluation reads, its areas filled, and lends its keypoints
+        // and masks.
+        // Anything else reads the records, so it takes the ones built for
+        // its geometry and fills its table from the result.
+        let gt = match gt {
+            GtSource::Columns(columns) if dets::reads_columns(params.iou_type, eval_mode) => {
+                dets::GtHandle::Columns(columns)
+            }
+            gt => {
+                let mut coco_gt = match &gt {
+                    GtSource::Records(coco) => Arc::clone(coco),
+                    GtSource::Columns(columns) => {
+                        Arc::clone(columns.evaluated_coco(params.iou_type))
+                    }
+                };
+                // A missing area would read as 0 and put the object in `small`.
+                fill_areas(&mut coco_gt, AreaRule::Instance);
+                dets::GtHandle::records(coco_gt)
+            }
+        };
         // Columns are box results, every one with the area `load_res` gives
         // it: in COCO mode, nothing to cap or fill, and their table is the one
-        // to read. Any other mode changes the records, so it takes them and
+        // to read. LVIS changes box results in one way, its cap on an image's
+        // detections, so columns with no image over the cap are read as they
+        // are too. Anything else changes the records, so it takes them and
         // fills its table from the result.
-        let dt = if let (dets::DtSource::Columns(columns), EvalMode::Coco) = (&dt, eval_mode) {
+        let as_columns = match (&dt, eval_mode) {
+            (dets::DtSource::Columns(columns), EvalMode::Coco) => Some(columns),
+            (dets::DtSource::Columns(columns), EvalMode::Lvis)
+                if !columns.any_image_over(crate::coco::LVIS_MAX_DETS_PER_IMAGE) =>
+            {
+                Some(columns)
+            }
+            _ => None,
+        };
+        let dt = if let Some(columns) = as_columns {
             dets::DtHandle::Columns(Arc::clone(columns))
         } else {
             let mut coco_dt = match dt {
@@ -317,8 +350,7 @@ impl COCOeval {
             dets::DtHandle::records(coco_dt)
         };
         COCOeval {
-            gt_table: crate::table::GroundTruthTable::from_records(&coco_gt.dataset.annotations),
-            coco_gt,
+            gt,
             dt,
             params,
             eval_imgs: std::sync::OnceLock::new(),
@@ -336,6 +368,19 @@ impl COCOeval {
             eval_mode,
             hierarchy,
         }
+    }
+
+    /// Take out of this evaluator the inputs something else holds too,
+    /// leaving empty ones in their place, for an evaluator about to be freed
+    /// off the caller's thread: dropping what is returned lets go of the
+    /// shared inputs here, and frees nothing the caller still holds.
+    fn release_shared_inputs(&mut self) -> (Option<dets::GtHandle>, Option<dets::DtHandle>) {
+        let empty = || Arc::new(COCO::from_dataset(crate::types::Dataset::default()));
+        let gt = (self.gt.is_shared())
+            .then(|| std::mem::replace(&mut self.gt, dets::GtHandle::records(empty())));
+        let dt = (self.dt.is_shared())
+            .then(|| std::mem::replace(&mut self.dt, dets::DtHandle::records(empty())));
+        (gt, dt)
     }
 
     /// An evaluator in the state `evaluate()` leaves, from cells matched
@@ -359,7 +404,7 @@ impl COCOeval {
             not_exhaustive: HashMap::new(),
         };
         let mut ev = Self::with_mode(
-            coco_gt,
+            GtSource::Records(Arc::new(coco_gt)),
             dets::DtSource::Records(Arc::new(COCO::from_dataset(
                 crate::types::Dataset::default(),
             ))),
@@ -382,7 +427,7 @@ impl COCOeval {
         iou_type: IouType,
     ) -> Self {
         Self::with_mode(
-            coco_gt,
+            GtSource::Records(coco_gt.into()),
             dets::DtSource::Records(coco_dt.into()),
             EvalMode::Coco.default_params(iou_type),
             EvalMode::Coco,
@@ -404,7 +449,7 @@ impl COCOeval {
         iou_type: IouType,
     ) -> Self {
         Self::with_mode(
-            coco_gt,
+            GtSource::Records(coco_gt.into()),
             dets::DtSource::Columns(columns),
             EvalMode::Coco.default_params(iou_type),
             EvalMode::Coco,
@@ -417,7 +462,7 @@ impl COCOeval {
     /// evaluator's own copy ([`COCO::fill_missing_areas`]), and Open Images
     /// [`evaluate`](Self::evaluate) replaces it with an expanded copy.
     pub fn coco_gt(&self) -> &Arc<COCO> {
-        &self.coco_gt
+        self.gt.coco()
     }
 
     /// The detection dataset this evaluator reads — see [`coco_gt`](Self::coco_gt).
@@ -435,7 +480,7 @@ impl COCOeval {
 
     /// What the matcher reads of the ground truth — see [`dets`](Self::dets).
     fn gts(&self) -> dets::Gts<'_> {
-        dets::Gts::new(&self.coco_gt, &self.gt_table)
+        self.gt.gts()
     }
 
     /// Per-image evaluation results (sparse — indexed by image position).
@@ -543,7 +588,7 @@ impl COCOeval {
             .filter(|_| self.stage >= Stage::Accumulated)
             .map(|eval| eval.params.clone());
         Some(Replay {
-            coco_gt: Arc::clone(self.unexpanded_gt.as_ref().unwrap_or(&self.coco_gt)),
+            coco_gt: Arc::clone(self.unexpanded_gt.as_ref().unwrap_or(self.coco_gt())),
             coco_dt: Arc::clone(self.unexpanded_dt.as_ref().unwrap_or(self.coco_dt())),
             evaluated,
             accumulated,
@@ -945,12 +990,12 @@ impl COCOeval {
     /// and without touching state.
     pub(in crate::detection) fn resolved_ids(&self) -> (Cow<'_, [u64]>, Cow<'_, [u64]>) {
         let img_ids = if self.params.img_ids.is_empty() {
-            Cow::Owned(self.coco_gt.get_img_ids(&[], &[]))
+            Cow::Owned(self.gt.img_ids())
         } else {
             Cow::Borrowed(self.params.img_ids.as_slice())
         };
         let cat_ids = if self.params.cat_ids.is_empty() {
-            Cow::Owned(self.coco_gt.get_cat_ids(&[], &[], &[]))
+            Cow::Owned(self.gt.cat_ids())
         } else {
             Cow::Borrowed(self.params.cat_ids.as_slice())
         };
@@ -993,7 +1038,7 @@ impl COCOeval {
         iou_type: IouType,
     ) -> Self {
         Self::with_mode(
-            coco_gt,
+            GtSource::Records(coco_gt.into()),
             dets::DtSource::Records(coco_dt.into()),
             EvalMode::Lvis.default_params(iou_type),
             EvalMode::Lvis,
@@ -1028,7 +1073,7 @@ impl COCOeval {
         hierarchy: Option<Hierarchy>,
     ) -> Self {
         Self::with_mode(
-            coco_gt,
+            GtSource::Records(coco_gt.into()),
             dets::DtSource::Records(coco_dt.into()),
             EvalMode::OpenImages.default_params(IouType::Bbox),
             EvalMode::OpenImages,

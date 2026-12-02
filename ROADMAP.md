@@ -11,11 +11,11 @@ are planned; a version number is assigned when one is ready to ship.
 
 ## Near term
 
-- **2.0: one native API** — `Dataset` and `Predictions` that load the community
-  formats and what models return in memory, every evaluator with `update`, `merge`,
-  and `compute()`, and the pycocotools and lvis-api surfaces rebuilt on them. The
-  hotcoco extras on those surfaces warn for a release, then go; see
-  [Stability and versions](https://derekallman.github.io/hotcoco/getting-started/stability/).
+- **2.0: one native API** — `Dataset` and `Predictions` loading the other community
+  formats (YOLO, VOC, CVAT, DOTA, Open Images) and framework outputs, the analyses and
+  Open Images on `DetectionEval`, panoptic `update()`, and the pycocotools and lvis-api
+  surfaces rebuilt on them. The hotcoco extras on those surfaces warn for a release,
+  then go; see [Stability and versions](https://derekallman.github.io/hotcoco/getting-started/stability/).
 
 - **HTML evaluation report** — one self-contained HTML file per eval run:
   headline metrics, provenance, PR curves, and error impact at a glance, with

@@ -27,6 +27,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::coco::COCO;
 use crate::params::{AreaRange, IouType, Params};
+use crate::primitives::sim::worth_parallel;
 use crate::types::{Annotation, Category, Dataset, Image};
 
 use super::matching::Cells;
@@ -171,15 +172,75 @@ impl StreamingEval {
         &self,
         anns: impl IntoIterator<Item = &'a Annotation>,
     ) -> Vec<u64> {
+        self.unknown_ids(anns.into_iter().map(|a| a.category_id))
+    }
+
+    /// [`unknown_category_ids`](Self::unknown_category_ids) over category ids.
+    pub(super) fn unknown_ids(&self, ids: impl IntoIterator<Item = u64>) -> Vec<u64> {
         if !self.params.use_cats {
             return Vec::new();
         }
         super::sorted_unique(
-            anns.into_iter()
-                .map(|a| a.category_id)
+            ids.into_iter()
                 .filter(|&id| self.categories.get_cat(id).is_none())
                 .collect(),
         )
+    }
+
+    /// Add categories the evaluator was not built with, for a run whose
+    /// categories are inferred from the labels it sees. With
+    /// `refill_cat_ids`, `params.cat_ids` becomes every category's id, as
+    /// [`new`](Self::new) fills an empty one.
+    ///
+    /// A category added after some images were matched changes none of their
+    /// cells: an image has a cell only for a category it has an annotation
+    /// or a detection of, and the label was not seen in any of them.
+    pub(super) fn add_categories(&mut self, categories: Vec<Category>, refill_cat_ids: bool) {
+        let mut all = std::mem::take(&mut self.categories.dataset.categories);
+        all.extend(categories);
+        self.categories = COCO::from_dataset(Dataset {
+            categories: all,
+            ..Default::default()
+        });
+        if refill_cat_ids {
+            self.params.cat_ids = self.categories.get_cat_ids(&[], &[], &[]);
+        }
+    }
+
+    /// The categories and `params.cat_ids`, for undoing
+    /// [`add_categories`](Self::add_categories).
+    pub(super) fn category_state(&self) -> (Vec<Category>, Vec<u64>) {
+        (
+            self.categories.dataset.categories.clone(),
+            self.params.cat_ids.clone(),
+        )
+    }
+
+    /// Put back what [`category_state`](Self::category_state) returned.
+    pub(super) fn restore_category_state(
+        &mut self,
+        (categories, cat_ids): (Vec<Category>, Vec<u64>),
+    ) {
+        self.categories = COCO::from_dataset(Dataset {
+            categories,
+            ..Default::default()
+        });
+        self.params.cat_ids = cat_ids;
+    }
+
+    /// The categories the evaluator was built with, or has added.
+    pub(super) fn categories(&self) -> &[Category] {
+        &self.categories.dataset.categories
+    }
+
+    /// The images of `ids` this evaluator evaluates, sorted and without
+    /// duplicates: all of them, or those in a non-empty `params.img_ids`.
+    pub(super) fn image_scope(&self, ids: impl IntoIterator<Item = u64>) -> Vec<u64> {
+        let mut ids = super::sorted_unique(ids.into_iter().collect());
+        if !self.params.img_ids.is_empty() {
+            ids.retain(|id| self.params.img_ids.binary_search(id).is_ok());
+        }
+        ids
     }
 
     /// Match a batch of images' ground truth against their detections now.
@@ -224,10 +285,7 @@ impl StreamingEval {
             return Err(crate::error::Error::UnknownCategoryIds(unknown));
         }
 
-        let mut ids = super::sorted_unique(images.iter().map(|img| img.id).collect());
-        if !self.params.img_ids.is_empty() {
-            ids.retain(|id| self.params.img_ids.binary_search(id).is_ok());
-        }
+        let ids = self.image_scope(images.iter().map(|img| img.id));
         if ids.is_empty() {
             return Ok(());
         }
@@ -262,21 +320,42 @@ impl StreamingEval {
             keep_rasterized_masks_of_arealess(&mut gt);
         }
         let dt = gt.load_res_anns(dt_anns)?;
+        self.match_batch(
+            crate::coco::GtSource::Records(std::sync::Arc::new(gt)),
+            super::dets::DtSource::Records(std::sync::Arc::new(dt)),
+            ids,
+        )
+    }
 
+    /// Match the images `ids` of `gt` against `dt` and keep their cells:
+    /// the part of [`update`](Self::update) after its datasets exist. `ids`
+    /// is sorted, without duplicates, and inside the evaluator's scope (see
+    /// [`image_scope`](Self::image_scope)).
+    pub(super) fn match_batch(
+        &mut self,
+        gt: crate::coco::GtSource,
+        dt: super::dets::DtSource,
+        ids: Vec<u64>,
+    ) -> crate::error::Result<()> {
         // This batch's ids are the run's scope: `evaluate()` keeps a non-empty
         // `img_ids` as given, so it filters its pairs through these few rather
         // than the whole run's list.
         let mut params = self.params.clone();
         params.img_ids.clone_from(&ids);
-        let mut ev = COCOeval::with_mode(
-            gt,
-            super::dets::DtSource::Records(std::sync::Arc::new(dt)),
-            params,
-            self.eval_mode,
-            None,
-        );
+        let mut ev = COCOeval::with_mode(gt, dt, params, self.eval_mode, None);
         ev.evaluate()?;
         let cells = std::mem::take(&mut ev.cells);
+        // The evaluator still holds the batch's IoU matrices, one vector per
+        // scored pair: a large batch's are freed off this thread, as a large
+        // evaluator's are when it is dropped with its cells. Inputs the
+        // caller holds too are let go here first: a caller that drops its
+        // own handle while the job waits would leave the job to free them,
+        // on the pool the caller's next step runs on.
+        if worth_parallel(cells.len()) {
+            let shared = ev.release_shared_inputs();
+            crate::primitives::sim::drop_in_background(ev);
+            drop(shared);
+        }
 
         // `evaluate()` sorts its pairs by (image, category), so each image is
         // one contiguous run — empty for an image with nothing to match, which
@@ -332,6 +411,80 @@ impl StreamingEval {
                 .map(|(id, (batch, range))| (id, (batch + offset, range))),
         );
         Ok(())
+    }
+
+    /// This evaluator with every image id moved up by `offset`: the same
+    /// images in the same order, under ids no evaluator numbered from 1
+    /// through `offset` has used.
+    ///
+    /// Every cell is written again through the arena's own writer, with its
+    /// scores, counts, and flags as they are and its image id moved, so
+    /// what `finalize()` feeds `accumulate()` differs in the ids alone.
+    /// [`DetectionEval::merge`](super::DetectionEval::merge) uses it to fold
+    /// in a shard that numbered its images by position, as this one did.
+    pub(super) fn with_image_ids_moved(self, offset: u64) -> StreamingEval {
+        use crate::primitives::greedy::ThreshMatrix;
+        use rustc_hash::FxHashMap;
+
+        use super::matching::CellRef;
+
+        if offset == 0 {
+            return self;
+        }
+        let live = self.live_cells();
+        let n_thr = self.params.iou_thrs.len();
+        let n_areas = self.params.area_ranges.len();
+        let pairs: Vec<(u64, u64)> = (0..live.len()).map(|p| live.ids(p)).collect();
+        // An image has one pair per category, so the ids name a pair.
+        let position: FxHashMap<(u64, u64), usize> =
+            pairs.iter().enumerate().map(|(p, &ids)| (ids, p)).collect();
+        let cells = Cells::build(
+            &self.params,
+            &pairs,
+            None,
+            |image, category| {
+                position
+                    .get(&(image, category))
+                    .map(|&p| live.scores(p).len())
+            },
+            |run, writer| {
+                // One run, so `run` is `pairs` and a position in it is a pair.
+                for (p, &(image, category)) in run.iter().enumerate() {
+                    let scores = live.scores(p);
+                    writer.begin_pair(image + offset, category, scores);
+                    let mut matched = ThreshMatrix::new(n_thr, scores.len(), false);
+                    let mut ignore = ThreshMatrix::new(n_thr, scores.len(), false);
+                    for area in 0..n_areas {
+                        let cell = CellRef::new(p, area);
+                        let block = live.block(cell);
+                        for t in 0..n_thr {
+                            for d in 0..scores.len() {
+                                matched.row_mut(t)[d] = block.matched(d, t..t + 1) != 0;
+                                ignore.row_mut(t)[d] = block.ignore(d, t..t + 1) != 0;
+                            }
+                        }
+                        writer.push_area(live.num_gt(cell), &matched, &ignore);
+                    }
+                }
+            },
+        );
+        let mut start = 0;
+        let images = self
+            .images
+            .iter()
+            .map(|(&id, (_, range))| {
+                let run = start..start + range.len();
+                start = run.end;
+                (id + offset, (0, run))
+            })
+            .collect();
+        StreamingEval {
+            params: self.params,
+            eval_mode: self.eval_mode,
+            categories: self.categories,
+            batches: vec![cells],
+            images,
+        }
     }
 
     /// The evaluator's state as bytes, for `from_bytes` to restore in this or
@@ -484,13 +637,33 @@ impl StreamingEval {
     pub fn finalize(self) -> COCOeval {
         let cells = self.live_cells();
         let StreamingEval {
-            mut params,
+            params,
             eval_mode,
             categories,
             images,
             ..
         } = self;
+        Self::finalized_from(params, eval_mode, categories, &images, cells)
+    }
 
+    /// [`finalize`](Self::finalize), leaving this evaluator as it is.
+    pub(super) fn finalized(&self) -> COCOeval {
+        Self::finalized_from(
+            self.params.clone(),
+            self.eval_mode,
+            self.categories.clone(),
+            &self.images,
+            self.live_cells(),
+        )
+    }
+
+    fn finalized_from(
+        mut params: Params,
+        eval_mode: EvalMode,
+        categories: COCO,
+        images: &BTreeMap<u64, (usize, Range<usize>)>,
+        cells: Cells,
+    ) -> COCOeval {
         if params.img_ids.is_empty() {
             params.img_ids = images.keys().copied().collect();
         }
@@ -555,7 +728,7 @@ struct StateHeader {
 /// fails to compile here instead of silently dropping out of a saved state or
 /// the merge check.
 #[derive(Serialize, Deserialize, PartialEq)]
-struct ParamsState {
+pub(super) struct ParamsState {
     iou_type: IouType,
     img_ids: Vec<u64>,
     cat_ids: Vec<u64>,
@@ -645,7 +818,7 @@ impl From<ParamsState> for Params {
     }
 }
 
-fn mismatch(what: &str) -> crate::error::Error {
+pub(super) fn mismatch(what: &str) -> crate::error::Error {
     crate::error::Error::InvalidInput(format!(
         "cannot merge StreamingEvals built with different {what}: every rank must construct \
          its evaluator from the same categories and params"

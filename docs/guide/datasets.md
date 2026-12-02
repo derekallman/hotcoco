@@ -5,6 +5,9 @@ hotcoco can do more than evaluate — it can reshape your datasets before evalua
 All operations return a new `COCO` object and leave the original unchanged. They compose naturally,
 so you can chain filter → split → sample in a single expression.
 
+This page uses `COCO`, the stable dataset API. 1.6 previews its successor,
+`Dataset`; see [The preview data model](#the-preview-data-model).
+
 !!! tip
     Run `coco.stats()` first to understand your dataset before reshaping it. See the
     [`stats` API reference](../api/coco.md#stats) for the full return structure.
@@ -324,6 +327,85 @@ Pass detections to also run GT/DT compatibility checks:
 dt = coco.load_res("detections.json")
 report = coco.healthcheck(dt)
 ```
+
+---
+
+## The preview data model
+
+!!! note "Preview"
+    New in 1.6. Names, arguments, and return shapes might change before 2.0;
+    see [Stability and versions](../getting-started/stability.md). `COCO` is
+    unchanged and remains the stable API.
+
+`Dataset` is a ground truth that reads as a list of images, with its
+annotations as numpy columns instead of a dict per object. `Predictions` holds
+a model's outputs the same way. Both are immutable, so every operation returns
+a new object.
+
+```python
+from hotcoco import Dataset, Predictions
+
+gt = Dataset.load("instances_val2017.json")
+pred = Predictions.load("detections.json")
+
+len(gt)                          # 5000 images
+image = gt[0]                    # by position; gt.get(image_id=139) by id
+image.file_name, image.width, image.height
+image.annotations.xyxy           # that image's boxes, shape (n, 4)
+
+gt.annotations.labels            # every object's class, shape (36781,)
+gt.annotations.area
+gt.classes[1].name               # "person"
+```
+
+Brackets take a position or a slice. Everything else is a `filter`:
+
+```python
+gt.filter(image_ids=[139, 285])          # those 2 images
+gt.filter(labels=[1, 2])                 # people and bicycles; still 5000 images
+gt.filter(lambda a: a.area > 1024)       # no small objects; still 5000 images
+
+animals = gt.classes.filter(supercategory="animal")
+gt.filter(labels=animals)
+pred.filter(labels=animals)
+pred.filter(lambda p: p.scores > 0.5).top_k(100)
+```
+
+Filtering on `image_ids` selects images. Every other filter drops objects and
+keeps every image and the whole class list, where `COCO.filter` drops the
+emptied images by default. An image left empty still belongs in an evaluation:
+a prediction on it is a false positive.
+
+`split`, `sample`, and `merge` follow the `COCO` methods of the same names,
+and pick the same images for the same seed:
+
+```python
+train, val = gt.split(val_frac=0.2, seed=42)
+subset = gt.sample(n=500, seed=0)
+combined = Dataset.merge([train, val])
+```
+
+`map_labels` renumbers or merges classes, and `None` drops one. Apply the same
+mapping to the predictions:
+
+```python
+mapping = {2: 1, 3: None}        # bicycles become people; cars are dropped
+gt2 = gt.map_labels(mapping)
+pred2 = pred.map_labels(mapping)
+```
+
+`stats()` and `healthcheck()` return what the `COCO` methods return, and
+`save()` writes COCO JSON:
+
+```python
+gt.stats()["annotation_count"]
+gt.healthcheck()["errors"]
+gt.filter(labels=animals).save("animals.json")
+```
+
+The format converters are on `COCO` only for now.
+[Data model](../api/data.md) has every type and signature, and
+[the native API](evaluation.md#the-native-api) evaluates these types.
 
 ---
 

@@ -489,6 +489,66 @@ pub fn decode_stack(rles: &[Rle]) -> crate::error::Result<Vec<u8>> {
     Ok(stack)
 }
 
+/// Decode RLEs of one size into one buffer: the masks back to back, each
+/// row-major, which is a C-order `(n, h, w)` array, the layout numpy and
+/// torch give a batch of masks. The row-major sibling of [`decode_stack`]:
+/// mask `i` is [`decode_rows`] of `rles[i]`. An empty list is an empty
+/// buffer. A large stack decodes in parallel.
+///
+/// # Errors
+///
+/// An RLE whose size differs from the first one's, naming it, as
+/// [`decode_stack`] does. Also a stack too large to address.
+pub fn decode_stack_rows(rles: &[Rle]) -> crate::error::Result<Vec<u8>> {
+    let Some(first) = rles.first() else {
+        return Ok(Vec::new());
+    };
+    let (h, w) = (first.h, first.w);
+    if let Some((i, other)) = rles.iter().enumerate().find(|(_, r)| (r.h, r.w) != (h, w)) {
+        return Err(Error::InvalidInput(format!(
+            "RLE {i} is {}×{}, but RLE 0 is {h}×{w}; masks in one stack must be the same size",
+            other.h, other.w
+        )));
+    }
+    let (h, w) = (h as usize, w as usize);
+    let hw = h * w;
+    let bytes = hw
+        .checked_mul(rles.len())
+        .filter(|&bytes| isize::try_from(bytes).is_ok())
+        .ok_or_else(|| {
+            Error::InvalidInput(format!(
+                "{} masks of {h}×{w} are more bytes than one buffer can hold",
+                rles.len()
+            ))
+        })?;
+    let mut stack = vec![0u8; bytes];
+    if hw == 0 {
+        return Ok(stack);
+    }
+    // The runs go down the columns, so each mask is decoded column-major into
+    // `columns` and transposed into its place: a row-major `w × h` matrix, a
+    // row per column, as in `decode_rows`. `columns` is reused from one mask
+    // to the next, and `decode_into` writes only foreground, so it is cleared.
+    let one = |columns: &mut Vec<u8>, (mask, rle): (&mut [u8], &Rle)| {
+        columns.fill(0);
+        decode_into(rle, columns);
+        transpose_into(columns, h, mask, w, w, h);
+    };
+    if worth_parallel(bytes / MASK_BYTES_PER_WORK) {
+        stack
+            .par_chunks_mut(hw)
+            .fork_safe()
+            .zip(rles)
+            .for_each_init(|| vec![0u8; hw], one);
+    } else {
+        let mut columns = vec![0u8; hw];
+        for pair in stack.chunks_mut(hw).zip(rles) {
+            one(&mut columns, pair);
+        }
+    }
+    Ok(stack)
+}
+
 /// Compute the area (number of foreground pixels) of an RLE mask.
 ///
 /// Only sums the odd-indexed runs (which represent 1s).
@@ -1267,6 +1327,28 @@ pub fn rle_to_string(rle: &Rle) -> String {
     s
 }
 
+/// [`rle_to_string`] in a string of exactly its length: the characters are
+/// counted first, so a string kept for long holds no spare capacity and is
+/// never reallocated to shed it.
+pub(crate) fn rle_to_boxed_str(rle: &Rle) -> Box<str> {
+    let delta = |i: usize, cnt: u32| {
+        if i > 2 {
+            i64::from(cnt).wrapping_sub(i64::from(rle.counts[i - 2]))
+        } else {
+            i64::from(cnt)
+        }
+    };
+    let len = (rle.counts.iter().enumerate())
+        .map(|(i, &cnt)| encoded_len(delta(i, cnt)))
+        .sum();
+    let mut s = String::with_capacity(len);
+    for (i, &cnt) in rle.counts.iter().enumerate() {
+        rle_encode_i64(&mut s, delta(i, cnt));
+    }
+    debug_assert_eq!(s.len(), len);
+    s.into_boxed_str()
+}
+
 /// Encode a single (possibly negative) value to the COCO LEB128-like format.
 ///
 /// From maskApi.c `rleToString`:
@@ -1308,6 +1390,47 @@ pub fn rle_from_string(s: &str, h: u32, w: u32) -> crate::error::Result<Rle> {
     Ok(Rle { h, w, counts })
 }
 
+/// [`rle_from_string`], and whether `s` is the string [`rle_to_string`]
+/// writes for the runs it decodes to, without writing it: a value's
+/// characters are fixed by the value and their number, so `s` is that string
+/// exactly when every run took as few characters as the encoder uses.
+pub(crate) fn rle_from_string_written(
+    s: &str,
+    h: u32,
+    w: u32,
+) -> crate::error::Result<(Rle, bool)> {
+    let max_runs = (h as usize).saturating_mul(w as usize).saturating_add(1);
+    let mut counts: Vec<u32> = Vec::with_capacity(s.len().min(max_runs));
+    let mut written = true;
+    fr_string_runs_sized(s, h, w, |count, chars| {
+        let m = counts.len();
+        // The value the encoder writes: the run, or after the third its
+        // difference from the run two before.
+        let x = if m > 2 {
+            i64::from(count).wrapping_sub(i64::from(counts[m - 2]))
+        } else {
+            i64::from(count)
+        };
+        written &= chars == encoded_len(x);
+        counts.push(count);
+    })?;
+    Ok((Rle { h, w, counts }, written))
+}
+
+/// How many characters [`rle_encode_i64`] writes for `x`.
+fn encoded_len(mut x: i64) -> usize {
+    let mut n = 1;
+    loop {
+        let c = x & 0x1f;
+        x >>= 5;
+        let more = if c & 0x10 != 0 { x != -1 } else { x != 0 };
+        if !more {
+            return n;
+        }
+        n += 1;
+    }
+}
+
 /// The area of the RLE a compressed `counts` string encodes, without
 /// decoding it into a run list first.
 ///
@@ -1342,6 +1465,19 @@ pub fn area_and_bbox_from_string(s: &str, h: u32, w: u32) -> crate::error::Resul
     let mut extent = Extent::new(h, w);
     fr_string_runs(s, h, w, |count| extent.push(count))?;
     Ok((extent.area, extent.bbox()))
+}
+
+/// [`area_and_bbox_from_string`] for the runs a string decodes to: the same
+/// fold over the same runs, so the same numbers. The runs fit the canvas.
+pub(crate) fn area_and_bbox_of_runs(counts: &[u32], h: u32, w: u32) -> (u64, [f64; 4]) {
+    if h == 0 || w == 0 {
+        return (counts_area(counts), [0.0; 4]);
+    }
+    let mut extent = Extent::new(h, w);
+    for &count in counts {
+        extent.push(count);
+    }
+    (extent.area, extent.bbox())
 }
 
 /// Check that a run list fits an `h × w` mask: an error when the runs sum past
@@ -1504,6 +1640,17 @@ impl From<FrStringError> for crate::error::Error {
 /// both public entry points, so they cannot disagree on what a string means.
 #[inline]
 fn fr_string_runs(s: &str, h: u32, w: u32, mut run: impl FnMut(u32)) -> Result<(), FrStringError> {
+    fr_string_runs_sized(s, h, w, |count, _| run(count))
+}
+
+/// [`fr_string_runs`], handing `run` each count and the number of
+/// characters it was written in.
+fn fr_string_runs_sized(
+    s: &str,
+    h: u32,
+    w: u32,
+    mut run: impl FnMut(u32, usize),
+) -> Result<(), FrStringError> {
     let bytes = s.as_bytes();
     // `cnts[m-2]` and `cnts[m-1]`: the two runs before the current one.
     let (mut prev2, mut prev1) = (0u32, 0u32);
@@ -1512,6 +1659,7 @@ fn fr_string_runs(s: &str, h: u32, w: u32, mut run: impl FnMut(u32)) -> Result<(
     let mut i = 0;
 
     while i < bytes.len() {
+        let start = i;
         let mut x: i64 = 0;
         let mut shift = 0;
         let mut more = true;
@@ -1561,7 +1709,7 @@ fn fr_string_runs(s: &str, h: u32, w: u32, mut run: impl FnMut(u32)) -> Result<(
             return Err(FrStringError::AboveU32 { count: x, index: m });
         };
         total += u64::from(count);
-        run(count);
+        run(count, i - start);
         (prev2, prev1) = (prev1, count);
         m += 1;
     }

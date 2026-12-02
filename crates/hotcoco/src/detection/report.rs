@@ -15,7 +15,7 @@ use crate::report::{EvalReport, Provenance};
 use super::accumulate::AccumulatedEval;
 use super::catalog::{MetricDef, build_metric_defs};
 use super::results::{EvalParams, EvalResults};
-use super::summarize::{mean_of_valid, per_cat_ap_static, summarize_impl};
+use super::summarize::{per_cat_ap_and_curves, per_cat_ap_static, summarize_impl};
 use super::{COCOeval, EvalMode, Stage};
 
 impl COCOeval {
@@ -229,7 +229,7 @@ impl COCOeval {
         let stats = summarize_impl(
             eval,
             self.eval_mode,
-            &self.coco_gt.dataset.categories,
+            &self.coco_gt().dataset.categories,
             &metrics,
         );
         let lines = self.summary_text(eval, &stats);
@@ -348,10 +348,16 @@ impl COCOeval {
     /// category record to name them, are dropped. A `use_cats = false` run has
     /// no per-class entries: its one K slot is the pool, not the first category.
     fn per_class_ap_named(&self, eval: &AccumulatedEval) -> Vec<(String, f64)> {
-        per_cat_ap_static(eval, self.eval_mode)
+        self.named(per_cat_ap_static(eval, self.eval_mode))
+    }
+
+    /// `per_cat`, the AP of each category by id, named as
+    /// [`per_class_ap_named`](Self::per_class_ap_named) names them.
+    fn named(&self, per_cat: Vec<(u64, f64)>) -> Vec<(String, f64)> {
+        per_cat
             .into_iter()
             .filter(|&(_, ap)| ap >= 0.0)
-            .filter_map(|(cat_id, ap)| self.coco_gt.get_cat(cat_id).map(|c| (c.name.clone(), ap)))
+            .filter_map(|(cat_id, ap)| self.coco_gt().get_cat(cat_id).map(|c| (c.name.clone(), ap)))
             .collect()
     }
 
@@ -634,7 +640,10 @@ impl COCOeval {
 
         // Per-class AP. Categories with no valid precision anywhere report -1.0
         // and are omitted rather than recorded as a real score.
-        for (name, ap) in self.per_class_ap_named(eval) {
+        // Per-class AP and the curves below come from one walk over the
+        // precision array.
+        let (per_cat, curves) = per_cat_ap_and_curves(eval, self.eval_mode);
+        for (name, ap) in self.named(per_cat) {
             report = report.with_class_metric(name, "AP", ap);
         }
 
@@ -651,25 +660,11 @@ impl COCOeval {
         }
 
         // Aggregate PR curves: mean precision over categories at each recall
-        // threshold, for each IoU threshold.
+        // threshold, for each IoU threshold. The curve a chart draws must be
+        // the curve the headline AP was averaged from, so it reads the same M
+        // slot — `max_det_idx`, not the last one.
         let params = &eval.params;
-        let a_idx = params.all_area_idx();
-        // The curve a chart draws must be the curve the headline AP was averaged
-        // from, so it reads the same M slot — `max_det_idx`, not the last one.
-        let m_idx = params.max_det_idx();
-        let mut scratch = Vec::with_capacity(eval.shape.k);
-        for (t_idx, &thr) in params.iou_thrs.iter().enumerate() {
-            // One scratch buffer for the inner means: this runs T×R times
-            // (10×101 on COCO), so a throwaway Vec per recall threshold would be
-            // ~1000 heap allocations per `report()` call.
-            let curve: Vec<f64> = (0..eval.shape.r)
-                .map(|r_idx| {
-                    let samples = (0..eval.shape.k).map(|k_idx| {
-                        eval.precision[eval.precision_idx(t_idx, r_idx, k_idx, a_idx, m_idx)]
-                    });
-                    mean_of_valid(samples, &mut scratch)
-                })
-                .collect();
+        for (&thr, curve) in params.iou_thrs.iter().zip(curves) {
             report = report.with_curve(format!("pr@{thr:.2}"), curve);
         }
         report = report.with_curve("rec_thrs", params.rec_thrs.clone());

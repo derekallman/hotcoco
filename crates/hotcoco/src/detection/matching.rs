@@ -386,13 +386,23 @@ impl Cells {
         runs: impl IntoIterator<Item = (&'a Cells, std::ops::Range<usize>)>,
     ) -> Self {
         let (n_thr, n_areas) = (params.iou_thrs.len(), params.area_ranges.len());
+        // Sized up front: one run per image, and growing the arenas run by
+        // run copied each of them several times over.
+        let runs: Vec<(&Cells, std::ops::Range<usize>)> = runs.into_iter().collect();
+        let (mut n_pairs, mut n_scores, mut n_words) = (0, 0, 0);
+        for (src, range) in &runs {
+            let (first, end) = (&src.pairs[range.start], &src.pairs[range.end]);
+            n_pairs += range.len();
+            n_scores += (end.scores_start - first.scores_start) as usize;
+            n_words += (end.bits_start - first.bits_start) as usize;
+        }
         let mut out = Cells {
-            pairs: Vec::new(),
+            pairs: Vec::with_capacity(n_pairs + 1),
             n_thr,
             n_areas,
-            scores: Vec::new(),
-            num_gt: Vec::new(),
-            bits: Vec::new(),
+            scores: Vec::with_capacity(n_scores),
+            num_gt: Vec::with_capacity(n_pairs * n_areas),
+            bits: Vec::with_capacity(n_words),
         };
         for (src, range) in runs {
             debug_assert_eq!((src.n_thr, src.n_areas), (n_thr, n_areas));

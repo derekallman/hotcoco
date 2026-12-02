@@ -44,6 +44,52 @@ impl fmt::Display for IouType {
     }
 }
 
+/// Each [`IouType`] and the word the native API has for it: what a
+/// [`DetectionEval`](crate::DetectionEval) is told to evaluate. The one table
+/// both [`IouType::geometry`] and [`IouType::from_geometry`] read.
+const GEOMETRIES: [(IouType, &str); 4] = [
+    (IouType::Bbox, "box"),
+    (IouType::Segm, "mask"),
+    (IouType::Keypoints, "keypoints"),
+    (IouType::Obb, "obb"),
+];
+
+impl IouType {
+    /// The native word for this geometry: `"box"`, `"mask"`, `"keypoints"`,
+    /// or `"obb"`. [`Display`](fmt::Display) keeps pycocotools' `"bbox"` and
+    /// `"segm"`.
+    pub fn geometry(self) -> &'static str {
+        GEOMETRIES
+            .iter()
+            .find(|(iou_type, _)| *iou_type == self)
+            .map_or("", |(_, name)| name)
+    }
+
+    /// The geometry `name` names: the inverse of [`geometry`](Self::geometry).
+    ///
+    /// # Errors
+    ///
+    /// `Error::InvalidInput` for any other word. pycocotools' `"bbox"` and
+    /// `"segm"` are refused by name, with the native word to use instead.
+    pub fn from_geometry(name: &str) -> crate::error::Result<Self> {
+        if let Some((iou_type, _)) = GEOMETRIES.iter().find(|(_, native)| *native == name) {
+            return Ok(*iou_type);
+        }
+        let legacy = GEOMETRIES
+            .iter()
+            .find(|(iou_type, _)| iou_type.to_string() == name);
+        Err(crate::error::Error::InvalidInput(match legacy {
+            Some((_, native)) => format!(
+                "geometry {name:?} is the pycocotools spelling: use {native:?} \
+                 (\"box\", \"mask\", \"keypoints\", or \"obb\")"
+            ),
+            None => format!(
+                "geometry must be \"box\", \"mask\", \"keypoints\", or \"obb\", got {name:?}"
+            ),
+        }))
+    }
+}
+
 impl From<IouType> for crate::primitives::sim::SimKind {
     /// Project this eval-config axis onto the geometry axis.
     ///

@@ -40,10 +40,47 @@ use std::path::Path;
 use rayon::prelude::*;
 
 use crate::primitives::sim::ForkSafe;
+use serde::Deserialize;
 use serde::de::{DeserializeOwned, IgnoredAny};
 
 use crate::error::Error;
-use crate::types::{Annotation, Dataset, InfoBlock, LicensesBlock};
+use crate::types::{
+    Annotation, Category, Dataset, Image, Info, InfoBlock, License, LicensesBlock, lenient_info,
+    lenient_licenses,
+};
+
+/// A dataset file with each image record read as `I`: [`Dataset`] when `I`
+/// is [`Image`], and what [`data::Dataset`](crate::data::Dataset) loads with
+/// an `I` that also records which keys a record had. The other fields are
+/// [`Dataset`]'s, read the same way.
+#[derive(Deserialize)]
+#[serde(rename = "Dataset", bound(deserialize = "I: Deserialize<'de>"))]
+pub(crate) struct DatasetOf<I> {
+    #[serde(default, deserialize_with = "lenient_info")]
+    pub(crate) info: Option<Info>,
+    #[serde(default = "Vec::new")]
+    pub(crate) images: Vec<I>,
+    #[serde(default)]
+    pub(crate) annotations: Vec<Annotation>,
+    #[serde(default)]
+    pub(crate) categories: Vec<Category>,
+    #[serde(default, deserialize_with = "lenient_licenses")]
+    pub(crate) licenses: Vec<License>,
+}
+
+impl From<DatasetOf<Image>> for Dataset {
+    /// The struct literal is deliberate: a field added to [`Dataset`] fails
+    /// to compile here instead of being silently dropped.
+    fn from(read: DatasetOf<Image>) -> Self {
+        Dataset {
+            info: read.info,
+            images: read.images,
+            annotations: read.annotations,
+            categories: read.categories,
+            licenses: read.licenses,
+        }
+    }
+}
 
 /// What the loader did about non-finite float tokens in a file.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -58,7 +95,14 @@ pub(crate) struct NonFinite {
 
 /// Read and parse a dataset file, and what was done about non-finite tokens.
 pub(crate) fn read_dataset(path: &Path) -> crate::error::Result<(Dataset, NonFinite)> {
-    read(path, stream_dataset, dataset_whole)
+    read_dataset_of::<Image>(path).map(|(read, non_finite)| (read.into(), non_finite))
+}
+
+/// [`read_dataset`] with each image record read as `I`.
+pub(crate) fn read_dataset_of<I: DeserializeOwned + Send>(
+    path: &Path,
+) -> crate::error::Result<(DatasetOf<I>, NonFinite)> {
+    read(path, stream_dataset_of::<I>, dataset_of_whole::<I>)
 }
 
 /// Read and parse a results file: a bare array of annotations, or a dataset
@@ -285,10 +329,15 @@ fn stream_results(src: &mut Source) -> io::Result<Option<Vec<Annotation>>> {
 /// The hand walk over a dataset object, or `None` for a shape it does not
 /// expect, which the serde derive then judges. Keys outside the schema are
 /// ignored, a missing `annotations` reads as none, and a repeated key keeps
-/// its last value, as Python's `json` does. The struct literal at
-/// the end is deliberate: a field added to [`Dataset`] fails to compile here
-/// instead of being silently dropped.
+/// its last value, as Python's `json` does.
 fn stream_dataset(src: &mut Source) -> io::Result<Option<Dataset>> {
+    Ok(stream_dataset_of::<Image>(src)?.map(Dataset::from))
+}
+
+/// [`stream_dataset`] with each image record read as `I`.
+fn stream_dataset_of<I: DeserializeOwned + Send>(
+    src: &mut Source,
+) -> io::Result<Option<DatasetOf<I>>> {
     let (mut info, mut licenses) = (InfoBlock::default(), LicensesBlock::default());
     let (mut images, mut annotations, mut categories) = (Vec::new(), Vec::new(), Vec::new());
     let mut pos = src.skip_ws(0)?;
@@ -326,7 +375,7 @@ fn stream_dataset(src: &mut Source) -> io::Result<Option<Dataset>> {
         }
     }
     let end = src.skip_ws(pos + 1)?;
-    Ok((end == src.buf.len()).then_some(Dataset {
+    Ok((end == src.buf.len()).then_some(DatasetOf {
         info: info.0,
         images,
         annotations,
@@ -471,6 +520,11 @@ fn append<T>(out: &mut Vec<T>, runs: Vec<Vec<T>>, beyond: u64, consumed: usize) 
 
 /// The serial parse of a whole dataset file.
 fn dataset_whole(bytes: &[u8]) -> serde_json::Result<Dataset> {
+    dataset_of_whole::<Image>(bytes).map(Dataset::from)
+}
+
+/// [`dataset_whole`] with each image record read as `I`.
+fn dataset_of_whole<I: DeserializeOwned>(bytes: &[u8]) -> serde_json::Result<DatasetOf<I>> {
     // The derive also reads a struct from an array, field by field, and
     // `info`, the first field, takes any value: `[1]` would be a dataset.
     if bytes.iter().find(|b| !b.is_ascii_whitespace()) == Some(&b'[') {
@@ -478,7 +532,7 @@ fn dataset_whole(bytes: &[u8]) -> serde_json::Result<Dataset> {
             "expected a dataset object, found an array",
         ));
     }
-    let mut dataset: Dataset = serde_json::from_slice(bytes)?;
+    let mut dataset: DatasetOf<I> = serde_json::from_slice(bytes)?;
     dataset.annotations.shrink_to_fit();
     Ok(dataset)
 }
