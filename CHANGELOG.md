@@ -9,6 +9,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+### Changed
+
+### Fixed
+
+## [1.6.0] - 2026-12-02
+
+### Added
+
 - **A data model, in preview.** `hotcoco.Dataset` reads as a list of `Image`s, with
   its `Annotations` as numpy columns and its `Classes` keyed by label; `Predictions`
   adds `scores`, and `Masks` holds arrays, RLE, or polygons. All are immutable, with
