@@ -1,6 +1,6 @@
 ---
-name: ship
-description: Feature-complete workflow for hotcoco — sync CHANGELOG, ROADMAP, and docs, verify parity, then commit. Use whenever a feature is done and before every commit. Trigger on "ship it", "ship this", "/ship", or when the user says a change is complete and ready to commit.
+name: ship-it
+description: Feature-complete workflow for hotcoco — sync CHANGELOG, ROADMAP, and docs, verify parity, then commit. Use whenever a feature is done and before every commit. Trigger on "ship it", "ship this", "/ship-it", or when the user says a change is complete and ready to commit.
 ---
 
 # Ship
@@ -125,7 +125,7 @@ is deliberately not listed there (it would make CI download it too). Its absence
 silent — `~/.cargo/bin/rust-analyzer` is a rustup proxy, so `which` still resolves
 while every spawn fails — which is exactly how it went unnoticed before.
 
-Note: this only fires when `/ship` runs, so a long-dormant repo won't be nudged
+Note: this only fires when `/ship-it` runs, so a long-dormant repo won't be nudged
 until the next ship — an accepted limitation of keeping this tool-free (the daily
 `cargo-deny` job covers the security side of dormancy regardless).
 

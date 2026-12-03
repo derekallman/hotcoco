@@ -119,3 +119,16 @@ re-derive.
   `accumulate()` recorded, which the `summarize()` warnings read). Adding a condition
   at the `report()` call site instead produces a silent downgrade with no warning,
   which is the exact failure it was written to prevent.
+
+## Reference protocols, family by family
+
+Each family follows its reference implementation, quirks included. The root
+`AGENTS.md` (Metric Parity) holds the parity rules every family shares; this section
+records what each reference does and where hotcoco departs from it. Read the entry
+for the family you are touching before changing its evaluation, parity test, or
+fixture.
+
+- **Panoptic follows panopticapi, quirks included.** Ground-truth area comes from the JSON, not the PNG; a prediction more than half on void plus the *last* crowd segment of its category is ignored; a PNG id missing from the GT JSON is neither a segment nor void. Where the reference raises, `run()` errors; where it would divide by zero (an empty things or stuff split), hotcoco reports `-1.0`. The formula home is `primitives/panoptic.rs` — a second entry in the architecture test's `FORMULA_HOMES`, because the void-discounted union is a different formula, not a copy.
+- **Semantic follows mmsegmentation's `IoUMetric`**, which torchmetrics agrees with: ignored ground-truth pixels drop on both sides, a class on neither side has no IoU and is left out of the mean, and a class predicted but never in the ground truth scores IoU 0 and *counts* toward mIoU — detectron2 drops it, and the fixture asserts that difference on every case that has one, so the choice stays observed. `fwIoU` is detectron2's definition. `reduce_zero_label` is mmseg's `LoadAnnotations` relabel, applied to the ground truth only. There is no real-dataset parity run for this family; the metric is a pure function of the confusion matrix, so the synthetic fixture covers it.
+- **Open Images follows the Challenge protocol**, not V2: a group-of box counts as one ground truth, its best-scoring enclosed detection is a TP, surplus detections are ignored, and an undetected group-of box is a miss. "Inside" is IoA (intersection ÷ *detection* area), the same measure as COCO `iscrowd`. Equivalent to TF `group_of_weight = 1.0`. Both protocols are real — see `docs/guide/lvis-open-images.md` — so name which one before changing anything here.
+- **Tracking follows TrackEval** (`12c8791`, `MotChallenge2DBox` with HOTA, CLEAR, Identity, Count), quirks included, and is bit-exact on its fixture: a sequence with no ground truth or no predictions after clean-up gets TrackEval's early-return row (CLEAR scores 0, `MLR` 1, `CLR_Frames` 0), `LocA` is 1 at a threshold with no TP, the 19 alphas are TrackEval's own doubles (nine sit one ulp above the decimal), and sums add in numpy 1.23's order. Rows keep file order within a frame, because scipy's choice among tied assignments follows it. Where TrackEval truncates or crashes — a fractional or negative frame or id, NaN, an unknown benchmark — hotcoco raises `ValueError`; `benchmark=None` and 6-column predictions are hotcoco's own, documented in `docs/guide/tracking.md`. `plans/TRACKING-ORACLE-NOTES.md` has what TrackEval does, verified by running it.

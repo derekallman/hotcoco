@@ -140,6 +140,16 @@ typeCheckingMode = "basic"
 venvPath = "."
 venv = ".venv"
 
+# ty (the editor language server) gets the same scope as pyright above: the
+# shipped package only.
+[tool.ty.src]
+include = ["python"]
+
+[tool.ty.analysis]
+# The compiled PyO3 extension. ty does not read native modules; the .pyi stubs
+# beside it type the public API.
+allowed-unresolved-imports = ["hotcoco.hotcoco"]
+
 [dependency-groups]
 # Reference implementation for tests/test_parity_panoptic.py and
 # scripts/parity_panoptic.py; Pillow writes the PNG files those feed it.

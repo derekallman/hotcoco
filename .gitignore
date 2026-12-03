@@ -130,7 +130,7 @@ site/
 .claude/*
 !.claude/skills/
 .claude/skills/*
-!.claude/skills/ship/
+!.claude/skills/ship-it/
 !.claude/skills/bench/
 
 # Benchmark / annotation data (large files, not in repo)

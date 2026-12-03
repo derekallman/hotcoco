@@ -14,7 +14,7 @@ see `plans/PLAN.md` for the ladder, `plans/POSITIONING.md` for how the docs say 
 
 ### Build and binding mechanics
 
-- Single root `pyproject.toml` acts as both maturin build config and Python package definition; `manifest-path = "crates/hotcoco-pyo3/Cargo.toml"` points maturin at the cdylib. `[tool.uv] package = false` means uv won't auto-build — always use `just build` explicitly.
+- `[tool.uv] package = false` in `pyproject.toml` means uv won't auto-build — always use `just build` explicitly.
 - `hotcoco-pyo3` uses `hotcoco-core` as the Cargo dependency alias for `hotcoco` to avoid name collision with the `hotcoco` Python module name
 - Python bindings return plain dicts (not wrapped Rust structs) matching pycocotools conventions
 - **Algorithms live in core; the binding is an adapter.** A PyO3 function converts Python objects, borrows numpy memory, picks the core function, and converts the result. Mask layout is no exception: core's `mask::encode` reads column-major bytes and `mask::encode_rows` row-major ones, and the binding only chooses between them. Logic that would land in `hotcoco-pyo3` without touching a Python object goes in `crates/hotcoco` instead, with a public API agreed first if it needs one. `plans/BINDING-TO-CORE.md` lists what still sits in the binding.
@@ -115,13 +115,10 @@ All COCO evaluation metrics must match pycocotools: 12 for bbox/segm, 10 for key
 - Verified on val2017 for bbox, segm, and keypoints; `docs/benchmarks.md` (Metric parity) owns the measured figures and CONTRIBUTING.md owns the tolerance.
 - When in doubt, run differential tests against pycocotools on real COCO data before declaring a task complete.
 - After any change to evaluation logic, run `just test`, then `just parity` if `data/` exists. Do not commit or update docs until both are clean.
-- **Not everything has a *checked* reference.** `scripts/parity.py` covers pycocotools (bbox/segm/keypoints) on val2017, `scripts/parity_tide.py` covers tidecv, and `scripts/parity_panoptic.py` covers panopticapi on panoptic val2017; all three need `data/` (`just download-panoptic` fetches the panoptic part). In CI, `tests/test_parity_lvis.py` covers LVIS, `tests/test_mask_parity.py` covers `pycocotools.mask`, `tests/test_parity_panoptic.py` covers panoptic against panopticapi run live on synthetic label maps, and `tests/test_parity_oid.py` covers Open Images against frozen output of the TF Object Detection API; `tests/test_parity_semantic.py` and `crates/hotcoco/tests/semantic.rs` cover semantic mIoU against frozen output of mmsegmentation, torchmetrics, and detectron2 (`just gen-semantic-fixtures` regenerates it; needs torch); `tests/test_parity_tracking.py` and `crates/hotcoco/tests/tracking.rs` cover tracking against frozen output of TrackEval on synthetic MOTChallenge sequences, every field to the bit (`just gen-tracking-fixtures` regenerates it in its own `.venv-trackeval`, since TrackEval needs numpy below 1.24). Oriented boxes have **no parity script**, which is why `report()` marks them `Provenance::Extension`; Open Images is `Extension` too, but for a different reason — the Challenge's non-exhaustive image-level-label rule is unimplemented, not uncompared.
+- **Not everything has a *checked* reference.** CONTRIBUTING.md's Tests section maps each reference to the script or test that checks it, and says which need `data/`. Oriented boxes have **no parity script**, which is why `report()` marks them `Provenance::Extension`; Open Images is `Extension` too, but for a different reason — the Challenge's non-exhaustive image-level-label rule is unimplemented, not uncompared.
 
   Say *no parity script*, not *no reference implementation* — the distinction matters. Open Images had two reference implementations all along (the TF Object Detection API, which the official protocol page points to, and FiftyOne), and a group-of defect went unnoticed for the life of the feature partly because the "no reference exists" framing made a comparison look impossible rather than merely unwritten. Oriented boxes genuinely have no reference protocol, but their IoU kernel is checked against Shapely.
-- **Panoptic follows panopticapi, quirks included.** Ground-truth area comes from the JSON, not the PNG; a prediction more than half on void plus the *last* crowd segment of its category is ignored; a PNG id missing from the GT JSON is neither a segment nor void. Where the reference raises, `run()` errors; where it would divide by zero (an empty things or stuff split), hotcoco reports `-1.0`. The formula home is `primitives/panoptic.rs` — a second entry in the architecture test's `FORMULA_HOMES`, because the void-discounted union is a different formula, not a copy.
-- **Semantic follows mmsegmentation's `IoUMetric`**, which torchmetrics agrees with: ignored ground-truth pixels drop on both sides, a class on neither side has no IoU and is left out of the mean, and a class predicted but never in the ground truth scores IoU 0 and *counts* toward mIoU — detectron2 drops it, and the fixture asserts that difference on every case that has one, so the choice stays observed. `fwIoU` is detectron2's definition. `reduce_zero_label` is mmseg's `LoadAnnotations` relabel, applied to the ground truth only. There is no real-dataset parity run for this family; the metric is a pure function of the confusion matrix, so the synthetic fixture covers it.
-- **Open Images follows the Challenge protocol**, not V2: a group-of box counts as one ground truth, its best-scoring enclosed detection is a TP, surplus detections are ignored, and an undetected group-of box is a miss. "Inside" is IoA (intersection ÷ *detection* area), the same measure as COCO `iscrowd`. Equivalent to TF `group_of_weight = 1.0`. Both protocols are real — see `docs/guide/lvis-open-images.md` — so name which one before changing anything here.
-- **Tracking follows TrackEval** (`12c8791`, `MotChallenge2DBox` with HOTA, CLEAR, Identity, Count), quirks included, and is bit-exact on its fixture: a sequence with no ground truth or no predictions after clean-up gets TrackEval's early-return row (CLEAR scores 0, `MLR` 1, `CLR_Frames` 0), `LocA` is 1 at a threshold with no TP, the 19 alphas are TrackEval's own doubles (nine sit one ulp above the decimal), and sums add in numpy 1.23's order. Rows keep file order within a frame, because scipy's choice among tied assignments follows it. Where TrackEval truncates or crashes — a fractional or negative frame or id, NaN, an unknown benchmark — hotcoco raises `ValueError`; `benchmark=None` and 6-column predictions are hotcoco's own, documented in `docs/guide/tracking.md`. `plans/TRACKING-ORACLE-NOTES.md` has what TrackEval does, verified by running it.
+- **Each family follows its reference, quirks included:** panopticapi for panoptic, mmsegmentation's `IoUMetric` for semantic, the Challenge protocol for Open Images, and TrackEval for tracking. `crates/hotcoco/AGENTS.md` (Reference protocols, family by family) records what each reference does and where hotcoco departs from it — read it before changing any family's evaluation, parity test, or fixture.
 
 ## Testing
 
@@ -255,12 +252,8 @@ git config core.hooksPath .github/hooks
 
 **Never run `pre-commit install`.** It refuses to install while `core.hooksPath` is set,
 and the bash hook already invokes it — `pre-commit` on `PATH`, else `uv run`.
-`.pre-commit-config.yaml` holds the trivial hygiene hooks (whitespace, line endings,
-YAML/TOML/JSON syntax) plus `ruff` and `typos`. It is the sole source of Ruff versions
-for local commands and CI; `pyproject.toml` holds Ruff settings only. Vendored and
-generated trees (`external/`, `tests/fixtures/`, `python/hotcoco/_fonts/`, minified
-bundles under `python/hotcoco/static/`) are excluded so the whitespace fixers cannot
-rewrite them. Check the whole tree with `just hooks`.
+`.pre-commit-config.yaml` is the sole source of Ruff versions for local commands and
+CI; `pyproject.toml` holds Ruff settings only. Check the whole tree with `just hooks`.
 
 If formatting fails, run `cargo fmt --all` to fix, then re-commit. If clippy fails, fix the warning before committing. **Never suppress clippy warnings with allows. Never skip the hook with `--no-verify`.**
 
@@ -270,7 +263,7 @@ If formatting fails, run `cargo fmt --all` to fix, then re-commit. If clippy fai
 - When committing and pushing, always verify the current git status first to avoid trying to commit already-committed changes. Check `git status` and `git log --oneline -3` before any commit/push operation.
 - Keep commits clean: never include build artifacts, compiled files, or `__pycache__` directories. Review staged files carefully before committing. If unsure, ask before committing.
 - Commit message body: use bullet points, not prose paragraphs.
-- **Per-feature sequence:** gate → code → `/ship` → `/commit`. Review is optional
+- **Per-feature sequence:** gate → code → `/ship-it` → `/commit`. Review is optional
   and used once, when the change touches evaluation logic or a public API shape.
   - **The gate comes first.** The test that would catch the bug class — a row in
     `tests/test_array_spellings.py`, a path in `tests/test_input_errors.py`, a parity
@@ -288,7 +281,7 @@ If formatting fails, run `cargo fmt --all` to fix, then re-commit. If clippy fai
   asks, not by default: its findings tend to land in code with no gate, and the lasting
   fix for that is a gate — a conformance test, a spelling row, an error-path case — not
   another reader.
-- `/ship` is the gate for communication surfaces — CHANGELOG, ROADMAP, docs sync, and parity. Do not commit and then update docs/CHANGELOG after; update everything first, then commit once.
+- `/ship-it` is the gate for communication surfaces — CHANGELOG, ROADMAP, docs sync, and parity. Do not commit and then update docs/CHANGELOG after; update everything first, then commit once.
 
 ### Worktrees
 
