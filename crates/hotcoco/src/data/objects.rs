@@ -212,6 +212,18 @@ impl<T: Clone + Default> Sparse<T> {
     }
 }
 
+/// Whether two optional columns of `rows` rows hold the same values: a row
+/// with no value equals only a row with none, so a column that is absent
+/// equals one whose every row is missing.
+fn same_column<T: PartialEq>(a: Option<&Sparse<T>>, b: Option<&Sparse<T>>, rows: usize) -> bool {
+    fn at<T>(column: Option<&Sparse<T>>, i: usize) -> Option<&T> {
+        let column = column?;
+        let missing = column.missing.as_ref().is_some_and(|m| m[i]);
+        if missing { None } else { column.values.get(i) }
+    }
+    (0..rows).all(|i| at(a, i) == at(b, i))
+}
+
 /// Builds a [`Sparse`] from one `Option` per row, allocating nothing until
 /// the first row that has a value.
 struct Fill<T> {
@@ -346,6 +358,18 @@ fn take_flags(flags: Option<&Vec<bool>>, rows: &[usize]) -> Option<Vec<bool>> {
         .filter(|flags| flags.contains(&true))
 }
 
+/// The same masks, row for row: a row with no mask equals only a row with
+/// none, and the form a mask arrived in does not matter, as for [`Masks`].
+/// Two segmentations that could not be read are both rows with no mask.
+impl PartialEq for MaskColumn {
+    fn eq(&self, other: &Self) -> bool {
+        let flag = |flags: &Option<Vec<bool>>, i: usize| flags.as_ref().is_some_and(|f| f[i]);
+        self.masks.len() == other.masks.len()
+            && (0..self.masks.len()).all(|i| flag(&self.missing, i) == flag(&other.missing, i))
+            && self.masks == other.masks
+    }
+}
+
 impl MaskColumn {
     /// Whether row `row`'s record holds the batch's own mask: the row has a
     /// mask, and no segmentation was kept for it as it was given.
@@ -449,6 +473,46 @@ struct Columns {
     group_of: Option<Sparse<bool>>,
     /// `None` when no row has an unknown key.
     extra: Option<Vec<Extra>>,
+}
+
+/// The same objects: every column the same, row for row. A column neither
+/// side has a value in is the same absent or empty, and a NaN equals
+/// nothing, itself included.
+impl PartialEq for Columns {
+    fn eq(&self, other: &Self) -> bool {
+        let rows = self.labels.len();
+        // A row with no unknown key equals one in a column that has none.
+        let extra = |i: usize| {
+            let a = self.extra.as_ref().map(|rows| &rows[i]);
+            let b = other.extra.as_ref().map(|rows| &rows[i]);
+            match (a, b) {
+                (Some(a), Some(b)) => a == b,
+                (Some(only), None) | (None, Some(only)) => only.is_empty(),
+                (None, None) => true,
+            }
+        };
+        self.labels == other.labels
+            && self.crowd == other.crowd
+            && self.image_ids == other.image_ids
+            && self.ids == other.ids
+            && same_column(self.scores.as_ref(), other.scores.as_ref(), rows)
+            && same_column(self.boxes.as_ref(), other.boxes.as_ref(), rows)
+            && same_column(self.areas.as_ref(), other.areas.as_ref(), rows)
+            && same_column(self.keypoints.as_ref(), other.keypoints.as_ref(), rows)
+            && same_column(
+                self.num_keypoints.as_ref(),
+                other.num_keypoints.as_ref(),
+                rows,
+            )
+            && same_column(self.obbs.as_ref(), other.obbs.as_ref(), rows)
+            && same_column(self.group_of.as_ref(), other.group_of.as_ref(), rows)
+            && match (&self.masks, &other.masks) {
+                (Some(a), Some(b)) => a == b,
+                (None, None) => true,
+                (Some(only), None) | (None, Some(only)) => !only.any_segmentation(),
+            }
+            && (0..rows).all(extra)
+    }
 }
 
 /// `b`, an `[x, y, width, height]` box, laid out as `format` says.
@@ -834,6 +898,13 @@ impl Columns {
             return column.masks.is_drawn(row);
         }
         crate::COCO::needs_image_dims(&self.mask_record(row))
+    }
+
+    /// The `(height, width)` row `row`'s mask was given with, an RLE's own:
+    /// `None` for polygons, a box, a mask kept as given, and no mask.
+    fn mask_size(&self, row: usize) -> Option<(u32, u32)> {
+        let column = (self.masks.as_ref()).filter(|column| column.holds_stored(row))?;
+        column.masks.stored_rle(row).map(|rle| (rle.h, rle.w))
     }
 
     /// Whether any row's record has a segmentation.
@@ -1415,7 +1486,10 @@ macro_rules! object_methods {
 
 /// Labeled objects, as equal-length columns: a whole dataset's, or one
 /// image's. The module documentation lists the columns.
-#[derive(Debug, Clone, Default)]
+///
+/// Two are equal when they hold the same objects: every column the same, row
+/// for row. A mask equals the same pixels in any form.
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct Annotations {
     columns: Columns,
 }
@@ -1579,6 +1653,11 @@ impl Annotations {
         self.columns.mask_needs_canvas(row)
     }
 
+    /// The `(height, width)` row `row`'s mask was given with, an RLE's own.
+    pub(crate) fn mask_size(&self, row: usize) -> Option<(u32, u32)> {
+        self.columns.mask_size(row)
+    }
+
     /// Whether any row's record has a segmentation.
     pub(crate) fn has_segmentation(&self) -> bool {
         self.columns.has_segmentation()
@@ -1611,6 +1690,14 @@ pub struct Predictions {
 }
 
 object_methods!(Predictions);
+
+/// The same objects, as for [`Annotations`]. What loading noticed is not
+/// compared.
+impl PartialEq for Predictions {
+    fn eq(&self, other: &Self) -> bool {
+        self.columns == other.columns
+    }
+}
 
 impl Predictions {
     /// A value of `columns`, rows of `like`'s, with the load warnings of
@@ -1961,6 +2048,10 @@ impl DetectionSource for Predictions {
 
     fn mask_needs_canvas(&self, row: usize) -> bool {
         self.columns.mask_needs_canvas(row)
+    }
+
+    fn mask_size(&self, row: usize) -> Option<(u32, u32)> {
+        self.columns.mask_size(row)
     }
 
     fn record(&self, row: usize) -> Annotation {

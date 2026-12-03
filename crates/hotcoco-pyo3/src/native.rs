@@ -15,8 +15,8 @@ use hotcoco_core::detection::ImageUpdate;
 use hotcoco_core::{BoxFormat, Category, DetectionEval, EvalMode, IouType};
 
 use crate::convert::{
-    as_array, boxes_arg, category_to_py, dict_list, extract_int, f64_vec, flag_vec, keypoints_arg,
-    py_to_category, record_list, type_name, with_context,
+    as_array, boxes_arg, dict_list, extract_int, f64_vec, flag_vec, keypoints_arg, py_to_category,
+    record_list, type_name, with_context,
 };
 use crate::data::{
     PyAnnotations, PyClasses, PyDataset, PyImage, PyMasks, PyPredictions, labels_arg, masks_arg,
@@ -24,18 +24,18 @@ use crate::data::{
 use crate::report::PyReport;
 use crate::{to_pyerr, warn_on_load};
 
-/// The `categories=` argument: a `Classes`, or a list of category records.
-fn categories_arg(obj: &Bound<'_, PyAny>) -> PyResult<Vec<Category>> {
+/// The `classes=` argument: a `Classes`, or a list of category records.
+fn classes_arg(obj: &Bound<'_, PyAny>) -> PyResult<Vec<Category>> {
     if let Ok(classes) = obj.cast::<PyClasses>() {
         return Ok(classes.get().inner.to_categories());
     }
     let list = record_list(obj).ok_or_else(|| {
         pyo3::exceptions::PyTypeError::new_err(format!(
-            "categories must be a Classes or a list of dicts, got {}",
+            "classes must be a Classes or a list of dicts, got {}",
             type_name(obj)
         ))
     })?;
-    dict_list(&list, "categories", py_to_category)
+    dict_list(&list, "classes", py_to_category)
 }
 
 /// The dataset and position of an `Image`.
@@ -136,6 +136,15 @@ fn dict_columns(
             geometry.geometry()
         ))
     };
+    // A key that is another spelling of one read here would be ignored
+    // with the rest, and the run would go on without the column.
+    for (given, read) in MISSPELLED_KEYS {
+        if dict.contains(given)? {
+            return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                "key '{given}' is not read from a dict item, which spells it '{read}'"
+            )));
+        }
+    }
     let labels = get("labels")?.ok_or_else(|| missing("labels"))?;
     let mut columns = ObjectColumns::new(labels_arg(&labels, "labels")?);
     if let Some(boxes) = get("boxes")? {
@@ -180,6 +189,22 @@ fn dict_columns(
     }
     Ok(columns)
 }
+
+/// Keys a dict item does not read, each beside the torchvision key that
+/// holds the same column: the names of the types' own columns, and of a COCO
+/// record's fields.
+const MISSPELLED_KEYS: [(&str, &str); 10] = [
+    ("crowd", "iscrowd"),
+    ("xyxy", "boxes"),
+    ("xywh", "boxes"),
+    ("cxcywh", "boxes"),
+    ("bbox", "boxes"),
+    ("label", "labels"),
+    ("category_id", "labels"),
+    ("score", "scores"),
+    ("mask", "masks"),
+    ("segmentation", "masks"),
+];
 
 /// The `TypeError` for an `Annotations` and a `Predictions` on each other's
 /// side.
@@ -303,11 +328,11 @@ geometry : str
     ``\"obb\"``.
 protocol : str, default \"coco\"
     ``\"coco\"`` or ``\"lvis\"``. Open Images is not supported yet.
-categories : Classes, list of dict, or None, default None
-    The categories: a dataset's ``classes``, or category records. ``None``
+classes : Classes, list of dict, or None, default None
+    The classes: a dataset's ``classes``, or category records. ``None``
     takes them from the first ``Dataset`` or ``Image`` passed to ``update``;
     pass them for a loop whose batches may not show every class. With no
-    categories anywhere, they are the labels seen, named by id. A label
+    classes anywhere, they are the labels seen, named by id. A label
     outside a fixed list raises ``KeyError``.
 iou_thrs : list of float or None, default None
     IoU thresholds. Default: the protocol's, ``0.50:0.05:0.95``.
@@ -349,13 +374,13 @@ pub(crate) struct PyDetectionEval {
 impl PyDetectionEval {
     #[new]
     #[pyo3(signature = (
-        geometry, *, protocol="coco", categories=None, iou_thrs=None, max_dets=None,
+        geometry, *, protocol="coco", classes=None, iou_thrs=None, max_dets=None,
         area_ranges=None, use_cats=true
     ))]
     fn new(
         geometry: &str,
         protocol: &str,
-        categories: Option<&Bound<'_, PyAny>>,
+        classes: Option<&Bound<'_, PyAny>>,
         iou_thrs: Option<Vec<f64>>,
         max_dets: Option<&Bound<'_, PyAny>>,
         area_ranges: Option<&Bound<'_, PyDict>>,
@@ -397,7 +422,7 @@ impl PyDetectionEval {
                 .collect::<PyResult<_>>()?;
         }
         params.use_cats = use_cats;
-        let categories = categories.map(categories_arg).transpose()?;
+        let categories = classes.map(classes_arg).transpose()?;
         let inner = DetectionEval::new(params, mode, categories).map_err(to_pyerr)?;
         Ok(PyDetectionEval { inner })
     }
@@ -437,7 +462,7 @@ impl PyDetectionEval {
     /// A side with rows needs the column the geometry reads: boxes for a
     /// box run, masks for a mask run. A box is never read as a mask.
     ///
-    /// Raises ``KeyError`` for a label outside the fixed categories;
+    /// Raises ``KeyError`` for a label outside the fixed classes;
     /// ``ValueError`` for predictions without ``scores``, for a side
     /// without the column its geometry reads, for a ``Predictions`` with
     /// rows and without ``image_ids`` beside a ``Dataset``, for lists of
@@ -550,20 +575,14 @@ impl PyDetectionEval {
         }
     }
 
-    /// The categories as category records, once known: given at construction,
-    /// read off the first update's dataset, or the labels seen so far.
-    /// ``None`` before then.
+    /// The classes, as a ``Classes``, once known: given at construction, read
+    /// off the first update's dataset, or the labels seen so far. ``None``
+    /// before then.
     #[getter]
-    fn categories(&self, py: Python<'_>) -> PyResult<Option<Py<PyList>>> {
+    fn classes(&self) -> PyResult<Option<PyClasses>> {
         self.inner
             .categories()
-            .map(|cats| {
-                let list = PyList::empty(py);
-                for cat in cats {
-                    list.append(category_to_py(py, cat)?)?;
-                }
-                Ok(list.unbind())
-            })
+            .map(|cats| PyClasses::of(cats.to_vec()))
             .transpose()
     }
 

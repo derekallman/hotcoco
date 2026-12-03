@@ -617,7 +617,7 @@ def dict_report(geometry="box", **spelled_keys):
             output[key.removeprefix("pred_")] = value
         else:
             truth[key] = value
-    ev = detection.DetectionEval(geometry, categories=CATEGORIES)
+    ev = detection.DetectionEval(geometry, classes=CATEGORIES)
     ev.update([truth], [output])
     return ev.compute().to_dict()
 

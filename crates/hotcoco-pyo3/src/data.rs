@@ -23,11 +23,11 @@ use hotcoco_core::data::{
     Annotations, Class, ClassFilter, Classes, Column, Dataset, Masks, ObjectColumns, ObjectFilter,
     Predictions, RecordKeys,
 };
-use hotcoco_core::{Annotation, BoxFormat, Error, GroundTruthColumns};
+use hotcoco_core::{Annotation, BoxFormat, Category, Error, GroundTruthColumns};
 
 use crate::convert::{
-    NameList, RleDict, bool_vec, boxes_arg, dataset_stats_to_py, dict_list, extra_to_py,
-    extract_int, f64_vec, field_error, flag_vec, is_bool, keypoints_arg, mask_stack,
+    NameList, RleDict, as_array, bool_vec, boxes_arg, count_arg, dataset_stats_to_py, dict_list,
+    extra_to_py, extract_int, f64_vec, field_error, flag_vec, is_bool, keypoints_arg, mask_stack,
     py_to_keyed_dataset, py_to_record, py_to_segmentation, record_list, record_to_py, shaped_array,
     type_name, u64_vec, with_context,
 };
@@ -556,6 +556,18 @@ impl PyClass_ {
 
 #[pymethods]
 impl PyClass_ {
+    /// Whether ``other`` is the same class: the same label, name,
+    /// supercategory, and other keys of its record, from this list or
+    /// another. Defining ``==`` makes ``Class`` unhashable.
+    fn __eq__(&self, py: Python<'_>, other: &Bound<'_, PyAny>) -> Py<PyAny> {
+        let other = other.cast::<Self>().ok();
+        let equal = other.map(|other| {
+            let other = other.get();
+            self.classes.get(self.id) == other.classes.get(other.id)
+        });
+        equality(py, equal)
+    }
+
     /// The label: the integer annotations and predictions carry. A COCO file
     /// calls it the category ``id``.
     #[getter]
@@ -682,6 +694,14 @@ pub(crate) struct PyClasses {
 }
 
 impl PyClasses {
+    /// The class list of category records.
+    pub(crate) fn of(categories: Vec<Category>) -> PyResult<Self> {
+        let inner = Classes::from_categories(categories).map_err(to_pyerr)?;
+        Ok(PyClasses {
+            inner: Arc::new(inner),
+        })
+    }
+
     fn class(&self, id: u64) -> PyClass_ {
         PyClass_ {
             classes: Arc::clone(&self.inner),
@@ -704,6 +724,14 @@ fn names_arg(obj: Option<&Bound<'_, PyAny>>, name: &str) -> PyResult<Option<Vec<
 
 #[pymethods]
 impl PyClasses {
+    /// Whether ``other`` is the same class list: the same classes in the
+    /// same order, with the same parents. Defining ``==`` makes ``Classes``
+    /// unhashable.
+    fn __eq__(&self, py: Python<'_>, other: &Bound<'_, PyAny>) -> Py<PyAny> {
+        let other = other.cast::<Self>().ok();
+        equality(py, other.map(|other| self.inner == other.get().inner))
+    }
+
     fn __len__(&self) -> usize {
         self.inner.len()
     }
@@ -913,6 +941,18 @@ const COLUMNS: [&str; 9] = [
     "keypoints",
 ];
 
+/// A column as its reader takes it: an array-like that is neither a numpy
+/// array nor a sequence (a CPU tensor) read through `numpy.asarray`, as a
+/// dict item's values are, and anything else as it is, so that a scalar or a
+/// string stays the wrong kind of argument its reader says it is.
+fn column_array<'py>(value: &Bound<'py, PyAny>, name: &str) -> PyResult<Bound<'py, PyAny>> {
+    if value.hasattr(pyo3::intern!(value.py(), "__array__"))? {
+        as_array(value, name)
+    } else {
+        Ok(value.clone())
+    }
+}
+
 /// The columns a constructor was given, checked for everything but their
 /// lengths, which core compares and names.
 fn object_columns(given: &Keywords<'_>) -> PyResult<ObjectColumns> {
@@ -930,24 +970,33 @@ fn object_columns(given: &Keywords<'_>) -> PyResult<ObjectColumns> {
             "got both {a}= and {b}=: the keyword names the layout of the one box array"
         )));
     }
-    let mut columns = ObjectColumns::new(labels_arg(given.required("labels")?, "labels")?);
+    // A column is a list, a numpy array, or whatever `numpy.asarray` reads
+    // (a CPU tensor), the rule a dict item's values follow.
+    let column = |name: &str| {
+        given
+            .get(name)
+            .map(|value| column_array(value, name))
+            .transpose()
+    };
+    let labels = column_array(given.required("labels")?, "labels")?;
+    let mut columns = ObjectColumns::new(labels_arg(&labels, "labels")?);
     if let Some((name, value, format)) = first {
-        columns = columns.boxes(boxes_arg(value, name)?, format);
+        columns = columns.boxes(boxes_arg(&column_array(value, name)?, name)?, format);
     }
     if let Some(masks) = given.get("masks") {
         columns = columns.masks(masks_arg(masks, "masks")?);
     }
-    if let Some(image_ids) = given.get("image_ids") {
-        columns = columns.image_ids(labels_arg(image_ids, "image_ids")?);
+    if let Some(image_ids) = column("image_ids")? {
+        columns = columns.image_ids(labels_arg(&image_ids, "image_ids")?);
     }
-    if let Some(crowd) = given.get("crowd") {
-        columns = columns.crowd(flag_vec(crowd, "crowd")?);
+    if let Some(crowd) = column("crowd")? {
+        columns = columns.crowd(flag_vec(&crowd, "crowd")?);
     }
-    if let Some(area) = given.get("area") {
-        columns = columns.areas(f64_vec(area, "area")?);
+    if let Some(area) = column("area")? {
+        columns = columns.areas(f64_vec(&area, "area")?);
     }
-    if let Some(keypoints) = given.get("keypoints") {
-        columns = columns.keypoints(keypoints_arg(keypoints, "keypoints")?);
+    if let Some(keypoints) = column("keypoints")? {
+        columns = columns.keypoints(keypoints_arg(&keypoints, "keypoints")?);
     }
     Ok(columns)
 }
@@ -1010,6 +1059,18 @@ fn records_py(py: Python<'_>, records: Vec<Annotation>, keys: RecordKeys) -> PyR
     Ok(list.unbind())
 }
 
+/// What `==` returns: a bool for two of one type, and `NotImplemented` when
+/// `other` is another type, so Python answers `False`.
+fn equality(py: Python<'_>, equal: Option<bool>) -> Py<PyAny> {
+    match equal {
+        Some(equal) => pyo3::types::PyBool::new(py, equal)
+            .to_owned()
+            .into_any()
+            .unbind(),
+        None => py.NotImplemented(),
+    }
+}
+
 /// The Python methods `Annotations` and `Predictions` share, written once:
 /// the columns, brackets, `filter`, `to_records`, and pickling. `$own` is
 /// what only the one class has.
@@ -1021,6 +1082,17 @@ macro_rules! object_methods {
 
             fn __len__(&self) -> usize {
                 self.inner.len()
+            }
+
+            /// Whether ``other`` holds the same objects: every column the
+            /// same, row for row. A mask equals the same pixels in any
+            /// form, and a NaN equals nothing. Defining ``==`` makes the
+            /// type unhashable.
+            fn __eq__(&self, py: Python<'_>, other: &Bound<'_, PyAny>) -> Py<PyAny> {
+                let other = other.cast::<Self>().ok().map(|other| Arc::clone(&other.get().inner));
+                let inner = &self.inner;
+                // Polygons are rasterized to be compared.
+                equality(py, other.map(|other| py.detach(|| **inner == *other)))
             }
 
             fn __getitem__(&self, key: &Bound<'_, PyAny>) -> PyResult<Self> {
@@ -1118,6 +1190,11 @@ macro_rules! object_methods {
                 labels: Option<&Bound<'_, PyAny>>,
             ) -> PyResult<Self> {
                 let inner = &slf.get().inner;
+                if image_ids.is_some() && inner.image_ids().is_none() {
+                    return Err(pyo3::exceptions::PyValueError::new_err(
+                        "image_ids= selects by the image_ids column, and these objects have none",
+                    ));
+                }
                 let filter = object_filter(image_ids, labels)?;
                 let mut kept = None;
                 if let Some(condition) = condition {
@@ -1289,7 +1366,7 @@ object_methods!(PyPredictions, "Predictions", {
         let given = Keywords::read("Predictions", &names, kwargs)?;
         let mut columns = object_columns(&given)?;
         if let Some(scores) = given.get("scores") {
-            columns = columns.scores(f64_vec(scores, "scores")?);
+            columns = columns.scores(f64_vec(&column_array(scores, "scores")?, "scores")?);
         }
         Predictions::from_columns(columns)
             .map(Self::of)
@@ -1425,6 +1502,21 @@ impl PyImage {
 
 #[pymethods]
 impl PyImage {
+    /// Whether ``other`` is the same image with the same objects on it,
+    /// from this dataset or another. Defining ``==`` makes ``Image``
+    /// unhashable.
+    fn __eq__(&self, py: Python<'_>, other: &Bound<'_, PyAny>) -> Py<PyAny> {
+        let Ok(other) = other.cast::<Self>() else {
+            return py.NotImplemented();
+        };
+        let other = other.get();
+        let same = |a: &Self, b: &Self| {
+            a.dataset.images().get(a.at) == b.dataset.images().get(b.at)
+                && a.dataset.annotations_of(a.at) == b.dataset.annotations_of(b.at)
+        };
+        equality(py, Some(py.detach(|| same(self, other))))
+    }
+
     /// The image's id, which annotations and predictions carry as
     /// ``image_ids``.
     #[getter]
@@ -1651,6 +1743,15 @@ impl PyDataset {
         py.detach(|| inner.save(&path)).map_err(to_pyerr)
     }
 
+    /// Whether ``other`` is the same dataset: the same images, classes,
+    /// annotations, ``info``, and licenses, each in the same order. Defining
+    /// ``==`` makes ``Dataset`` unhashable.
+    fn __eq__(&self, py: Python<'_>, other: &Bound<'_, PyAny>) -> Py<PyAny> {
+        let other = (other.cast::<Self>().ok()).map(|other| Arc::clone(&other.get().inner));
+        let inner = &self.inner;
+        equality(py, other.map(|other| py.detach(|| **inner == *other)))
+    }
+
     /// The number of images.
     fn __len__(&self) -> usize {
         self.inner.len()
@@ -1755,14 +1856,15 @@ impl PyDataset {
     ///
     /// Raises ``ValueError`` for a fraction outside 0 to 1, and when the
     /// two add up to more than 1.
-    #[pyo3(signature = (val_frac=0.2, test_frac=None, seed=42))]
+    #[pyo3(signature = (val_frac=0.2, test_frac=None, seed=None), text_signature = "($self, val_frac=0.2, test_frac=None, seed=42)")]
     fn split<'py>(
         &self,
         py: Python<'py>,
         val_frac: f64,
         test_frac: Option<f64>,
-        seed: u64,
+        seed: Option<&Bound<'py, PyAny>>,
     ) -> PyResult<Bound<'py, PyTuple>> {
+        let seed = seed.map_or(Ok(42), |seed| count_arg(seed, "seed"))?;
         let inner = &self.inner;
         let (train, val, test) = py
             .detach(|| inner.split(val_frac, test_frac, seed))
@@ -1783,23 +1885,26 @@ impl PyDataset {
     /// keeps its images and annotations in file order, and the whole class
     /// list.
     ///
-    /// Raises ``ValueError`` for a ``frac`` outside 0 to 1.
-    #[pyo3(signature = (n=None, frac=None, seed=42))]
+    /// Raises ``ValueError`` for a ``frac`` outside 0 to 1, and when both
+    /// ``n`` and ``frac`` are given or neither is.
+    #[pyo3(signature = (n=None, frac=None, seed=None), text_signature = "($self, n=None, frac=None, seed=42)")]
     fn sample(
         &self,
         py: Python<'_>,
-        n: Option<usize>,
+        n: Option<&Bound<'_, PyAny>>,
         frac: Option<f64>,
-        seed: u64,
+        seed: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Self> {
+        let n = n.map(|n| count_arg(n, "n")).transpose()?;
+        let seed = seed.map_or(Ok(42), |seed| count_arg(seed, "seed"))?;
         let inner = &self.inner;
         py.detach(|| inner.sample(n, frac, seed))
             .map(Self::of)
             .map_err(to_pyerr)
     }
 
-    /// Join a list of datasets into one new ``Dataset``, by the rules of
-    /// ``COCO.merge``.
+    /// The images and annotations of every dataset, in order, as one new
+    /// ``Dataset``, by the rules of ``COCO.merge``.
     ///
     /// Every dataset must have the first one's classes, by name and
     /// supercategory. Image and annotation ids are offset so that none
@@ -1807,7 +1912,7 @@ impl PyDataset {
     ///
     /// Raises ``ValueError`` when the class lists differ.
     #[staticmethod]
-    fn merge(py: Python<'_>, datasets: Vec<Bound<'_, PyDataset>>) -> PyResult<Self> {
+    fn concat(py: Python<'_>, datasets: Vec<Bound<'_, PyDataset>>) -> PyResult<Self> {
         let held: Vec<Arc<Dataset>> = datasets
             .iter()
             .map(|dataset| Arc::clone(&dataset.get().inner))

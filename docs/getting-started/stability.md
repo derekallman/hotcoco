@@ -10,7 +10,7 @@ deliberate allowance, described below, for results that were silently wrong.
 |---|---|---|
 | Native | Each family's evaluator — `update()`, `merge()`, `compute()` — and [`Report`](../api/report.md) | Names and shapes change only in a major release |
 | Shims | The pycocotools and lvis-api surface — `COCO`, `COCOeval`, `Params`, `mask`, `LVISeval`, `LVISResults`, `init_as_pycocotools()`, `init_as_lvis()` — and panopticapi's `pq_compute` | Permanent. A shim copies its reference's answers, defaults, and output; where the reference crashes or returns garbage, it raises hotcoco's error instead |
-| Extras on the shims | hotcoco's own methods on `COCOeval` and the 1.4 readers on the family evaluators: `results()`, `report()`, `summary_lines()`, `stats`, `tide_errors()`, and the like | Working through 1.5, a deprecation warning from 1.6, removed at 2.0. Their replacements are on the native API |
+| Extras on the shims | hotcoco's own methods on `COCOeval` and the 1.4 readers on the family evaluators: `results()`, `report()`, `summary_lines()`, `stats`, `tide_errors()`, and the like | Working through 1.6, a deprecation warning from 1.7, removed at 2.0. Their replacements are on the native API |
 
 The [data model](../api/data.md) — `Dataset`, `Annotations`, `Predictions`,
 `Image`, `Masks`, `Classes`, and `Class` — and

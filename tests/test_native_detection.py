@@ -201,8 +201,8 @@ def test_inferred_categories_are_the_labels_seen():
     for part in batches(bare, dets, CHUNKS):
         ev.update(*part)
     seen = {a["category_id"] for a in gt["annotations"]} | {d["category_id"] for d in dets}
-    assert [c["id"] for c in ev.categories] == sorted(seen)
-    assert all(c["name"] == f"cat_{c['id']}" for c in ev.categories)
+    assert ev.classes.keys() == sorted(seen)
+    assert all(c.name == f"cat_{label}" for label, c in ev.classes.items())
     named = {**gt, "categories": [{"id": c, "name": f"cat_{c}"} for c in sorted(seen)]}
     assert ev.compute().metrics == native_report(named, dets).metrics
 
@@ -223,8 +223,8 @@ def test_a_label_outside_the_categories_is_a_key_error_and_changes_nothing():
 def test_given_categories_need_not_appear_in_the_data():
     gt = random_dataset(15)
     dets = random_detections(gt, 16)
-    ev = detection.DetectionEval("box", categories=gt["categories"])
-    assert [c["id"] for c in ev.categories] == [c["id"] for c in gt["categories"]]
+    ev = detection.DetectionEval("box", classes=gt["categories"])
+    assert ev.classes.keys() == [c["id"] for c in gt["categories"]]
     ev.update(Dataset.from_dict({**gt, "categories": []}), Predictions.from_records(dets))
     assert ev.compute().metrics == legacy_metrics(gt, dets)[0]
 
@@ -252,7 +252,7 @@ def test_a_pickled_or_merged_evaluator_is_the_same_run():
     with pytest.raises(ValueError, match="max_dets"):
         merged.merge(detection.DetectionEval("box", max_dets=[1, 10, 50]))
     fresh = pickle.loads(pickle.dumps(detection.DetectionEval("mask", protocol="lvis")))
-    assert (fresh.geometry, fresh.protocol, fresh.categories) == ("mask", "lvis", None)
+    assert (fresh.geometry, fresh.protocol, fresh.classes) == ("mask", "lvis", None)
 
 
 def test_a_configuration_off_the_reference_warns_on_compute():
@@ -368,13 +368,13 @@ def test_categories_are_a_class_list_or_records():
     gt = random_dataset(31)
     dets = random_detections(gt, 32)
     ds = Dataset.from_dict(gt)
-    ev = detection.DetectionEval("box", categories=ds.classes)
-    assert ev.categories == detection.DetectionEval("box", categories=gt["categories"]).categories
-    assert ev.categories == gt["categories"]
+    ev = detection.DetectionEval("box", classes=ds.classes)
+    assert ev.classes == detection.DetectionEval("box", classes=gt["categories"]).classes
+    assert ev.classes == ds.classes
     ev.update(Dataset.from_dict({**gt, "categories": []}), Predictions.from_records(dets))
     assert ev.compute().metrics == legacy_metrics(gt, dets)[0]
     with pytest.raises(TypeError, match="Classes or a list of dicts, got int"):
-        detection.DetectionEval("box", categories=42)  # type: ignore[arg-type]
+        detection.DetectionEval("box", classes=42)  # type: ignore[arg-type]
 
 
 # --- update(list, list): a batch given image by image ------------------------------
@@ -495,7 +495,7 @@ def test_a_run_fed_image_by_image_is_the_run_fed_whole(geometry, form, size):
     gt, dets = box_case(40) if geometry == "box" else mask_case(41)
     want = native_report(gt, dets, geometry).to_dict()
     classes = Dataset.from_dict(gt).classes
-    ev = detection.DetectionEval(geometry, categories=classes)
+    ev = detection.DetectionEval(geometry, classes=classes)
     fed_in_batches(ev, *per_image(gt, dets, form, geometry), size)
     assert ev.compute().to_dict() == want
     # And COCOeval's, so the two native forms cannot be wrong together.
@@ -516,7 +516,7 @@ def test_a_batch_goes_by_keyword_as_a_tuple_and_from_anything_asarray_reads():
     targets, outputs = per_image(gt, dets, "dicts")
     targets = tuple({key: Tensor(value) for key, value in t.items()} | {"image_path": object()} for t in targets)
     outputs = tuple({key: Tensor(value) for key, value in o.items()} for o in outputs)
-    ev = detection.DetectionEval("box", categories=gt["categories"])
+    ev = detection.DetectionEval("box", classes=gt["categories"])
     ev.update(pred=outputs, gt=targets)
     assert ev.compute().to_dict() == native_report(gt, dets).to_dict()
 
@@ -525,7 +525,7 @@ def test_labels_with_no_categories_anywhere_are_named_by_id():
     gt, dets = box_case(43)
     ev = detection.DetectionEval("box")
     fed_in_batches(ev, *per_image(gt, dets, "dicts"), 8)
-    named = {**gt, "categories": [{"id": c["id"], "name": f"cat_{c['id']}"} for c in ev.categories]}
+    named = {**gt, "categories": [{"id": c, "name": f"cat_{c}"} for c in ev.classes.keys()]}
     assert ev.compute().to_dict() == native_report(named, dets).to_dict()
 
 
@@ -544,7 +544,7 @@ def test_lvis_images_carry_their_two_lists_and_bare_items_are_refused():
     # ``Annotations`` and dicts have nowhere to carry the lists. Evaluating
     # them as if both were empty would give a better AP with nothing to say so.
     for form in ("types", "dicts"):
-        ev = detection.DetectionEval("box", protocol="lvis", categories=ds.classes)
+        ev = detection.DetectionEval("box", protocol="lvis", classes=ds.classes)
         truths, preds = per_image(gt, dets, form)
         with pytest.raises(ValueError, match=r"gt\[0\]: the LVIS protocol reads .* pass Image items .* absent_labels"):
             ev.update(truths[:7], preds[:7])
@@ -553,7 +553,7 @@ def test_lvis_images_carry_their_two_lists_and_bare_items_are_refused():
         with pytest.raises(RuntimeError, match="before any update"):
             ev.compute()
     # The COCO protocol reads no lists, so it takes the same items.
-    ev = detection.DetectionEval("box", categories=ds.classes)
+    ev = detection.DetectionEval("box", classes=ds.classes)
     ev.update(targets[:7], outputs[:7])
 
 
@@ -567,18 +567,18 @@ def test_lvis_dicts_carry_their_two_lists():
         for truth, image in zip(truths, ds, strict=True)
     ]
     assert any(image.absent_labels for image in ds) and any(image.partial_labels for image in ds)
-    ev = detection.DetectionEval("box", protocol="lvis", categories=ds.classes)
+    ev = detection.DetectionEval("box", protocol="lvis", classes=ds.classes)
     ev.update(listed[10:], preds[10:])
     ev.update(listed[:10], preds[:10])
     assert ev.compute().to_dict() == want
 
     # Empty lists are an answer, and change the number; one list is not.
     emptied = [{**item, "absent_labels": [], "partial_labels": []} for item in listed]
-    ev = detection.DetectionEval("box", protocol="lvis", categories=ds.classes)
+    ev = detection.DetectionEval("box", protocol="lvis", classes=ds.classes)
     ev.update(emptied, preds)
     assert ev.compute().to_dict() != want
     for key, other in (("absent_labels", "partial_labels"), ("partial_labels", "absent_labels")):
-        ev = detection.DetectionEval("box", protocol="lvis", categories=ds.classes)
+        ev = detection.DetectionEval("box", protocol="lvis", classes=ds.classes)
         one = {k: v for k, v in listed[0].items() if k != other}
         with pytest.raises(ValueError, match=rf"gt\[0\]: missing key '{other}'"):
             ev.update([one], preds[:1])
@@ -608,7 +608,7 @@ def test_items_that_carry_image_ids_are_those_images():
     bare_targets, bare_outputs = per_image(gt, dets, "types")
     targets, outputs = with_ids(bare_targets, bare_outputs, ids)
     order = random.Random(0).sample(range(30), 30)
-    ev = detection.DetectionEval("box", categories=gt["categories"])
+    ev = detection.DetectionEval("box", classes=gt["categories"])
     with pytest.warns(hotcoco.DatasetWarning, match="have no rows, so they name no image"):
         # Image 30 has no objects and here no predictions either: nothing names it.
         ev.update([targets[i] for i in order], [outputs[i] if i != 29 else outputs[i][:0] for i in order])
@@ -637,7 +637,7 @@ def test_counted_images_never_meet_given_ids_in_one_evaluator():
     ds, pred = Dataset.from_dict(gt), Predictions.from_records(dets)
     targets, outputs = per_image(gt, dets, "dicts")
 
-    counted = detection.DetectionEval("box", categories=ds.classes)
+    counted = detection.DetectionEval("box", classes=ds.classes)
     counted.update(targets[:4], outputs[:4])
     before = counted.compute().to_dict()
     with pytest.raises(RuntimeError, match="earlier updates gave none"):
@@ -646,7 +646,7 @@ def test_counted_images_never_meet_given_ids_in_one_evaluator():
         counted.update(list(ds)[:2], outputs[:2])
     assert counted.compute().to_dict() == before
 
-    given = detection.DetectionEval("box", categories=ds.classes)
+    given = detection.DetectionEval("box", classes=ds.classes)
     given.update(ds, pred)
     with pytest.raises(RuntimeError, match="earlier updates gave image ids"):
         given.update(targets[:4], outputs[:4])
@@ -665,7 +665,7 @@ def test_counted_shards_merge_and_a_pickled_evaluator_keeps_counting():
     targets, outputs = per_image(gt, dets, "dicts")
 
     def shard(span):
-        ev = detection.DetectionEval("box", categories=gt["categories"])
+        ev = detection.DetectionEval("box", classes=gt["categories"])
         return fed_in_batches(ev, targets[span], outputs[span], 4)
 
     merged = shard(slice(0, 9))
@@ -687,7 +687,7 @@ def test_shards_whose_items_carry_ids_merge_by_them():
     keep = [i for i in range(30) if len(targets[i]) or len(outputs[i])]
 
     def shard(positions):
-        ev = detection.DetectionEval("box", categories=gt["categories"])
+        ev = detection.DetectionEval("box", classes=gt["categories"])
         ev.update([targets[i] for i in positions], [outputs[i] for i in positions])
         return ev
 
@@ -775,7 +775,7 @@ def test_a_dict_item_names_what_it_lacks_and_what_cannot_be_read():
         )
     with pytest.raises(ValueError, match="no key for oriented boxes"):
         update("obb", truth, output)
-    fixed = detection.DetectionEval("box", categories=[{"id": 1, "name": "one"}])
+    fixed = detection.DetectionEval("box", classes=[{"id": 1, "name": "one"}])
     with pytest.raises(KeyError, match="7"):
         fixed.update([truth], [{**output, "labels": [7]}])
 
@@ -815,7 +815,7 @@ def test_a_loop_whose_first_image_is_empty_goes_by_the_ids_it_gives(form):
     must not start the evaluator counting."""
     gt, dets = empty_first_image(60)
     ds, pred = Dataset.from_dict(gt), Predictions.from_records(dets)
-    ev = detection.DetectionEval("box", categories=ds.classes)
+    ev = detection.DetectionEval("box", classes=ds.classes)
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", hotcoco.DatasetWarning)
         for image in ds:
@@ -835,13 +835,13 @@ def test_an_empty_batch_is_the_form_it_was_given_in():
     assert len(targets[0]["labels"]) == 0 and len(outputs[0]["labels"]) == 0
 
     # Dicts with an ``image_id``, all empty: ids were given, so a dataset may follow.
-    ev = detection.DetectionEval("box", categories=ds.classes)
+    ev = detection.DetectionEval("box", classes=ds.classes)
     ev.update([{**targets[0], "image_id": gt["images"][0]["id"]}], [outputs[0]])
     ev.update(ds, pred)
     assert ev.compute().to_dict() == want
 
     # Columns of no rows that include ``image_ids``: the same.
-    ev = detection.DetectionEval("box", categories=ds.classes)
+    ev = detection.DetectionEval("box", classes=ds.classes)
     none = hotcoco.Annotations(labels=[], xyxy=np.zeros((0, 4)), image_ids=[])
     with pytest.warns(hotcoco.DatasetWarning, match="have no rows, so they name no image"):
         ev.update([none], [Predictions(labels=[], scores=[])])
@@ -851,20 +851,20 @@ def test_an_empty_batch_is_the_form_it_was_given_in():
     # Dicts without one are counted, empty or not: each is an image, and a
     # dataset's ids cannot follow, whether or not the batch had rows.
     for batch in (slice(0, 1), slice(1, 3)):
-        ev = detection.DetectionEval("box", categories=ds.classes)
+        ev = detection.DetectionEval("box", classes=ds.classes)
         ev.update(targets[batch], outputs[batch])
         with pytest.raises(RuntimeError, match="earlier updates gave none"):
             ev.update(ds, pred)
         with pytest.raises(RuntimeError, match="earlier updates gave none"):
             ev.update([ds[1]], [pred.filter(image_ids=ds[1].id)])
     bare = [hotcoco.Annotations(labels=[])], [Predictions(labels=[])]
-    ev = detection.DetectionEval("box", categories=ds.classes)
+    ev = detection.DetectionEval("box", classes=ds.classes)
     ev.update(*bare)
     with pytest.raises(RuntimeError, match="earlier updates gave none"):
         ev.update(ds, pred)
     # A counted item in an evaluator whose images go by id is refused too,
     # with rows or without.
-    ev = detection.DetectionEval("box", categories=ds.classes)
+    ev = detection.DetectionEval("box", classes=ds.classes)
     ev.update(ds, pred)
     with pytest.raises(RuntimeError, match="earlier updates gave image ids"):
         ev.update(*bare)
@@ -876,7 +876,7 @@ def test_an_empty_batch_is_the_form_it_was_given_in():
 def test_counted_runs_with_empty_images_are_the_whole_run(size):
     gt, dets = empty_first_image(62)
     for form in ("types", "dicts"):
-        ev = detection.DetectionEval("box", categories=gt["categories"])
+        ev = detection.DetectionEval("box", classes=gt["categories"])
         fed_in_batches(ev, *per_image(gt, dets, form), size)
         assert ev.compute().to_dict() == native_report(gt, dets).to_dict()
 
@@ -892,13 +892,13 @@ def test_dicts_that_carry_an_image_id_are_those_images():
     targets = [{**t, "image_id": spellings[n % len(spellings)](i)} for n, (t, i) in enumerate(zip(targets, ids))]
     order = random.Random(1).sample(range(30), 30)
     assert order != sorted(order)
-    ev = detection.DetectionEval("box", categories=gt["categories"])
+    ev = detection.DetectionEval("box", classes=gt["categories"])
     fed_in_batches(ev, [targets[i] for i in order], [outputs[i] for i in order], 4)
     assert ev.compute().to_dict() == want
     # Without the ids the same shuffled loop is another run: the images are
     # numbered as they arrive, and ties between equal scores break by that.
     bare = [{k: v for k, v in t.items() if k != "image_id"} for t in targets]
-    counted = detection.DetectionEval("box", categories=gt["categories"])
+    counted = detection.DetectionEval("box", classes=gt["categories"])
     fed_in_batches(counted, [bare[i] for i in order], [outputs[i] for i in order], 4)
     assert counted.compute().to_dict() != want
     # An image seen again replaces its earlier result, and a dataset may follow.
@@ -907,7 +907,7 @@ def test_dicts_that_carry_an_image_id_are_those_images():
     assert ev.compute().to_dict() == want
 
     # A prediction may carry the id too, alone or with its target; they agree.
-    ev = detection.DetectionEval("box", categories=gt["categories"])
+    ev = detection.DetectionEval("box", classes=gt["categories"])
     preds = [{**o, "image_id": i} for o, i in zip(outputs, ids)]
     ev.update(bare[:10], preds[:10])
     ev.update(targets[10:], preds[10:])
@@ -1015,4 +1015,123 @@ def test_constructor_arguments_are_value_errors_not_overflow_or_silence():
     assert detection.DetectionEval("box", max_dets=(1, np.int64(10), 100)).compute is not None
     twice = [{"id": 1, "name": "a"}, {"id": 1, "name": "b"}]
     with pytest.raises(ValueError, match="category id 1 appears more than once"):
-        detection.DetectionEval("box", categories=twice)
+        detection.DetectionEval("box", classes=twice)
+
+
+# ---------------------------------------------------------------------------
+# 1.6.1: what the adversarial review of the preview found
+# ---------------------------------------------------------------------------
+
+
+class _Tensor:
+    """What ``numpy.asarray`` reads without being an array: a CPU tensor."""
+
+    def __init__(self, values):
+        self.array = np.asarray(values)
+
+    def __array__(self, dtype=None, copy=None):
+        return self.array
+
+
+def test_the_types_take_whatever_a_dict_item_takes():
+    """A column of ``Annotations`` or ``Predictions`` is read by the reader a
+    dict item's values are: a tensor in one is a tensor in the other."""
+    boxes, labels, scores, ids = [[0.0, 0.0, 5.0, 5.0], [1.0, 1.0, 4.0, 9.0]], [1, 2], [0.9, 0.4], [7, 7]
+    area, crowd = [25.0, 24.0], [False, True]
+    kps = np.arange(12.0).reshape(2, 2, 3)
+    plain = hotcoco.Annotations(labels=labels, xyxy=boxes, image_ids=ids, area=area, crowd=crowd, keypoints=kps)
+    tensors = hotcoco.Annotations(
+        labels=_Tensor(labels),
+        xyxy=_Tensor(boxes),
+        image_ids=_Tensor(ids),
+        area=_Tensor(area),
+        crowd=_Tensor(crowd),
+        keypoints=_Tensor(kps),
+    )
+    assert tensors.to_records() == plain.to_records()
+    plain = Predictions(labels=labels, xywh=boxes, scores=scores, image_ids=ids)
+    tensors = Predictions(labels=_Tensor(labels), xywh=_Tensor(boxes), scores=_Tensor(scores), image_ids=_Tensor(ids))
+    assert tensors.to_records() == plain.to_records()
+    with pytest.raises(TypeError, match="labels"):
+        hotcoco.Annotations(labels=object())
+
+
+def _one_mask_dataset(width=10, height=10, mask=(10, 10)):
+    array = np.zeros((1, *mask), dtype=bool)
+    array[0, 2:6, 2:6] = True
+    return Dataset.from_dict(
+        {
+            "images": [{"id": 1, "width": width, "height": height}],
+            "categories": [{"id": 1, "name": "a"}],
+            "annotations": [
+                {
+                    "id": 1,
+                    "image_id": 1,
+                    "category_id": 1,
+                    "bbox": [2, 2, 4, 4],
+                    "area": 16,
+                    "iscrowd": 0,
+                    "segmentation": hotcoco.Masks.from_arrays(array).to_rle()[0],
+                }
+            ],
+        }
+    )
+
+
+def _mask_predictions(size, **columns):
+    array = np.zeros((1, *size), dtype=bool)
+    array[0, 2:6, 2:6] = True
+    return Predictions(labels=[1], scores=[0.9], masks=array, **columns)
+
+
+def test_a_mask_of_another_size_than_its_image_is_refused_on_every_path():
+    """Two masks of different sizes have no IoU, so the run would score the
+    prediction a false positive and say nothing."""
+    gt = _one_mask_dataset()
+    right, wrong = _mask_predictions((10, 10), image_ids=[1]), _mask_predictions((7, 7), image_ids=[1])
+    ev = detection.DetectionEval("mask")
+    ev.update(gt, right)
+    assert ev.compute().metrics["AP"] == pytest.approx(1.0)
+    # A Dataset and a Predictions.
+    with pytest.raises(ValueError, match="prediction 0: its mask is 7 by 7 and image 1 is 10 by 10"):
+        detection.DetectionEval("mask").update(gt, wrong)
+    # The same predictions as records, as a results file gives them.
+    with pytest.raises(ValueError, match="its mask is 7 by 7 and image 1 is 10 by 10"):
+        detection.DetectionEval("mask").update(gt, Predictions.from_records(wrong.to_records()))
+    # The list form, with the image's size given by its Image.
+    with pytest.raises(ValueError, match=r"pred\[0\]: a mask is 7 by 7 and the image is 10 by 10"):
+        detection.DetectionEval("mask").update([gt[0]], [_mask_predictions((7, 7))])
+    # The ground truth's own mask is warned about: a file with one bad
+    # annotation still evaluates, as it does with one unreadable mask.
+    with pytest.warns(hotcoco.HotcocoWarning, match=r"1 ground-truth mask\(s\) are not the size of their image"):
+        detection.DetectionEval("mask").update(_one_mask_dataset(width=20), _mask_predictions((10, 20), image_ids=[1]))
+    # A box run reads no mask, and takes both.
+    boxed = Predictions(labels=[1], scores=[0.9], image_ids=[1], xywh=[[2, 2, 4, 4]], masks=np.zeros((1, 7, 7), bool))
+    detection.DetectionEval("box").update(gt, boxed)
+
+
+@pytest.mark.parametrize(
+    ("key", "read"),
+    [("crowd", "iscrowd"), ("xyxy", "boxes"), ("bbox", "boxes"), ("score", "scores"), ("label", "labels")],
+)
+def test_a_dict_key_spelled_as_a_column_is_refused_not_ignored(key, read):
+    """``crowd`` for ``iscrowd`` used to be ignored with the unknown keys, and
+    changed the number."""
+    box = [[0.0, 0.0, 5.0, 5.0]]
+    target = {"boxes": box, "labels": [1], key: [1]}
+    output = {"boxes": box, "labels": [1], "scores": [0.9]}
+    with pytest.raises(
+        ValueError, match=rf"gt\[0\]: key '{key}' is not read from a dict item, which spells it '{read}'"
+    ):
+        detection.DetectionEval("box").update([target], [output])
+    # A key that is no column's other spelling is still ignored.
+    detection.DetectionEval("box").update([{"boxes": box, "labels": [1], "orig_size": [5, 5]}], [output])
+
+
+def test_a_warning_on_the_native_path_names_no_method_of_the_shim():
+    gt = _one_mask_dataset()
+    stray = Predictions(labels=[1], scores=[0.9], image_ids=[77], xyxy=[[0, 0, 5, 5]])
+    with pytest.warns(hotcoco.HotcocoWarning) as caught:
+        detection.DetectionEval("box").update(gt, stray)
+    assert caught and all("load_res" not in str(w.message) for w in caught)
+    assert any("image_id 77" in str(w.message) for w in caught)

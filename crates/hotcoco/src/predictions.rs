@@ -254,6 +254,42 @@ impl Predictions {
         }
     }
 
+    /// An error naming the first detection whose mask, an RLE with a size
+    /// of its own, is not the size of its image, which `size_of` gives as
+    /// `(height, width)`: `None` for an image the ground truth lacks, and
+    /// zero on a side for one without a size. Two masks of different sizes
+    /// have no IoU, so such a detection could only ever be a false positive.
+    pub(crate) fn check_mask_sizes(
+        &self,
+        size_of: impl Fn(u64) -> Option<(u32, u32)>,
+    ) -> Result<()> {
+        use crate::types::Segmentation::{CompressedRle, UncompressedRle};
+        let off = |row: usize, image_id: u64, given: Option<(u32, u32)>| {
+            let (given, image) = (given?, size_of(image_id)?);
+            let sized = image.0 != 0 && image.1 != 0;
+            (sized && given != image).then(|| {
+                Error::InvalidInput(format!(
+                    "prediction {row}: its mask is {} by {} and image {image_id} is {} by {}: \
+                     every mask of an image has the image's size",
+                    given.0, given.1, image.0, image.1
+                ))
+            })
+        };
+        let found = match &self.source {
+            Source::Records(anns) => anns.iter().enumerate().find_map(|(row, ann)| {
+                let given = match ann.segmentation.as_ref()? {
+                    CompressedRle { size, .. } | UncompressedRle { size, .. } => (size[0], size[1]),
+                    _ => return None,
+                };
+                off(row, ann.image_id, Some(given))
+            }),
+            Source::Boxes(_) => None,
+            Source::Posed(_, source) | Source::Masked(_, source) => (0..self.len())
+                .find_map(|row| off(row, source.image_id(row), source.mask_size(row))),
+        };
+        found.map_or(Ok(()), Err)
+    }
+
     /// What loading noticed and did not refuse.
     pub fn load_warnings(&self) -> &[String] {
         &self.warnings

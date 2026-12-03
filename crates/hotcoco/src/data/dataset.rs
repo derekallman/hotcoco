@@ -87,6 +87,13 @@ pub struct Image {
     given: ImageKeys,
 }
 
+/// The same record, written with the same keys.
+impl PartialEq for Image {
+    fn eq(&self, other: &Self) -> bool {
+        self.record == other.record && self.written() == other.written()
+    }
+}
+
 impl Image {
     /// The image of `record`, read with the keys `given`.
     fn of(record: types::Image, given: ImageKeys) -> Self {
@@ -613,6 +620,19 @@ pub struct Dataset {
     noted: Noted,
 }
 
+/// The same images, classes, annotations, `info`, and licenses, each in the
+/// same order. What loading noticed is not compared.
+impl PartialEq for Dataset {
+    fn eq(&self, other: &Self) -> bool {
+        self.images == other.images
+            && self.classes == other.classes
+            && self.unnamed == other.unnamed
+            && self.info == other.info
+            && self.licenses == other.licenses
+            && self.annotations == other.annotations
+    }
+}
+
 /// What a load noticed that the dataset's parts cannot be asked for again.
 #[derive(Debug, Clone, Default)]
 struct Noted {
@@ -1070,8 +1090,7 @@ impl Dataset {
     }
 
     /// A random subset of the images, with their annotations: `n` of them,
-    /// or the fraction `frac` when `n` is `None`, or all of them when both
-    /// are. `n` over the number of images is every image.
+    /// or the fraction `frac`. `n` over the number of images is every image.
     ///
     /// The images are the ones [`COCO::sample`] picks for the same `seed`.
     /// The sample keeps its images and annotations in file order, each
@@ -1079,8 +1098,16 @@ impl Dataset {
     ///
     /// # Errors
     ///
-    /// `Error::InvalidInput` for a `frac` outside `[0, 1]`, NaN included.
+    /// `Error::InvalidInput` for a `frac` outside `[0, 1]`, NaN included,
+    /// and when both `n` and `frac` are given or neither is. [`COCO::sample`]
+    /// takes those two: `n` wins, and neither is every image.
     pub fn sample(&self, n: Option<usize>, frac: Option<f64>, seed: u64) -> Result<Self> {
+        if n.is_some() == frac.is_some() {
+            let given = if n.is_some() { "both" } else { "neither" };
+            return Err(Error::InvalidInput(format!(
+                "sample() takes n or frac, and got {given}"
+            )));
+        }
         Ok(self.with_image_ids(sample_image_ids(self.image_ids(), n, frac, seed)?))
     }
 
@@ -1447,6 +1474,21 @@ impl GroundTruthSource for Shared {
             }
         }
         crate::coco::mask_dims_result(&bad)
+    }
+
+    fn mask_size_note(&self) -> Option<String> {
+        let dataset = &self.0;
+        if !dataset.annotations.has_segmentation() {
+            return None;
+        }
+        let rows = 0..dataset.annotations.len();
+        crate::coco::off_size_note(rows.filter_map(|row| {
+            let given = dataset.annotations.mask_size(row)?;
+            let image_id = dataset.image_id_of(row);
+            let image = dataset.get(image_id)?;
+            let size = (image.record.height, image.record.width);
+            (size.0 != 0 && size.1 != 0 && given != size).then_some((row, image_id, given, size))
+        }))
     }
 }
 

@@ -109,13 +109,18 @@ gt.filter(lambda a: a.area > 1024)        # 5000 images, no small objects
 
 | Method | Returns | Description |
 |---|---|---|
-| `split(val_frac=0.2, test_frac=None, seed=42)` | `(train, val)` or `(train, val, test)` | Shuffle the images by `seed` and deal them into parts. The same images land in the same part as with [`COCO.split`](coco.md#split). `ValueError` for a fraction outside 0 to 1, or two that add up to more than 1 |
-| `sample(n=None, frac=None, seed=42)` | `Dataset` | `n` random images, or the fraction `frac`, with their annotations: the images [`COCO.sample`](coco.md#sample) picks. An `n` over the number of images gives every image |
-| `Dataset.merge(datasets)` | `Dataset` | Join a list of datasets by the rules of [`COCO.merge`](coco.md#merge): every dataset needs the first one's classes, and image and annotation ids are offset so that none collides. `ValueError` when the class lists differ |
+| `split(val_frac=0.2, test_frac=None, seed=42)` | `(train, val)` or `(train, val, test)` | Shuffle the images by `seed` and deal them into parts. The same images land in the same part as with [`COCO.split`](coco.md#split). `ValueError` for a fraction outside 0 to 1, two that add up to more than 1, or a negative `seed` |
+| `sample(n=None, frac=None, seed=42)` | `Dataset` | `n` random images, or the fraction `frac`, with their annotations: the images [`COCO.sample`](coco.md#sample) picks. An `n` over the number of images gives every image. `ValueError` for a negative `n` or `seed`, and when both `n` and `frac` are given or neither is |
+| `Dataset.concat(datasets)` | `Dataset` | The images and annotations of every dataset, in order, as one dataset, by the rules of [`COCO.merge`](coco.md#merge): every dataset needs the first one's classes, and image and annotation ids are offset so that none collides. `ValueError` when the class lists differ |
 | `map_labels(mapping)` | `Dataset` | Relabel: `mapping` gives a label its new label, or `None` to drop its annotations and its class. A label it does not list stays. `KeyError` naming every label of `mapping` that is not a class |
 
 Each part of a split, and a sample, keeps its images and annotations in file
 order and the whole class list.
+
+Two datasets are equal with `==` when they hold the same images, classes,
+annotations, `info`, and licenses, each in the same order. Every type on this
+page compares by value, which makes each of them unhashable. A NaN equals
+nothing, as in numpy.
 
 `map_labels` moves a class with its annotations. When the new label is a class
 that stays, the annotations join it; otherwise the class is renumbered and
@@ -154,7 +159,10 @@ One image of a dataset. Read one by position, `gt[0]`, or by id,
 
 Labeled objects as equal-length columns: row `i` of every column describes
 object `i`. `gt.annotations` holds a whole dataset's and `gt[0].annotations`
-one image's. Make one from arrays for a
+one image's. There is no column for oriented boxes yet: a `Dataset` or
+`Predictions` read from records keeps them and a
+[`DetectionEval("obb")`](detection.md) run scores them, but they cannot be
+read back as an array or given as one. Make one from arrays for a
 [validation loop](detection.md#update):
 
 ```python
@@ -180,7 +188,8 @@ Annotations(
 | `area` | The area of each object |
 | `keypoints` | Shape `(n, K, 3)`, each keypoint `[x, y, visibility]` |
 
-A column takes a numpy array or a list. Columns of
+A column takes a numpy array, a list, or anything `numpy.asarray` reads, such
+as a CPU tensor. Columns of
 different lengths raise `ValueError` naming them. A column is stored as given:
 `area` and boxes are not computed from `masks`.
 
@@ -205,7 +214,7 @@ A column that was not given reads as `None`.
 | Method | Returns | Description |
 |---|---|---|
 | `a[i]`, `a[i:j]` | `Annotations` | The row at a position, or the rows of a slice |
-| `filter(condition=None, /, *, image_ids=None, labels=None)` | `Annotations` | The rows that meet every condition. `condition` is a boolean array with one entry per row, or a function that is called with these rows and returns one. `labels` also takes a `Classes` |
+| `filter(condition=None, /, *, image_ids=None, labels=None)` | `Annotations` | The rows that meet every condition. `condition` is a boolean array with one entry per row, or a function that is called with these rows and returns one. `labels` also takes a `Classes`. `image_ids=` on rows with no `image_ids` column raises `ValueError` |
 | `to_records()` | `list[dict]` | The objects as COCO records, new dicts on every call, with `[x, y, width, height]` boxes |
 
 ---

@@ -376,13 +376,14 @@ keeps every image and the whole class list, where `COCO.filter` drops the
 emptied images by default. An image left empty still belongs in an evaluation:
 a prediction on it is a false positive.
 
-`split`, `sample`, and `merge` follow the `COCO` methods of the same names,
-and pick the same images for the same seed:
+`split` and `sample` follow the `COCO` methods of the same names and pick the
+same images for the same seed. `concat` joins datasets by the rules of
+`COCO.merge`:
 
 ```python
 train, val = gt.split(val_frac=0.2, seed=42)
 subset = gt.sample(n=500, seed=0)
-combined = Dataset.merge([train, val])
+combined = Dataset.concat([train, val])
 ```
 
 `map_labels` renumbers or merges classes, and `None` drops one. Apply the same

@@ -24,7 +24,7 @@ class DetectionEval:
         geometry: str,
         *,
         protocol: str = "coco",
-        categories: Classes | list[dict[str, Any]] | None = None,
+        classes: Classes | list[dict[str, Any]] | None = None,
         iou_thrs: list[float] | None = None,
         max_dets: Iterable[int] | None = None,
         area_ranges: dict[str, tuple[float, float]] | None = None,
@@ -48,7 +48,7 @@ class DetectionEval:
     @property
     def protocol(self) -> str: ...
     @property
-    def categories(self) -> list[dict[str, Any]] | None: ...
+    def classes(self) -> Classes | None: ...
     def __reduce__(self) -> tuple[Any, ...]: ...
 
 __all__ = ["COCOeval", "DetectionEval", "Hierarchy", "Params", "StreamingEval", "compare"]

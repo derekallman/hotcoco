@@ -478,6 +478,9 @@ class Masks:
 class Class:
     """One class of a dataset: its label, its name, and the facts recorded about it."""
 
+    def __eq__(self, other: object) -> bool: ...
+    __hash__: ClassVar[None]  # type: ignore[assignment]
+
     @property
     def label(self) -> int: ...
     @property
@@ -504,6 +507,9 @@ class Class:
 
 class Classes:
     """The class list of a dataset, keyed by label. Goes wherever labels go."""
+
+    def __eq__(self, other: object) -> bool: ...
+    __hash__: ClassVar[None]  # type: ignore[assignment]
 
     def __len__(self) -> int: ...
     def __getitem__(self, label: int) -> Class: ...
@@ -532,6 +538,9 @@ class Classes:
 
 class Annotations:
     """Labeled objects, as equal-length columns: a whole dataset's, or one image's."""
+
+    def __eq__(self, other: object) -> bool: ...
+    __hash__: ClassVar[None]  # type: ignore[assignment]
 
     def __init__(
         self,
@@ -581,6 +590,9 @@ class Annotations:
 
 class Predictions:
     """A model's objects: the same columns as ``Annotations``, plus scores."""
+
+    def __eq__(self, other: object) -> bool: ...
+    __hash__: ClassVar[None]  # type: ignore[assignment]
 
     def __init__(
         self,
@@ -643,6 +655,9 @@ class Predictions:
 class Image:
     """One image of a dataset and its facts."""
 
+    def __eq__(self, other: object) -> bool: ...
+    __hash__: ClassVar[None]  # type: ignore[assignment]
+
     @property
     def id(self) -> int: ...
     @property
@@ -671,6 +686,9 @@ class Image:
 
 class Dataset:
     """A ground truth: a list of images, the class list, and every annotation."""
+
+    def __eq__(self, other: object) -> bool: ...
+    __hash__: ClassVar[None]  # type: ignore[assignment]
 
     @staticmethod
     def load(path: str | os.PathLike[str]) -> Dataset: ...
@@ -702,7 +720,7 @@ class Dataset:
     ) -> tuple[Dataset, Dataset] | tuple[Dataset, Dataset, Dataset]: ...
     def sample(self, n: int | None = None, frac: float | None = None, seed: int = 42) -> Dataset: ...
     @staticmethod
-    def merge(datasets: Sequence[Dataset]) -> Dataset: ...
+    def concat(datasets: Sequence[Dataset]) -> Dataset: ...
     def map_labels(self, mapping: dict[int, int | None]) -> Dataset: ...
     def stats(self) -> dict[str, Any]: ...
     def healthcheck(self) -> dict[str, Any]: ...

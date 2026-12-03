@@ -57,7 +57,7 @@ impl Clone for Dataset {
 /// content fails a load. Each field is read when it can be (a year as an
 /// integer, a whole float, or digits in a string; text as a string or a
 /// number) and is `None` otherwise. Keys outside these six are not kept.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Info {
     pub year: Option<u32>,
     pub version: Option<String>,
@@ -164,7 +164,7 @@ pub(crate) fn lenient_licenses<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<Li
 /// A single image in the dataset.
 ///
 /// Written with every field but the optional ones that are `None`.
-#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize)]
 pub struct Image {
     #[serde(deserialize_with = "deserialize_uint")]
     pub id: u64,
@@ -970,7 +970,7 @@ pub(crate) fn cat_name_to_id(categories: &[Category]) -> HashMap<&str, u64> {
 }
 
 /// Image license information.
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 pub struct License {
     #[serde(default)]
     pub id: u64,

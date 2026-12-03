@@ -1717,10 +1717,8 @@ fn split_deals_the_images_as_coco_does() {
 #[test]
 fn sample_picks_the_images_coco_does() {
     let picks = [
-        (None, None),
         (Some(0), None),
         (Some(3), None),
-        (Some(3), Some(0.9)),
         (Some(1000), None),
         (None, Some(0.0)),
         (None, Some(0.29)),
@@ -1737,6 +1735,11 @@ fn sample_picks_the_images_coco_does() {
     ] {
         let coco = COCO::from_dataset(records.clone());
         let dataset = data::Dataset::from_keyed_records(records, &given).unwrap();
+        // One of the two, where `COCO::sample` takes both or neither.
+        for (n, frac) in [(None, None), (Some(3), Some(0.9))] {
+            let refused = dataset.sample(n, frac, 7).unwrap_err();
+            assert!(matches!(refused, Error::InvalidInput(_)), "{refused}");
+        }
         for seed in SEEDS {
             for (n, frac) in picks {
                 let what = format!("seed {seed}, n {n:?}, frac {frac:?}");

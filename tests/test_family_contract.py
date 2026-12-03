@@ -159,8 +159,8 @@ NOT_RESULT_READERS = {
         "class_names",
     },
     "tracking": {"update", "update_folders", "merge", "benchmark", "clear_threshold", "identity_threshold"},
-    # `categories` is the evaluator's own state: None until something fixes them.
-    "detection-native": {"update", "merge", "geometry", "protocol", "categories"},
+    # `classes` is the evaluator's own state: None until something fixes them.
+    "detection-native": {"update", "merge", "geometry", "protocol", "classes"},
 }
 # Panoptic's `compute()` evaluates first when `evaluate()` has not run, so it
 # is a step, not a reader that raises.

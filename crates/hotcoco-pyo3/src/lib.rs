@@ -741,14 +741,18 @@ impl PyCOCO {
     ///
     /// Returns a 2-tuple `(train, val)` or 3-tuple `(train, val, test)`.
     /// The shuffle is deterministic for the same `seed`. All splits share the full category list.
-    #[pyo3(signature = (val_frac=0.2, test_frac=None, seed=42))]
+    #[pyo3(
+        signature = (val_frac=0.2, test_frac=None, seed=None),
+        text_signature = "($self, val_frac=0.2, test_frac=None, seed=42)"
+    )]
     fn split(
         &mut self,
         py: Python<'_>,
         val_frac: f64,
         test_frac: Option<f64>,
-        seed: u64,
+        seed: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Py<PyAny>> {
+        let seed = seed.map_or(Ok(42), |seed| convert::count_arg(seed, "seed"))?;
         let inner = self.live.get(py)?;
         let (train_ds, val_ds, test_ds) =
             inner.split(val_frac, test_frac, seed).map_err(to_pyerr)?;
@@ -768,14 +772,19 @@ impl PyCOCO {
     ///
     /// Provide `n` for an exact count or `frac` for a fraction of total images.
     /// The sample is deterministic for the same `seed`.
-    #[pyo3(signature = (n=None, frac=None, seed=42))]
+    #[pyo3(
+        signature = (n=None, frac=None, seed=None),
+        text_signature = "($self, n=None, frac=None, seed=42)"
+    )]
     fn sample(
         &mut self,
         py: Python<'_>,
-        n: Option<usize>,
+        n: Option<&Bound<'_, PyAny>>,
         frac: Option<f64>,
-        seed: u64,
+        seed: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<PyCOCO> {
+        let n = n.map(|n| convert::count_arg(n, "n")).transpose()?;
+        let seed = seed.map_or(Ok(42), |seed| convert::count_arg(seed, "seed"))?;
         let inner = self.live.get(py)?;
         let result = inner.sample(n, frac, seed).map_err(to_pyerr)?;
         Ok(self.derived_from(result))

@@ -356,7 +356,7 @@ dict of arrays under torchvision's names, so a detection model's targets and
 outputs go in as they are:
 
 ```python
-ev = DetectionEval("box", categories=val.classes)
+ev = DetectionEval("box", classes=val.classes)
 for images, targets in loader:
     outputs = model(images)       # per image: {"boxes", "labels", "scores"}
     ev.update(targets, outputs)   # per image: {"boxes", "labels", "image_id"}
@@ -383,7 +383,7 @@ Three things to know about the loop form:
   order the loader yields. Without ids, images are numbered as they arrive.
   Tied scores can then rank differently from a whole-file run, which moves AP
   slightly.
-- **Categories.** `categories=` takes a dataset's `classes` or a list of
+- **Classes.** `classes=` takes a dataset's `classes` or a list of
   category records. Without it, a loop over dicts has only the labels it has
   seen, and the report names them `cat_<id>`.
 - **LVIS.** Under `protocol="lvis"` each ground-truth item must carry the

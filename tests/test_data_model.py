@@ -660,7 +660,8 @@ def test_filter_errors(cls):
         rows.filter(labels="cat")
     assert rows.filter(image_ids={10}).labels.tolist() == [1, 2], "any iterable of ids, as the stub says"
     assert rows.filter(labels=None, image_ids=None).labels.tolist() == [1, 2, 3, 2], "None is not given"
-    assert cls(labels=[1, 2]).filter(image_ids=10).labels.tolist() == [], "no image ids, so no row is on image 10"
+    with pytest.raises(ValueError, match="these objects have none"):
+        cls(labels=[1, 2]).filter(image_ids=10)
 
 
 @BOTH
@@ -1445,24 +1446,13 @@ def test_split_defaults_and_errors():
     ]:
         kind, message = raised(lambda: gt.split(*args))
         assert (kind, message) == raised(lambda: coco.split(*args)), args
-        assert kind in (ValueError, TypeError, OverflowError)
+        assert kind in (ValueError, TypeError)
     with pytest.raises(ValueError, match="val_frac must be between 0 and 1"):
         gt.split(2)
 
 
 @pytest.mark.parametrize(
-    "pick",
-    [
-        {},
-        {"n": 0},
-        {"n": 5},
-        {"n": 5, "frac": 0.9},
-        {"n": 1000},
-        {"frac": 0.0},
-        {"frac": 0.29},
-        {"frac": 0.5},
-        {"frac": 1.0},
-    ],
+    "pick", [{"n": 0}, {"n": 5}, {"n": 1000}, {"frac": 0.0}, {"frac": 0.29}, {"frac": 0.5}, {"frac": 1.0}]
 )
 def test_sample_picks_the_images_coco_does(pick, tmp_path):
     data = verb_data(2)
@@ -1504,7 +1494,7 @@ def test_merge_joins_datasets_by_the_rules_of_coco(tmp_path):
     legacy = [hotcoco.COCO(copy.deepcopy(d)) for d in (first, second, third)]
     native = [Dataset.from_dict(copy.deepcopy(d)) for d in (first, second, third)]
     native[0] = Dataset.from_dict({**copy.deepcopy(first), "info": {"description": "first"}})
-    want, merged = hotcoco.COCO.merge(legacy), Dataset.merge(native)
+    want, merged = hotcoco.COCO.merge(legacy), Dataset.concat(native)
     out = merged.to_dict()
     assert len(merged) == 37 + 11 + 5 and out["info"] == {"description": "first"}
     assert [image["id"] for image in out["images"]] == [image["id"] for image in want.dataset["images"]]
@@ -1513,18 +1503,18 @@ def test_merge_joins_datasets_by_the_rules_of_coco(tmp_path):
     # Each image is its source dict but for its id.
     sources = first["images"] + second["images"] + third["images"]
     assert [{**image, "id": 0} for image in out["images"]] == [{**image, "id": 0} for image in sources]
-    assert merged.to_dict() == Dataset.merge(tuple(native)).to_dict(), "any sequence"
+    assert merged.to_dict() == Dataset.concat(tuple(native)).to_dict(), "any sequence"
     assert_still_a_dataset(merged, tmp_path)
     assert native[0].to_dict()["images"] == first["images"], "the parts are unchanged"
 
-    assert Dataset.merge([native[2]]).to_dict() == native[2].to_dict()
-    assert Dataset.merge([]).to_dict() == hotcoco.COCO.merge([]).dataset
-    twice = Dataset.merge([native[2], native[2]])
+    assert Dataset.concat([native[2]]).to_dict() == native[2].to_dict()
+    assert Dataset.concat([]).to_dict() == hotcoco.COCO.merge([]).dataset
+    twice = Dataset.concat([native[2], native[2]])
     assert twice.to_dict()["annotations"] == hotcoco.COCO.merge([legacy[2], legacy[2]]).dataset["annotations"]
 
     # The first dataset's class list, with the parents it was given.
     with_parents = Dataset.from_dict(copy.deepcopy(third))
-    assert Dataset.merge([with_parents, native[2]]).classes[2].parents == ["animal"]
+    assert Dataset.concat([with_parents, native[2]]).classes[2].parents == ["animal"]
 
     fewer = copy.deepcopy(third)
     fewer["categories"].pop()
@@ -1533,12 +1523,12 @@ def test_merge_joins_datasets_by_the_rules_of_coco(tmp_path):
     regrouped = copy.deepcopy(third)
     regrouped["categories"][1]["supercategory"] = "pet"
     for other in (fewer, renamed, regrouped):
-        kind, message = raised(lambda: Dataset.merge([native[2], Dataset.from_dict(copy.deepcopy(other))]))
+        kind, message = raised(lambda: Dataset.concat([native[2], Dataset.from_dict(copy.deepcopy(other))]))
         assert kind is ValueError and message.startswith("Cannot merge")
         assert (kind, message) == raised(lambda: hotcoco.COCO.merge([legacy[2], hotcoco.COCO(copy.deepcopy(other))]))
     for bad in ([1], [legacy[2]], 3, None):
         with pytest.raises(TypeError):
-            Dataset.merge(bad)  # type: ignore[arg-type]
+            Dataset.concat(bad)  # type: ignore[arg-type]
     for bad in ([1], [native[2]], 3, None):
         with pytest.raises(TypeError):
             hotcoco.COCO.merge(bad)  # type: ignore[arg-type]
@@ -1713,3 +1703,139 @@ def test_a_mapped_dataset_evaluates_as_hand_mapped_records(protocol):
     unmapped = hotcoco.detection.DetectionEval("box", protocol=protocol)
     unmapped.update(mapped, Predictions.from_records(copy.deepcopy(dets)).filter(labels=[2, 6]))
     assert unmapped.compute().metrics != want
+
+
+# ---------------------------------------------------------------------------
+# 1.6.1: what the adversarial review of the preview found
+# ---------------------------------------------------------------------------
+
+
+def _three_images():
+    return Dataset.from_dict(
+        {
+            "images": [{"id": i, "width": 10, "height": 10} for i in (1, 2, 3)],
+            "categories": [{"id": 1, "name": "a"}],
+            "annotations": [],
+        }
+    )
+
+
+@pytest.mark.parametrize(
+    "call", [lambda d: d.split(seed=-1), lambda d: d.sample(n=-1), lambda d: d.sample(n=1, seed=-1)]
+)
+def test_a_negative_count_or_seed_is_a_bad_value(call):
+    """It was ``OverflowError``, the conversion's own."""
+    with pytest.raises(ValueError, match=r"must be a whole number from 0 to 2\*\*64 - 1"):
+        call(_three_images())
+
+
+def test_split_and_sample_keep_their_defaults_and_their_wrong_kind():
+    gt = _three_images()
+    assert [image.id for image in gt.sample(n=2)] == [image.id for image in gt.sample(n=2, seed=42)]
+    assert [len(part) for part in gt.split()] == [len(part) for part in gt.split(seed=42)]
+    with pytest.raises(ValueError, match="n must be a whole number"):
+        gt.sample(n=10**30)
+    with pytest.raises(TypeError):
+        gt.sample(n=1.5)
+    with pytest.raises(TypeError):
+        gt.split(seed="a")
+
+
+@pytest.mark.parametrize("make", [lambda: Annotations(labels=[1]), lambda: Predictions(labels=[1], scores=[0.5])])
+def test_filtering_by_a_column_the_objects_lack_is_refused(make):
+    """It gave no rows, which reads as "none on that image"."""
+    with pytest.raises(ValueError, match="these objects have none"):
+        make().filter(image_ids=1)
+    assert len(make().filter(labels=1)) == 1
+
+
+# ---------------------------------------------------------------------------
+# 1.6.1, second batch: sample() takes one of n and frac, the types compare by
+# value, and combining is concat.
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("pick, given", [({}, "neither"), ({"n": 1, "frac": 0.5}, "both")])
+def test_sample_takes_n_or_frac_and_not_both(pick, given):
+    gt = _three_images()
+    with pytest.raises(ValueError, match=f"takes n or frac, and got {given}"):
+        gt.sample(**pick)
+
+
+def _objects(**changed):
+    columns = {
+        "xyxy": np.array([[0.0, 0.0, 4.0, 4.0], [1.0, 1.0, 3.0, 5.0]]),
+        "labels": np.array([1, 2]),
+        "image_ids": np.array([10, 11]),
+    }
+    return {**columns, **changed}
+
+
+@pytest.mark.parametrize("kind", [Annotations, Predictions])
+def test_objects_with_the_same_columns_are_equal(kind):
+    scores = {"scores": np.array([0.9, 0.2])} if kind is Predictions else {}
+    one = kind(**_objects(), **scores)
+    assert one == kind(**_objects(), **scores)
+    assert one == one[:]
+    assert one != kind(**_objects(labels=np.array([1, 3])), **scores)
+    assert one != kind(**_objects(xyxy=np.array([[0.0, 0.0, 4.0, 4.0], [1.0, 1.0, 3.0, 6.0]])), **scores)
+    assert one != one[:1]
+    assert one != "objects"
+    if scores:
+        assert one != kind(**_objects(), scores=np.array([0.9, 0.3]))
+    with pytest.raises(TypeError, match="unhashable"):
+        hash(one)
+
+
+def test_annotations_never_equal_predictions():
+    assert Annotations(**_objects()) != Predictions(**_objects(), scores=np.array([0.9, 0.2]))
+
+
+def test_masks_in_objects_are_equal_by_their_pixels():
+    square = np.zeros((1, 6, 6), dtype=np.uint8)
+    square[0, 1:4, 1:4] = 1
+    other = square.copy()
+    other[0, 5, 5] = 1
+    one = Annotations(masks=square, labels=np.array([1]))
+    assert one == Annotations(masks=Masks.from_arrays(square), labels=np.array([1]))
+    polygon = Masks.from_polygons([[[1.0, 1.0, 4.0, 1.0, 4.0, 4.0, 1.0, 4.0]]], height=6, width=6)
+    assert one == Annotations(masks=polygon, labels=np.array([1])), "a polygon of the same pixels"
+    assert one != Annotations(masks=other, labels=np.array([1]))
+
+
+def test_a_dataset_and_its_images_are_equal_by_value():
+    data = verb_data(3)
+    gt, again = Dataset.from_dict(copy.deepcopy(data)), Dataset.from_dict(copy.deepcopy(data))
+    assert gt == again and gt[0] == again[0]
+    assert gt[0] != gt[1]
+    assert gt != gt[:1] and gt != "dataset"
+    moved = copy.deepcopy(data)
+    moved["annotations"][0]["bbox"][0] += 1.0
+    changed = Dataset.from_dict(moved)
+    assert gt != changed
+    at = [image.id for image in gt].index(moved["annotations"][0]["image_id"])
+    assert gt[at] != changed[at]
+    renamed = copy.deepcopy(data)
+    renamed["categories"][0]["name"] += "_x"
+    assert gt != Dataset.from_dict(renamed)
+    for value in (gt, gt[0]):
+        with pytest.raises(TypeError, match="unhashable"):
+            hash(value)
+
+
+def test_combining_datasets_is_concat_as_for_predictions():
+    gt = _three_images()
+    assert len(Dataset.concat([gt, gt])) == 2 * len(gt)
+    assert not hasattr(Dataset, "merge")
+
+
+def test_a_class_list_and_its_classes_are_equal_by_value():
+    data = verb_data(3)
+    one, again = Dataset.from_dict(copy.deepcopy(data)).classes, Dataset.from_dict(copy.deepcopy(data)).classes
+    label = one.keys()[0]
+    assert one == again and one[label] == again[label]
+    assert one[label] != one[one.keys()[1]]
+    assert one != one.filter(labels=[label]) and one != "classes"
+    for value in (one, one[label]):
+        with pytest.raises(TypeError, match="unhashable"):
+            hash(value)

@@ -41,7 +41,7 @@ examples. This page is the signatures and return shapes.
         geometry: str,
         *,
         protocol: str = "coco",
-        categories: Classes | list[dict] | None = None,
+        classes: Classes | list[dict] | None = None,
         iou_thrs: list[float] | None = None,
         max_dets: Iterable[int] | None = None,
         area_ranges: dict[str, tuple[float, float]] | None = None,
@@ -53,7 +53,7 @@ examples. This page is the signatures and return shapes.
     |---|---|
     | `geometry` | What is matched: `"box"`, `"mask"`, `"keypoints"`, or `"obb"`. The pycocotools words `"bbox"` and `"segm"` raise `ValueError` naming the native one |
     | `protocol` | `"coco"` or `"lvis"`. Open Images is not supported yet and raises `ValueError`; [`COCOeval`](cocoeval.md) evaluates it |
-    | `categories` | A dataset's [`classes`](data.md#classes), or a list of category records. `None` takes them from the data; see [Categories](#categories) |
+    | `classes` | A dataset's [`classes`](data.md#classes), or a list of category records. `None` takes them from the data; see [Classes](#classes) |
     | `iou_thrs` | IoU thresholds. Default `0.50:0.05:0.95` |
     | `max_dets` | Detections kept per image. Default `[1, 10, 100]`, or `[300]` for LVIS |
     | `area_ranges` | Name to `(low, high)`. Default `all`, `small`, `medium`, and `large` |
@@ -61,7 +61,7 @@ examples. This page is the signatures and return shapes.
 
     No IoU threshold, cap, or area range, a threshold outside 0 to 1, a
     negative or fractional cap, an area range whose low bound is above its
-    high one, or two categories with one id raises `ValueError`.
+    high one, or two classes with one id raises `ValueError`.
 
 === "Rust"
 
@@ -73,7 +73,7 @@ examples. This page is the signatures and return shapes.
 |---|---|---|
 | `geometry` | `str` | `"box"`, `"mask"`, `"keypoints"`, or `"obb"` |
 | `protocol` | `str` | `"coco"` or `"lvis"` |
-| `categories` | `list[dict] \| None` | The categories as records once known; `None` before then |
+| `classes` | [`Classes`](data.md#classes) `\| None` | The classes once known; `None` before then |
 
 An evaluator pickles, with every update it holds.
 
@@ -107,7 +107,9 @@ a validation loop has them.
 | `gt` | An [`Annotations`](data.md#annotations), an [`Image`](data.md#image), or a dict |
 | `pred` | A [`Predictions`](data.md#predictions) or a dict |
 
-A dict holds arrays under torchvision's names. Any other key is ignored. A
+A dict holds arrays under torchvision's names. Any other key is ignored,
+except another spelling of one in the table, such as `crowd` for `iscrowd` or
+`bbox` for `boxes`, which raises `ValueError` naming the key to use. A
 value is a numpy array or anything `numpy.asarray` reads, such as a list or a
 CPU tensor.
 
@@ -128,6 +130,11 @@ A dict has no key for oriented boxes: an `"obb"` run takes a `Dataset` and a
 A side with rows needs the column the geometry reads: boxes for a box run,
 masks for a mask run. A box is never read as a mask, where `COCO.load_res`
 draws one from the other as pycocotools does.
+
+On a mask run every mask has its image's size. A predicted mask of another
+size raises `ValueError`, on either form of `update`. A ground-truth mask of
+another size in a `Dataset` is warned about and can only be missed, as
+`COCOeval` scores it.
 
 #### Image ids in the list form
 
@@ -157,7 +164,7 @@ A rejected update leaves the evaluator as it was.
 
 | Exception | When |
 |---|---|
-| `KeyError` | A label outside the fixed categories |
+| `KeyError` | A label outside the fixed classes |
 | `ValueError` | Predictions without `scores`; a side without the column its geometry reads; a `Predictions` with rows and no `image_ids` beside a `Dataset`; lists of different lengths; a dict without `labels`; some items with image ids and some without; two items that are one image; under LVIS, an item without the two lists. The message names the item, such as `gt[3]` |
 | `TypeError` | A `Dataset` beside a list, or an item of the wrong kind. Lists that look swapped say so: ground truth comes first |
 | `RuntimeError` | Image ids in some updates to one evaluator and none in others |
@@ -176,7 +183,7 @@ evaluators numbered their images by position, `other`'s are numbered after
 this one's and every image is kept, so the ranks must have been fed different
 images.
 
-Raises `ValueError` when the two differ in configuration or categories, or are
+Raises `ValueError` when the two differ in configuration or classes, or are
 the same evaluator, and `RuntimeError` when the images of one carry ids and
 the other numbered its own. This evaluator is then as it was.
 
@@ -203,17 +210,17 @@ updates after. Raises `RuntimeError` before the first update.
 The numbers do not depend on how the data was batched, and they are
 `COCOeval`'s over the same data.
 
-### Categories
+### Classes
 
-The categories are fixed by the first of these that applies:
+The classes are fixed by the first of these that applies:
 
-1. `categories=` at construction.
+1. `classes=` at construction.
 2. The first `Dataset` or `Image` passed to `update`, whose class list they
    are.
-3. Neither: the categories are the labels seen, named `cat_<id>`, and a later
+3. Neither: the classes are the labels seen, named `cat_<id>`, and a later
    batch's new label joins them.
 
 Once fixed by 1 or 2, a label outside them raises `KeyError`: an off-by-one
 class map would otherwise drop out of every metric without a sign. Pass
-`categories=` in a loop over dicts or `Annotations`, so that the report names
+`classes=` in a loop over dicts or `Annotations`, so that the report names
 its classes.

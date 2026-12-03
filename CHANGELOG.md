@@ -11,7 +11,40 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Changed
 
+Each of the first four changes a name or a rule of the 1.6 preview, with no
+alias for the old one.
+
+- **`DetectionEval` takes `classes=`, and `ev.classes` is a `Classes`.** They were
+  `categories=` and a list of dicts.
+- **`Dataset.merge` is `Dataset.concat`**, the word `Predictions.concat` uses.
+  An evaluator's `merge()` keeps its name.
+- **`Dataset.sample` takes `n` or `frac`.** Both, or neither, raises `ValueError`.
+  `n` won, and neither gave every image, as `COCO.sample` still does.
+- **`Dataset`, `Image`, `Annotations`, `Predictions`, `Classes`, and `Class`
+  compare by value with `==`**, as `Masks` does, so none of them hashes.
+- **`COCO.split` and `COCO.sample` raise `ValueError` for a negative `seed` or `n`**,
+  as `Dataset.split` and `Dataset.sample` now do. It was `OverflowError`.
+
 ### Fixed
+
+Each of these is in the 1.6 preview: `Dataset`, `Annotations`, `Predictions`, and
+`detection.DetectionEval`.
+
+- **`Annotations` and `Predictions` take a CPU tensor for every column.**
+  `Annotations(labels=tensor)` raised `TypeError`, while a dict item given to
+  `DetectionEval.update` took the same tensor.
+- **A predicted mask that is not its image's size raises `ValueError`.** With a
+  `Dataset`, `DetectionEval("mask")` scored it a false positive and said nothing.
+  A ground-truth mask of another size is now warned about.
+- **A dict item's `crowd`, `bbox`, `xyxy`, `score`, or `label` key raises
+  `ValueError`** naming the key to use. Each was ignored, so `crowd` for
+  `iscrowd` changed the result silently.
+- **`filter(image_ids=...)` on rows with no `image_ids` column raises
+  `ValueError`.** It returned no rows.
+- **A warning from `DetectionEval.update` no longer names `load_res()`**, a method
+  its caller never called.
+- **The stability page said the extras on `COCOeval` warn from 1.6.** They do not;
+  the warning starts in 1.7.
 
 ## [1.6.0] - 2026-12-02
 

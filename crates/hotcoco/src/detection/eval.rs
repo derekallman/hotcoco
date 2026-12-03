@@ -204,25 +204,28 @@ impl<'a> ImageUpdate<'a> {
     /// The `(height, width)` of the image: the one given, or for a mask run
     /// the size its masks share.
     fn size(&self, at: usize, mask_run: bool) -> Result<(u32, u32)> {
-        if let Some(size) = self.size {
-            return Ok(size);
-        }
         if !mask_run {
-            return Ok((0, 0));
+            return Ok(self.size.unwrap_or((0, 0)));
         }
         let gt = mask_sizes(self.gt.masks(), self.gt.mask_missing());
         let pred = mask_sizes(self.pred.masks(), self.pred.mask_missing());
         let mut sizes = (gt.map(|size| ("gt", size))).chain(pred.map(|size| ("pred", size)));
-        let Some((_, first)) = sizes.next() else {
-            return Ok((0, 0));
+        // The size the masks are held to: the image's when it was given
+        // with both sides, and the first mask's otherwise.
+        let (expected, other) = match self.size.filter(|&(h, w)| h != 0 && w != 0) {
+            Some(size) => (size, "the image is"),
+            None => match sizes.next() {
+                Some((_, first)) => (first, "another mask of the image is"),
+                None => return Ok(self.size.unwrap_or((0, 0))),
+            },
         };
-        match sizes.find(|&(_, size)| size != first) {
+        match sizes.find(|&(_, size)| size != expected) {
             Some((side, (h, w))) => Err(Error::InvalidInput(format!(
-                "{side}[{at}]: a mask is {h} by {w} and another mask of the image is {} by {}: \
+                "{side}[{at}]: a mask is {h} by {w} and {other} {} by {}: \
                  every mask of one image has the image's size",
-                first.0, first.1
+                expected.0, expected.1
             ))),
-            None => Ok(first),
+            None => Ok(self.size.unwrap_or(expected)),
         }
     }
 }
@@ -395,7 +398,13 @@ impl DetectionEval {
         if !pred.is_empty() && !pred.any_record(iou_type, has) {
             return Err(no_geometry(iou_type, "the predictions have"));
         }
-        let warnings = self.apply(&gt, pred)?;
+        let mut off_size = None;
+        if iou_type == IouType::Segm {
+            pred.check_mask_sizes(|id| gt.image_size(id))?;
+            off_size = gt.mask_size_note();
+        }
+        let mut warnings = self.apply(&gt, pred)?;
+        warnings.extend(off_size);
         self.ids = ImageIds::Given;
         Ok(warnings)
     }
@@ -612,7 +621,15 @@ impl DetectionEval {
         if result.is_ok() {
             self.updated = true;
         }
-        result
+        // The checks are `load_res`'s, a method this evaluator's caller
+        // never called, so its name comes off what they say.
+        result.map(|warnings| {
+            let reworded = |w: String| match w.strip_prefix("load_res() warning — ") {
+                Some(rest) => rest.to_owned(),
+                None => w,
+            };
+            warnings.into_iter().map(reworded).collect()
+        })
     }
 
     fn update_stream(&mut self, gt: &GtSource, pred: Cow<'_, Predictions>) -> Result<Vec<String>> {

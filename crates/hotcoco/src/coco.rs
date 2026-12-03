@@ -2032,6 +2032,30 @@ pub(crate) trait GroundTruthSource:
     /// What [`COCO::check_mask_dims`] says of [`to_coco`](Self::to_coco).
     fn check_mask_dims(&self, img_ids: &[u64], cat_ids: Option<&[u64]>)
     -> crate::error::Result<()>;
+    /// What [`off_size_note`] says of the annotations whose mask, an RLE
+    /// with a size of its own, is not the size of its image; `None` when
+    /// there is none.
+    fn mask_size_note(&self) -> Option<String>;
+}
+
+/// The warning about ground-truth masks that are not the size of their
+/// image, from each one's `(row, image id, mask size, image size)`, sizes as
+/// `(height, width)`: how many there are, and the first. `None` for none.
+/// Its wording has this one owner, for a ground truth held either way.
+pub(crate) fn off_size_note(
+    mut off: impl Iterator<Item = (usize, u64, (u32, u32), (u32, u32))>,
+) -> Option<String> {
+    let (row, image_id, given, image) = off.next()?;
+    Some(format!(
+        "{} ground-truth mask(s) are not the size of their image (first: annotation {row}, \
+         {} by {} on image {image_id}, which is {} by {}). A mask of another size than a \
+         prediction's has no IoU with it, so these annotations can only be missed.",
+        1 + off.count(),
+        given.0,
+        given.1,
+        image.0,
+        image.1
+    ))
 }
 
 /// A ground truth held as columns, as an evaluator reads it: the mirror of
@@ -2234,6 +2258,12 @@ impl GroundTruthColumns {
     ) -> crate::error::Result<()> {
         self.source.check_mask_dims(img_ids, cat_ids)
     }
+
+    /// The warning about the annotations whose mask is not the size of its
+    /// image; `None` when there is none.
+    pub(crate) fn mask_size_note(&self) -> Option<String> {
+        self.source.mask_size_note()
+    }
 }
 
 /// The ground truth an evaluation or a results set is given: records, or
@@ -2247,6 +2277,31 @@ pub(crate) enum GtSource {
 impl GtSource {
     /// The `(height, width)` of the image with `id`, as the ground truth's
     /// lookup finds it, or `None` for an image it lacks.
+    /// The warning about the annotations whose mask, an RLE with a size of
+    /// its own, is not the size of its image; `None` when there is none.
+    pub(crate) fn mask_size_note(&self) -> Option<String> {
+        use crate::types::Segmentation::{CompressedRle, UncompressedRle};
+        let coco = match self {
+            GtSource::Columns(columns) => return columns.mask_size_note(),
+            GtSource::Records(coco) => coco,
+        };
+        let anns = coco.dataset.annotations.iter().enumerate();
+        off_size_note(anns.filter_map(|(row, ann)| {
+            let given = match ann.segmentation.as_ref()? {
+                CompressedRle { size, .. } | UncompressedRle { size, .. } => (size[0], size[1]),
+                _ => return None,
+            };
+            let image = coco.get_img(ann.image_id)?;
+            let size = (image.height, image.width);
+            (size.0 != 0 && size.1 != 0 && given != size).then_some((
+                row,
+                ann.image_id,
+                given,
+                size,
+            ))
+        }))
+    }
+
     pub(crate) fn image_size(&self, id: u64) -> Option<(u32, u32)> {
         match self {
             GtSource::Records(coco) => coco.get_img(id).map(|img| (img.height, img.width)),
@@ -2349,6 +2404,10 @@ pub(crate) trait DetectionSource:
     /// Whether that record's mask is drawn on its image's canvas, as
     /// [`COCO::check_mask_dims`] asks of it.
     fn mask_needs_canvas(&self, row: usize) -> bool;
+    /// The `(height, width)` the mask of the detection at `row` was given
+    /// with: an RLE's own. `None` for a mask drawn on its image's canvas,
+    /// and for a row with no mask.
+    fn mask_size(&self, row: usize) -> Option<(u32, u32)>;
     /// Whether any record, as given, has the geometry a run of `iou_type`
     /// reads: a box (every one has), keypoints, or a segmentation.
     fn has_geometry(&self, iou_type: crate::params::IouType) -> bool;

@@ -1686,6 +1686,25 @@ pub(crate) fn as_array<'py>(obj: &Bound<'py, PyAny>, name: &str) -> PyResult<Bou
         })
 }
 
+/// A count or a seed: a whole number from 0 to 2⁶⁴ − 1. One outside that
+/// range is a bad value, a `ValueError`, where PyO3's own conversion raises
+/// `OverflowError`; anything that is not an integer stays a `TypeError`.
+pub(crate) fn count_arg<T: TryFrom<u64>>(obj: &Bound<'_, PyAny>, name: &str) -> PyResult<T> {
+    let out_of_range = || {
+        pyo3::exceptions::PyValueError::new_err(format!(
+            "{name} must be a whole number from 0 to 2**64 - 1"
+        ))
+    };
+    let value = obj.extract::<u64>().map_err(|e| {
+        if e.is_instance_of::<pyo3::exceptions::PyOverflowError>(obj.py()) {
+            out_of_range()
+        } else {
+            e
+        }
+    })?;
+    T::try_from(value).map_err(|_| out_of_range())
+}
+
 /// A 1-D float argument: a numpy array of any integer or float dtype in one
 /// pass ([`numeric_array`]), anything else via the list path.
 ///
