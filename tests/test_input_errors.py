@@ -1263,3 +1263,71 @@ def test_a_native_run_without_the_column_it_reads(tmp_path, geometry, side):
     that has rows and not the column its geometry reads."""
     outcomes = {name: outcome(load, None) for name, load in missing_geometry_paths(tmp_path, geometry, side).items()}
     assert_agree(outcomes, "reject")
+
+
+def square(x, y, s):
+    return [x, y, x + s, y, x + s, y + s, x, y + s]
+
+
+def gt_dataset(image):
+    return {
+        "images": [image],
+        "categories": [{"id": 1, "name": "thing"}],
+        "annotations": [
+            {
+                "id": 1,
+                "image_id": 1,
+                "category_id": 1,
+                "bbox": [10, 10, 50, 50],
+                "area": 2500,
+                "iscrowd": 0,
+                "segmentation": [square(10, 10, 50)],
+            }
+        ],
+    }
+
+
+class TestSegmNeedsImageDims:
+    """A polygon on an image without ``height``/``width`` used to rasterize
+    onto a 0×0 canvas and report segm AP 0.000 with no warning."""
+
+    def test_evaluate_raises_value_error_naming_the_image(self):
+        gt = COCO(gt_dataset({"id": 1}))
+        dt = gt.load_res([{"image_id": 1, "category_id": 1, "score": 0.9, "segmentation": [square(10, 10, 50)]}])
+        ev = COCOeval(gt, dt, "segm")
+        with pytest.raises(ValueError, match=r"height.*ids 1"):
+            ev.evaluate()
+        with pytest.raises(ValueError, match=r"height.*ids 1"):
+            ev.run()
+        # Checked at evaluate(), so switching iouType after construction cannot
+        # slip past it.
+        ev = COCOeval(gt, dt, "bbox")
+        ev.params.iouType = "segm"
+        with pytest.raises(ValueError, match=r"height.*ids 1"):
+            ev.evaluate()
+        # Box evaluation never reads the fields.
+        dt = gt.load_res([{"image_id": 1, "category_id": 1, "score": 0.9, "bbox": [10, 10, 50, 50]}])
+        ev = COCOeval(gt, dt, "bbox")
+        ev.evaluate()
+        ev.accumulate()
+        ev.summarize()
+        assert ev.stats[0] == pytest.approx(1.0)
+
+    def test_with_dims_the_same_data_is_a_perfect_match(self):
+        gt = COCO(gt_dataset({"id": 1, "height": 100, "width": 100}))
+        dt = gt.load_res([{"image_id": 1, "category_id": 1, "score": 0.9, "segmentation": [square(10, 10, 50)]}])
+        ev = COCOeval(gt, dt, "segm")
+        ev.evaluate()
+        ev.accumulate()
+        ev.summarize()
+        assert ev.stats[0] == pytest.approx(1.0)
+
+    def test_streaming_update_raises(self):
+        se = StreamingEval([{"id": 1, "name": "thing"}], iou_type="segm")
+        ds = gt_dataset({"id": 1})
+        with pytest.raises(ValueError, match="height"):
+            se.update(
+                ds["images"],
+                ds["annotations"],
+                [{"image_id": 1, "category_id": 1, "score": 0.9, "segmentation": [square(10, 10, 50)]}],
+            )

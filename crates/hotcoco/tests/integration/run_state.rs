@@ -16,43 +16,16 @@ use std::collections::HashMap;
 
 use hotcoco::error::Error;
 use hotcoco::params::IouType;
-use hotcoco::types::{Annotation, Category, Dataset, Image};
+use hotcoco::types::{Dataset, Image};
 use hotcoco::{COCO, COCOeval, Hierarchy, Params, StreamingEval};
+
+use crate::support::{det_box_without_id, gt_box, numbered_cat};
 
 fn image(id: u64) -> Image {
     Image {
         id,
         width: 100,
         height: 100,
-        ..Default::default()
-    }
-}
-
-fn cat(id: u64) -> Category {
-    Category {
-        id,
-        name: format!("cat_{id}"),
-        ..Default::default()
-    }
-}
-
-fn gt_box(id: u64, image_id: u64, category_id: u64, bbox: [f64; 4]) -> Annotation {
-    Annotation {
-        id,
-        image_id,
-        category_id,
-        bbox: Some(bbox),
-        area: Some(bbox[2] * bbox[3]),
-        ..Default::default()
-    }
-}
-
-fn det_box(image_id: u64, category_id: u64, bbox: [f64; 4], score: f64) -> Annotation {
-    Annotation {
-        image_id,
-        category_id,
-        bbox: Some(bbox),
-        score: Some(score),
         ..Default::default()
     }
 }
@@ -68,13 +41,13 @@ fn two_category_pair() -> (COCO, COCO) {
         let b = [x, 10.0, 30.0, 30.0];
         gt_anns.push(gt_box(2 * img - 1, img, 1, b));
         gt_anns.push(gt_box(2 * img, img, 2, b));
-        dt_anns.push(det_box(img, 1, b, 0.9));
-        dt_anns.push(det_box(img, 2, [x + 6.0, 10.0, 30.0, 30.0], 0.8));
+        dt_anns.push(det_box_without_id(img, 1, b, 0.9));
+        dt_anns.push(det_box_without_id(img, 2, [x + 6.0, 10.0, 30.0, 30.0], 0.8));
     }
     let gt = COCO::from_dataset(Dataset {
         images: (1..=10).map(image).collect(),
         annotations: gt_anns,
-        categories: vec![cat(1), cat(2)],
+        categories: vec![numbered_cat(1), numbered_cat(2)],
         ..Default::default()
     });
     let dt = gt.load_res_anns(dt_anns).unwrap();
@@ -369,11 +342,11 @@ fn oid_pair() -> (COCO, COCO, Hierarchy) {
     let gt = COCO::from_dataset(Dataset {
         images: (1..=4).map(image).collect(),
         annotations: (1..=4).map(|i| gt_box(i, i, 2, b)).collect(),
-        categories: vec![cat(1), cat(2)],
+        categories: vec![numbered_cat(1), numbered_cat(2)],
         ..Default::default()
     });
     let dt = gt
-        .load_res_anns((1..=4).map(|i| det_box(i, 2, b, 0.9)).collect())
+        .load_res_anns((1..=4).map(|i| det_box_without_id(i, 2, b, 0.9)).collect())
         .unwrap();
     let hierarchy = Hierarchy::from_parent_map(HashMap::from([(2, 1)]));
     (gt, dt, hierarchy)
@@ -489,10 +462,12 @@ fn accumulate_reads_img_ids_edited_after_evaluate() {
     let gt = COCO::from_dataset(Dataset {
         images: (1..=2).map(image).collect(),
         annotations: vec![gt_box(1, 1, 1, b), gt_box(2, 2, 1, b)],
-        categories: vec![cat(1)],
+        categories: vec![numbered_cat(1)],
         ..Default::default()
     });
-    let dt = gt.load_res_anns(vec![det_box(1, 1, b, 0.9)]).unwrap();
+    let dt = gt
+        .load_res_anns(vec![det_box_without_id(1, 1, b, 0.9)])
+        .unwrap();
     let ap_over = |evaluated: &[u64], accumulated: &[u64]| {
         let mut ev = COCOeval::new(gt.clone(), dt.clone(), IouType::Bbox);
         ev.params.img_ids = evaluated.to_vec();

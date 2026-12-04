@@ -8,8 +8,7 @@ lineage). None is light to install — mmseg needs mmcv and torch, detectron2 ne
 torch — so, as `gen_oid_fixtures.py` does for the TF Object Detection API, this
 script downloads the reference *source* at a pinned commit, stubs the framework
 imports the metric code never calls, runs it, and freezes the output.
-`tests/test_parity_semantic.py` and `crates/hotcoco/tests/semantic.rs` then need no
-network and no torch.
+`tests/test_parity_semantic.py` then needs no network and no torch.
 
     uv run --with torchmetrics python scripts/gen_semantic_fixtures.py
 

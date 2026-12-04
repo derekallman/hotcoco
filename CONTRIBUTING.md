@@ -49,7 +49,7 @@ Rust Core (all logic) ─┤
                        └──→ hotcoco-cli (Rust CLI, eval only)
 ```
 
-- **Rust core** (`crates/hotcoco/`) — types, masks, eval, dataset ops, format conversion. Layered by what a function produces: `primitives/` (matching kernels), `metrics/` (numbers from matches), `detection/` (the COCO/LVIS/Open Images driver), `quality/` (dataset introspection). `tests/architecture.rs` enforces the layering and fails the build on duplicated kernels.
+- **Rust core** (`crates/hotcoco/`) — types, masks, eval, dataset ops, format conversion. Layered by what a function produces: `primitives/` (matching kernels), `metrics/` (numbers from matches), `detection/` (the COCO/LVIS/Open Images driver), `quality/` (dataset introspection). `tests/integration/architecture.rs` enforces the layering and fails the build on duplicated kernels.
 - **Python CLI** (primary) — all subcommands: `coco eval`, `coco stats`, `coco merge`, and the rest. Rich formatting and plots.
 - **Rust CLI** (`crates/hotcoco-cli/`) — evaluation only, no Python. New features added on request.
 
@@ -155,13 +155,27 @@ just test             # Build + cargo test + the Python suite in tests/
 ```
 
 Test fixtures live in `crates/hotcoco/tests/fixtures/`. The Rust integration
-suites are split by area: `integration_test.rs` (end-to-end evaluation),
-`convert_fixes.rs` / `core_fixes.rs` / `detection_fixes.rs` (regression tests
-pinning fixed defects in the converters, the core data layer, and detection),
-and `architecture.rs` (layering conformance — fails the build on duplicated
-kernels or layer violations). When adding a feature that touches evaluation, add
-a corresponding Rust integration test; when fixing a bug, pin it in the matching
-`*_fixes.rs` suite.
+tests build as one binary from `crates/hotcoco/tests/integration/`: one module
+per subject (`cocoeval.rs`, `coco.rs`, `convert.rs`, `tide.rs`, and so on),
+`support.rs` for builders more than one module uses, and `architecture.rs` for
+layering conformance — it fails the build on duplicated kernels or layer
+violations. A new file there needs a `mod` line in `main.rs`, which
+`every_test_file_is_a_module` checks.
+
+Each fact is checked once, in the layer that owns it:
+
+- **A comparison with a reference implementation** (pycocotools, lvis-api,
+  panopticapi, mmsegmentation, TrackEval, the TF Object Detection API) lives in
+  its Python parity file, because that test runs the core and the binding.
+- **Which exception a bad input raises** lives in `tests/test_input_errors.py`,
+  which feeds it through every path.
+- **Behavior Python cannot reach precisely** — a panic, an accumulate path, a
+  kernel, a Rust-only method — is a Rust integration test, in the module for its
+  subject.
+
+A bug fix is pinned in the file that owns its fact, not in a file named for when
+it was found. The pre-commit hook runs only the Rust tests, so run `just test`
+before committing a change to evaluation logic.
 
 Python-side tests live in `tests/`: if pytest collects it, it is there; if you run
 it with `python`, it is in `scripts/`. Bare `pytest` runs the whole directory, which
@@ -172,14 +186,15 @@ scripts regenerate them. What each reference comparison checks:
 
 | File | Compares hotcoco against |
 |---|---|
-| `test_parity.py`, `test_dropin_gaps.py`, `test_live_dataset.py`, `test_integrations.py` | pycocotools, metric by metric, on synthetic datasets; `test_live_dataset.py` is its edit-the-dict idioms |
+| `test_parity.py`, `test_dropin_compat.py`, `test_live_dataset.py`, `test_integrations.py` | pycocotools, metric by metric, on synthetic datasets; `test_live_dataset.py` is its edit-the-dict idioms |
+| `test_records.py` | Python's `json` module: each custom value in a record lands where `json.dumps` puts it and reads back as `json.loads` gives it |
 | `test_adversarial.py` | pycocotools, per-(image, category) matching *decisions*, over 18 curated edge cases |
 | `test_mask_parity.py` | `pycocotools.mask`, every operation, bit for bit |
 | `test_parity_lvis.py` | lvis-api, all 13 metrics |
 | `test_parity_oid.py` | frozen output of the TensorFlow Object Detection API (`just gen-oid-fixtures` regenerates it) |
 | `test_parity_panoptic.py` | panopticapi, run live on synthetic label maps: per-category counts exactly, PQ/SQ/RQ to 1e-9, and the PNG-free mask path against the PNG path, numbers and `eval_imgs` records both |
-| `test_parity_semantic.py`, `crates/hotcoco/tests/semantic.rs` | frozen output of mmsegmentation `IoUMetric`, torchmetrics, and detectron2 `SemSegEvaluator` on synthetic label maps (`just gen-semantic-fixtures` regenerates it; needs torch): mmseg to 1e-9, torchmetrics to 1e-6, and detectron2 differing exactly where its convention does |
-| `test_parity_tracking.py`, `crates/hotcoco/tests/tracking.rs` | frozen output of TrackEval's HOTA, CLEAR, Identity, and Count on synthetic MOTChallenge sequences (`just gen-tracking-fixtures` regenerates it, in its own `.venv-trackeval`, since TrackEval needs numpy below 1.24): every field, per sequence and combined, integers exactly and floats to the bit, from arrays and from the folder layout, and every input TrackEval refuses is refused here too, except the two accepted by design |
+| `test_parity_semantic.py` | frozen output of mmsegmentation `IoUMetric`, torchmetrics, and detectron2 `SemSegEvaluator` on synthetic label maps (`just gen-semantic-fixtures` regenerates it; needs torch): mmseg to 1e-9, torchmetrics to 1e-6, and detectron2 differing exactly where its convention does |
+| `test_parity_tracking.py` | frozen output of TrackEval's HOTA, CLEAR, Identity, and Count on synthetic MOTChallenge sequences (`just gen-tracking-fixtures` regenerates it, in its own `.venv-trackeval`, since TrackEval needs numpy below 1.24): every field, per sequence and combined, integers exactly and floats to the bit, from arrays and from the folder layout, and every input TrackEval refuses is refused here too, except the two accepted by design |
 | `test_image_dims.py` | Pillow's `Image.size`, for the image sizes `from_yolo`, `from_dota`, and `from_oid` read from `images_dir`: every format the converters look for, written by Pillow |
 | `test_obb_eval.py` | IoU worked out by hand, for oriented-box evaluation at the 0.50 threshold |
 | `test_composed_metrics.py` | the family drivers, with `==`: PQ written in Python from `primitives.segment_overlaps`, `match_segments`, and `metrics.panoptic_quality` against `PanopticEval` on `test_parity_panoptic.py`'s cases, and `primitives.greedy_match` against every match in `COCOeval`'s `evalImgs` and the counts `accumulate()` takes from them |

@@ -2,9 +2,9 @@
 
 The fixture (`fixtures/semantic_expected.json`) holds label-map pairs and what the
 three references computed for them; `scripts/gen_semantic_fixtures.py` regenerates
-it from the pinned sources, so this needs no torch and no network. The Rust suite
-(`crates/hotcoco/tests/semantic.rs`) asserts the numbers through the core API; this
-file asserts them through the bindings and the two input paths the bindings add:
+it from the pinned sources, so this needs no torch and no network. This file owns
+the parity checks: it runs the core through the bindings, on the input paths they
+add:
 
 - `SemanticEval.update` on numpy arrays of several dtypes, one image per call;
 - `update_folders` on PNG files written by Pillow in the modes the datasets use:

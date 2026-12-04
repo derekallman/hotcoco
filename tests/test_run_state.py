@@ -1,6 +1,6 @@
 """Python-side pins for what a step reads belonging to the current run.
 
-The Rust tests in ``crates/hotcoco/tests/run_state.rs`` prove the mechanics;
+The Rust tests in ``crates/hotcoco/tests/integration/run_state.rs`` prove the mechanics;
 these check what a Python user sees — the exception, the warning, the number —
 and pin that pycocotools keeps a stale ``E.stats`` after a new ``evaluate()``,
 the behavior hotcoco's drop-in attributes still share. No ``data/`` needed.

@@ -4,7 +4,7 @@
 Every way into ``DetectionEval`` is held to ``COCOeval``'s numbers on the same
 data: one update, batches in any order, box arrays in each layout, filtered
 inputs, merged shards, a pickled evaluator. ``tests/test_data_model.py`` checks
-the data classes themselves. The Rust gate (``crates/hotcoco/tests/detection_eval.rs``)
+the data classes themselves. The Rust gate (``crates/hotcoco/tests/integration/detection_eval.rs``)
 compares whole reports; this file checks the Python surface over the same rule.
 """
 

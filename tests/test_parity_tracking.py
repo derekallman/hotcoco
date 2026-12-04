@@ -3,8 +3,8 @@
 The fixture (`fixtures/trackeval_expected.json`) holds MOTChallenge rows and
 what TrackEval `12c8791` computed for them under numpy 1.23.5 and scipy 1.15.3;
 `scripts/gen_tracking_fixtures.py` regenerates it (`just gen-tracking-fixtures`).
-The Rust suite (`crates/hotcoco/tests/tracking.rs`) checks the core; this file
-checks the same numbers through the bindings and the two input paths they add:
+This file owns TrackEval parity: it checks the core through the bindings, on
+the two input paths they add:
 
 - `TrackingEval.update` on numpy arrays, one sequence per call, and on lists;
 - `update_folders` on the MOTChallenge folder layout, written to a temp dir.
@@ -23,6 +23,7 @@ from __future__ import annotations
 import copy
 import json
 import pickle
+import sys
 
 import numpy as np
 import pytest
@@ -114,7 +115,14 @@ def test_the_comparison_tells_a_wrong_number_apart():
     assert mismatches("c", scalars, bumped, want)
 
 
-def test_alphas_are_trackevals():
+def test_the_fixture_is_whole_and_trackevals():
+    """A truncated or regenerated fixture would pass every comparison here."""
+    assert FIXTURE["trackeval_commit"].startswith("12c8791")
+    assert len(CASES) >= 30, "fixture looks truncated"
+
+
+def test_alphas_and_tolerance_are_trackevals():
+    assert FIXTURE["eps"] == sys.float_info.epsilon
     ev = evaluator(CASES[0])
     assert curves(ev)["alphas"] == FIXTURE["alphas"]
     for seq in per_sequence(ev):

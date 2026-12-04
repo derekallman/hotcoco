@@ -3,7 +3,7 @@
 //!
 //! [`TrackingEval`] is the driver — a port of TrackEval's `MotChallenge2DBox`
 //! dataset and its `HOTA`, `CLEAR`, `Identity`, and `Count` metrics, checked
-//! against TrackEval run on synthetic sequences (`tests/tracking.rs`,
+//! against TrackEval run on synthetic sequences (`tests/test_parity_tracking.py`,
 //! `scripts/gen_tracking_fixtures.py`). It owns the control flow only:
 //! reading MOTChallenge rows, applying a benchmark's clean-up, and matching
 //! each sequence frame by frame. The formulas are

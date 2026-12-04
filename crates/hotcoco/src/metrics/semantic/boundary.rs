@@ -19,7 +19,7 @@
 //! image. [`boundary_mask`] computes that for every class at once, in three
 //! linear passes over the label map, rather than `num_classes` erosions of
 //! `d` steps each. `scripts/gen_semantic_fixtures.py` freezes the authors'
-//! kernel on synthetic maps and `tests/semantic.rs` holds this module to it.
+//! kernel on synthetic maps and `tests/test_parity_semantic.py` holds this module to it.
 //!
 //! detectron2's `SemSegEvaluator` also reports a `BoundaryIoU`, but erodes
 //! the whole label map and keeps `label − window minimum`, so a class has a

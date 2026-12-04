@@ -3,7 +3,7 @@
 //!
 //! [`SemanticEval`] is the driver — a port of mmsegmentation's `IoUMetric`,
 //! checked against it, torchmetrics, and detectron2 on frozen label maps
-//! (`tests/semantic.rs`, `scripts/gen_semantic_fixtures.py`), with boundary
+//! (`tests/test_parity_semantic.py`, `scripts/gen_semantic_fixtures.py`), with boundary
 //! IoU checked against the paper authors' kernel. It owns the control flow
 //! only: reading label maps, applying a dataset's label convention, and
 //! summing one confusion matrix and one set of boundary counts across

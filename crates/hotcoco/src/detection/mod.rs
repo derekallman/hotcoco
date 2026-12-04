@@ -866,7 +866,7 @@ impl COCOeval {
     /// learn that a whole-dataset cache exists. **Keep this driver-private** — it
     /// must not gain a `pub` variant, and it must not return `&HashMap<..>`.
     /// `pub(in crate::detection)`, not `pub(super)`: the visibility is the
-    /// enforcement. `tests/architecture.rs` separately bans direct `.ious` access
+    /// enforcement. `tests/integration/architecture.rs` separately bans direct `.ious` access
     /// outside this module. [`iou_matrices`](Self::iou_matrices) copies cells out
     /// at the driver's boundary for pycocotools' `ious`; nothing in the crate
     /// reads it.

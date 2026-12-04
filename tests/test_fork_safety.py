@@ -7,7 +7,7 @@ before the parent's pool started starts a pool of its own, which the Rust test
 in ``primitives/sim.rs`` covers.
 
 Each family's fan-outs run here in a child forked after the parent's pool
-started. ``tests/architecture.rs`` holds every fan-out in the source to the
+started. ``tests/integration/architecture.rs`` holds every fan-out in the source to the
 same check; this file shows the check works, family by family. A new evaluator
 or entry point that fans out needs a row in ``CASES``.
 

@@ -10,7 +10,7 @@
 //!
 //! Kernels here produce matches and similarities; the functions in
 //! [`metrics`](crate::metrics) turn those into numbers. There is exactly one
-//! implementation of each kernel — `tests/architecture.rs` fails the build if a
+//! implementation of each kernel — `tests/integration/architecture.rs` fails the build if a
 //! second appears.
 //!
 //! # Stability

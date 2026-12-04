@@ -544,3 +544,39 @@ def test_iou_type_must_agree_with_params():
         ({}, "bbox"),
     ]:
         assert StreamingEval(categories(), **kwargs).finalize().params.iou_type == expected
+
+
+class TestStreamingGroundTruthFixups:
+    def test_gt_without_ids_or_area_matches_batch(self):
+        """torchvision-style targets: no ``id`` (all collided on 0 and resolved
+        to the batch's last annotation) and no ``area`` (read as 0, so every
+        object was ``small``)."""
+        cats = [{"id": 1, "name": "a"}, {"id": 3, "name": "b"}]
+        imgs = [{"id": 1, "width": 200, "height": 200}, {"id": 2, "width": 200, "height": 200}]
+        # A 60×60 box is medium; a 10×10 box is small.
+        gts_bare = [
+            {"image_id": 1, "category_id": 1, "bbox": [10, 10, 60, 60], "iscrowd": 0},
+            {"image_id": 2, "category_id": 3, "bbox": [100, 100, 10, 10], "iscrowd": 0},
+        ]
+        dts = [
+            {"image_id": 1, "category_id": 1, "bbox": [10, 10, 60, 60], "score": 0.9},
+            {"image_id": 2, "category_id": 3, "bbox": [100, 100, 10, 10], "score": 0.8},
+        ]
+        se = StreamingEval(cats, iou_type="bbox")
+        se.update(imgs, gts_bare, dts)
+        streamed = se.finalize()
+        streamed.accumulate()
+        streamed.summarize()
+
+        gts_full = [dict(g, id=i + 1, area=g["bbox"][2] * g["bbox"][3]) for i, g in enumerate(gts_bare)]
+        gt = COCO({"images": imgs, "categories": cats, "annotations": gts_full})
+        batch = COCOeval(gt, gt.load_res(dts), "bbox")
+        batch.evaluate()
+        batch.accumulate()
+        batch.summarize()
+
+        assert streamed.stats.tolist() == batch.stats.tolist()
+        assert batch.stats[0] == pytest.approx(1.0)
+        assert batch.stats[3] == pytest.approx(1.0)  # APs: the 10×10 box
+        assert batch.stats[4] == pytest.approx(1.0)  # APm: the 60×60 box
+        assert batch.stats[5] == -1.0  # APl: no large ground truth

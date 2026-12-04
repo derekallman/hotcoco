@@ -224,7 +224,7 @@ def test_no_color_is_drawn_from_a_literal(module):
     because the red rule was only ever asserted against `style.css` tokens.
 
     Globbed, not enumerated. Unlike the layering allowlists in
-    `tests/architecture.rs`, "a module that draws" is not a category anyone
+    `tests/integration/architecture.rs`, "a module that draws" is not a category anyone
     decides — it is every module in the package, so a new one must be covered by
     default rather than by remembering to add it here.
     """

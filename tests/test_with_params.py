@@ -6,7 +6,7 @@ as they stood at the last synced call. Since the run-state gate compares the par
 accumulation recorded with the evaluator's own, such a method reports a retired run as
 current: ``print_results()`` did, until review caught it.
 
-The check is an allowlist, as ``crates/hotcoco/tests/architecture.rs``'s are: a direct
+The check is an allowlist, as ``crates/hotcoco/tests/integration/architecture.rs``'s are: a direct
 ``self.inner`` read is allowed only for an accessor listed below with the reason it
 never reads the live ``params``, and only the sync points touch ``self.inner`` whole.
 """

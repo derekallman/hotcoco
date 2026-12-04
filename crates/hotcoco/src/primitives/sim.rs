@@ -81,7 +81,7 @@ const MIN_PARALLEL_WORK: usize = 1024;
 ///
 /// `pub(crate)` so every fan-out in the crate gates on the one
 /// [`MIN_PARALLEL_WORK`] instead of redeclaring it, which the guard in
-/// `tests/architecture.rs` rejects.
+/// `tests/integration/architecture.rs` rejects.
 #[inline]
 pub(crate) fn worth_parallel(work: usize) -> bool {
     work >= MIN_PARALLEL_WORK
@@ -103,7 +103,7 @@ static POOL_OWNER: AtomicU32 = AtomicU32::new(0);
 /// No fork hook is needed, so a fork made from C or from Rust is covered as
 /// well as `os.fork()`. Every touch of the pool goes through this: the
 /// iterators through [`ForkSafe::fork_safe`], and [`join`],
-/// [`drop_in_background`], and [`pool_threads`]. `tests/architecture.rs`
+/// [`drop_in_background`], and [`pool_threads`]. `tests/integration/architecture.rs`
 /// fails on a parallel iterator without `fork_safe` and on any other use of
 /// rayon outside this file.
 pub(crate) fn pool_usable() -> bool {
@@ -266,7 +266,7 @@ pub(crate) fn bbox_iou_corners_flat(a: &[[f64; 4]], b: &[[f64; 4]]) -> Vec<f64> 
 ///
 /// `pub(crate)` so a future kernel outside this module (panoptic, a
 /// distance-derived kind) can obey the one-threshold rule that
-/// `tests/architecture.rs` enforces, instead of being forced to redeclare the
+/// `tests/integration/architecture.rs` enforces, instead of being forced to redeclare the
 /// constant and trip the guard.
 #[inline]
 pub(crate) fn rows<F>(d: usize, g: usize, fill_row: F) -> Vec<f64>

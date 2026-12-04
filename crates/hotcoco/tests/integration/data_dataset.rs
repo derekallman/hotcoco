@@ -1050,7 +1050,7 @@ fn a_dataset_serializes_through_its_records() {
     );
 }
 
-// Parity: the datasets `tests/detection_eval.rs` evaluates, fed as records
+// Parity: the datasets `tests/integration/detection_eval.rs` evaluates, fed as records
 // and through the new types.
 
 /// Ground truth with what changes matching: crowd regions, objects in every

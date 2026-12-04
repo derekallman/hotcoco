@@ -1,20 +1,10 @@
-//! Semantic segmentation parity: hotcoco vs mmsegmentation, torchmetrics, and
-//! detectron2 on frozen label maps.
+//! Semantic evaluation behavior Python does not check: switching boundary
+//! IoU off, merging shards, rules set after counting, rejected pairs, the
+//! report and summary, folder pairing, and label-map I/O errors.
 //!
-//! `tests/fixtures/semantic_expected.json` (repo root) holds label-map pairs
-//! and what each reference computed for them; `scripts/gen_semantic_fixtures.py`
-//! regenerates it from the pinned sources. The Python suite runs the same
-//! fixture through the bindings and the PNG path.
-//!
-//! What is asserted, and against whom:
-//!
-//! - per-class IoU and Acc, `mIoU`, `mAcc`, `aAcc` against mmseg to 1e-9 — the
-//!   reference whose conventions hotcoco follows;
-//! - per-class IoU and `mIoU` against torchmetrics to 1e-6, which reduces in
-//!   `float32`;
-//! - `fwIoU`, `aAcc`, `mAcc` against detectron2 to 1e-9, and `mIoU` against it
-//!   only where no class is predicted-but-absent — on the cases that have one,
-//!   detectron2 must *differ*, which is what makes the convention observable.
+//! Parity against mmsegmentation, the Boundary IoU authors' kernel,
+//! torchmetrics, and detectron2 is `tests/test_parity_semantic.py`, through the
+//! bindings, on the same fixture (`tests/fixtures/semantic_expected.json`).
 
 #![allow(clippy::unwrap_used)]
 
@@ -28,8 +18,6 @@ use serde::Deserialize;
 #[derive(Deserialize)]
 struct Fixture {
     cases: Vec<Case>,
-    min_pred_only_cases: f64,
-    min_boundary_differs: f64,
 }
 
 #[derive(Deserialize)]
@@ -40,52 +28,6 @@ struct Case {
     reduce_zero_label: bool,
     gt: Vec<Vec<Vec<i64>>>,
     pred: Vec<Vec<Vec<i64>>>,
-    expected: Expected,
-}
-
-#[derive(Deserialize)]
-struct Expected {
-    mmseg: Mmseg,
-    torchmetrics: Torchmetrics,
-    detectron2: Detectron2,
-    boundary_iou: BoundaryIou,
-}
-
-#[derive(Deserialize)]
-#[allow(non_snake_case)]
-struct Mmseg {
-    IoU: Vec<Option<f64>>,
-    Acc: Vec<Option<f64>>,
-    Dice: Vec<Option<f64>>,
-    aAcc: Option<f64>,
-    mIoU: Option<f64>,
-    mAcc: Option<f64>,
-    mDice: Option<f64>,
-}
-
-/// The paper's definition through the authors' `mask_to_boundary`.
-#[derive(Deserialize)]
-#[allow(non_snake_case)]
-struct BoundaryIou {
-    BIoU: Vec<Option<f64>>,
-    mBIoU: Option<f64>,
-}
-
-#[derive(Deserialize)]
-#[allow(non_snake_case)]
-struct Torchmetrics {
-    IoU: Vec<f64>,
-    mIoU: Option<f64>,
-}
-
-#[derive(Deserialize)]
-#[allow(non_snake_case)]
-struct Detectron2 {
-    mIoU: Option<f64>,
-    fwIoU: Option<f64>,
-    mACC: Option<f64>,
-    pACC: Option<f64>,
-    mBIoU: Option<f64>,
 }
 
 fn fixture() -> Fixture {
@@ -113,109 +55,6 @@ fn evaluator(case: &Case) -> SemanticEval {
             .unwrap();
     }
     ev
-}
-
-/// NaN in a reference is the sentinel here: both mean "not computed".
-fn close(got: f64, want: Option<f64>, tol: f64) -> bool {
-    match want {
-        Some(w) if w.is_nan() => !is_computed(got),
-        Some(w) => (got - w).abs() <= tol,
-        None => !is_computed(got),
-    }
-}
-
-#[test]
-fn matches_mmseg_per_class_and_in_the_means() {
-    for case in &fixture().cases {
-        let s = evaluator(case).scores();
-        let m = &case.expected.mmseg;
-        for (c, ((iou, acc), dice)) in m.IoU.iter().zip(&m.Acc).zip(&m.Dice).enumerate() {
-            assert!(
-                close(s.per_class[c].iou, *iou, 1e-9),
-                "case {}: class {c} IoU {} vs mmseg {iou:?}",
-                case.id,
-                s.per_class[c].iou
-            );
-            assert!(
-                close(s.per_class[c].acc, *acc, 1e-9),
-                "case {}: class {c} Acc {} vs mmseg {acc:?}",
-                case.id,
-                s.per_class[c].acc
-            );
-            assert!(
-                close(s.per_class[c].dice, *dice, 1e-9),
-                "case {}: class {c} Dice {} vs mmseg {dice:?}",
-                case.id,
-                s.per_class[c].dice
-            );
-        }
-        assert!(
-            close(s.mdice, m.mDice, 1e-9),
-            "case {}: mDice {} vs {:?}",
-            case.id,
-            s.mdice,
-            m.mDice
-        );
-        assert!(
-            close(s.miou, m.mIoU, 1e-9),
-            "case {}: mIoU {} vs {:?}",
-            case.id,
-            s.miou,
-            m.mIoU
-        );
-        assert!(
-            close(s.macc, m.mAcc, 1e-9),
-            "case {}: mAcc {} vs {:?}",
-            case.id,
-            s.macc,
-            m.mAcc
-        );
-        assert!(
-            close(s.aacc, m.aAcc, 1e-9),
-            "case {}: aAcc {} vs {:?}",
-            case.id,
-            s.aacc,
-            m.aAcc
-        );
-    }
-}
-
-/// Per-class boundary IoU as the paper defines it, through the authors'
-/// `mask_to_boundary`; detectron2's label-map erosion differs on most cases.
-#[test]
-fn boundary_iou_matches_the_authors_kernel_and_not_detectron2() {
-    let fixture = fixture();
-    let mut differs = 0;
-    for case in &fixture.cases {
-        let ev = evaluator(case);
-        let b = ev.boundary_scores().expect("boundary IoU is on by default");
-        let want = &case.expected.boundary_iou;
-        for (c, biou) in want.BIoU.iter().enumerate() {
-            assert!(
-                close(b.per_class[c], *biou, 1e-9),
-                "case {}: class {c} BIoU {} vs {biou:?}",
-                case.id,
-                b.per_class[c]
-            );
-        }
-        assert!(
-            close(b.mbiou, want.mBIoU, 1e-9),
-            "case {}: mBIoU {} vs {:?}",
-            case.id,
-            b.mbiou,
-            want.mBIoU
-        );
-        if let Some(d) = case.expected.detectron2.mBIoU
-            && is_computed(b.mbiou)
-            && (b.mbiou - d).abs() > 1e-9
-        {
-            differs += 1;
-        }
-    }
-    assert!(
-        differs as f64 >= fixture.min_boundary_differs * fixture.cases.len() as f64,
-        "detectron2 agreed on all but {differs} cases"
-    );
 }
 
 #[test]
@@ -247,97 +86,6 @@ fn boundary_iou_off_leaves_the_rest_alone() {
             .boundary_dilation(Some(-0.1))
             .check_options()
             .is_err()
-    );
-}
-
-#[test]
-fn matches_torchmetrics_within_float32() {
-    for case in &fixture().cases {
-        let s = evaluator(case).scores();
-        let t = &case.expected.torchmetrics;
-        for (c, iou) in t.IoU.iter().enumerate() {
-            // torchmetrics reports 0 for a class on neither side; hotcoco has
-            // no number for it. Compare where both have one.
-            if is_computed(s.per_class[c].iou) {
-                assert!(
-                    (s.per_class[c].iou - iou).abs() <= 1e-6,
-                    "case {}: class {c} IoU {} vs torchmetrics {iou}",
-                    case.id,
-                    s.per_class[c].iou
-                );
-            }
-        }
-        if let Some(want) = t.mIoU {
-            assert!(
-                (s.miou - want).abs() <= 1e-6,
-                "case {}: mIoU {} vs {}",
-                case.id,
-                s.miou,
-                want
-            );
-        }
-    }
-}
-
-#[test]
-fn matches_detectron2_except_on_the_documented_corner() {
-    let fx = fixture();
-    let mut corner = 0usize;
-    for case in &fx.cases {
-        let s = evaluator(case).scores();
-        let d = &case.expected.detectron2;
-        // Over an all-ignored split detectron2 sums nothing and reports 0.0 where
-        // its other means are NaN; hotcoco reports "not computed" for all four.
-        if is_computed(s.aacc) {
-            assert!(
-                close(s.fwiou, d.fwIoU, 1e-9),
-                "case {}: fwIoU {} vs {:?}",
-                case.id,
-                s.fwiou,
-                d.fwIoU
-            );
-        }
-        assert!(
-            close(s.aacc, d.pACC, 1e-9),
-            "case {}: aAcc {} vs {:?}",
-            case.id,
-            s.aacc,
-            d.pACC
-        );
-        assert!(
-            close(s.macc, d.mACC, 1e-9),
-            "case {}: mAcc {} vs {:?}",
-            case.id,
-            s.macc,
-            d.mACC
-        );
-        let pred_only = s
-            .per_class
-            .iter()
-            .any(|c| c.iou == 0.0 && !is_computed(c.acc));
-        if pred_only {
-            corner += 1;
-            assert!(
-                !close(s.miou, d.mIoU, 1e-9),
-                "case {}: a predicted-but-absent class should make detectron2's mIoU differ ({} vs {:?})",
-                case.id,
-                s.miou,
-                d.mIoU
-            );
-        } else {
-            assert!(
-                close(s.miou, d.mIoU, 1e-9),
-                "case {}: mIoU {} vs {:?}",
-                case.id,
-                s.miou,
-                d.mIoU
-            );
-        }
-    }
-    assert!(
-        corner as f64 >= fx.min_pred_only_cases * fx.cases.len() as f64,
-        "only {corner} of {} cases hit the convention corner",
-        fx.cases.len()
     );
 }
 

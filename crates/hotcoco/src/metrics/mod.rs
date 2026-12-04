@@ -28,7 +28,7 @@
 //! with which ground truth*. `metrics::counts::average_precision` turns that
 //! decision into a number. Nothing here matches; nothing there scores.
 //!
-//! `tests/architecture.rs` enforces the direction of the dependency: `metrics`
+//! `tests/integration/architecture.rs` enforces the direction of the dependency: `metrics`
 //! may not import from a family driver such as [`detection`](crate::detection),
 //! and `primitives` may not import from `metrics`.
 //!

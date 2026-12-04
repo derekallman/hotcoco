@@ -53,7 +53,7 @@
 //! [`metrics`] produces numbers from matches (see [`metrics`] for the full
 //! split). Between them they hold *the* implementation of every similarity,
 //! matching and accumulation rule in the crate — exactly one of each, with
-//! `tests/architecture.rs` failing the build if a second appears. That is what
+//! `tests/integration/architecture.rs` failing the build if a second appears. That is what
 //! makes them the place for an auditor to look.
 //!
 //! [`COCOeval`] is the stateful driver on top — it owns the pycocotools-compatible

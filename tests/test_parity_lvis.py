@@ -616,3 +616,57 @@ def test_print_results_is_lvis_apis_text(capsys):
         capsys.readouterr()
         ev.print_results()
     assert capsys.readouterr().out.splitlines() == expected
+
+
+class TestLVISResultsCapsPerImage:
+    """``LVISResults`` accepted ``max_dets`` and ignored it; lvis-api keeps
+    each image's top ``max_dets`` by score, across categories."""
+
+    def _gt_and_dets(self):
+        gt = COCO(
+            {
+                "images": [{"id": 1, "height": 100, "width": 100}, {"id": 2, "height": 100, "width": 100}],
+                "categories": [{"id": 1, "name": "a"}, {"id": 2, "name": "b"}],
+                "annotations": [],
+            }
+        )
+        box = [1, 1, 5, 5]
+        dets = [
+            {"image_id": 1, "category_id": 1, "bbox": box, "score": 0.2},
+            {"image_id": 1, "category_id": 2, "bbox": box, "score": 0.9},
+            {"image_id": 1, "category_id": 1, "bbox": box, "score": 0.5},
+            {"image_id": 1, "category_id": 2, "bbox": box, "score": 0.5},
+            {"image_id": 2, "category_id": 1, "bbox": box, "score": 0.1},
+        ]
+        return gt, dets
+
+    def test_keeps_top_max_dets_per_image_ties_in_file_order(self):
+        gt, dets = self._gt_and_dets()
+        res = LVISResults(gt, dets, max_dets=2)
+        kept = sorted((a["image_id"], a["category_id"], a["score"]) for a in res.dataset["annotations"])
+        # Image 1: 0.9, then the first of the two 0.5s (category 1). Image 2 is under the cap.
+        assert kept == [(1, 1, 0.5), (1, 2, 0.9), (2, 1, 0.1)]
+        direct = gt.load_res(dets).cap_detections_per_image(2)
+        assert len(direct.dataset["annotations"]) == 3
+
+    def test_negative_max_dets_keeps_everything(self):
+        gt, dets = self._gt_and_dets()
+        assert len(LVISResults(gt, dets, max_dets=-1).dataset["annotations"]) == 5
+        assert len(gt.load_res(dets).cap_detections_per_image(None).dataset["annotations"]) == 5
+
+    def test_none_and_integral_float_max_dets(self):
+        """1.1 ignored ``max_dets``, so ``None`` and ``300.0`` worked; the cap
+        made both raise. ``None`` keeps everything, like ``-1``; an integral
+        float is that integer; a fractional one is an error."""
+        import numpy as np
+
+        gt, dets = self._gt_and_dets()
+
+        def kept(max_dets):
+            return len(LVISResults(gt, dets, max_dets=max_dets).dataset["annotations"])
+
+        assert kept(None) == 5
+        assert kept(2.0) == kept(np.float64(2.0)) == kept(np.int64(2)) == kept(2) == 3
+        assert kept(-1.0) == 5
+        with pytest.raises(ValueError, match="max_dets"):
+            LVISResults(gt, dets, max_dets=2.5)

@@ -24,7 +24,7 @@ alternative is what 1.0 spent its whole cycle undoing.
 
 Dependencies run one way: `detection` → `metrics` → `primitives`, and `panoptic`,
 `semantic`, and `tracking` → `metrics` → `primitives` beside it —
-`tests/architecture.rs` holds `panoptic/`, `semantic/`, and `tracking/` to an
+`tests/integration/architecture.rs` holds `panoptic/`, `semantic/`, and `tracking/` to an
 allowlist that excludes `detection` (it admits `crate::table`, the data layer
 tracking's `TrackTable` lives in). `metrics` may reach `primitives::sim` for the one
 count-based IoU kernel (`iou_from_counts`, which semantic IoU and HOTA's AssA both
@@ -83,7 +83,7 @@ second evaluation of the same ground truth builds neither.
 
 ## Architecture conformance is enforced
 
-`crates/hotcoco/tests/architecture.rs` fails the build on: a second IoU formula, a
+`crates/hotcoco/tests/integration/architecture.rs` fails the build on: a second IoU formula, a
 second greedy matcher, a second `MIN_PARALLEL_WORK`, direct access to the
 whole-dataset `ious` cache, layer violations, and a fan-out that skips the fork
 check — a parallel iterator without `.fork_safe()`, or any other `rayon::` path

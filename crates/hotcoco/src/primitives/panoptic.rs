@@ -20,7 +20,7 @@
 //! assign — the histogram *is* the matching. And its IoU formula is not the
 //! one in [`sim`](super::sim): the denominator subtracts the prediction's
 //! overlap with void, so a prediction is not penalized for covering unlabeled
-//! pixels. That is why `tests/architecture.rs` lists this file as a second,
+//! pixels. That is why `tests/integration/architecture.rs` lists this file as a second,
 //! distinct formula home rather than a copy to consolidate.
 //!
 //! # Label-map conventions
