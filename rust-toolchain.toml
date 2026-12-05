@@ -3,8 +3,7 @@
 # older local clippy passed (and vice versa). CI honors this file via
 # actions-rust-lang/setup-rust-toolchain.
 #
-# Bump `channel` manually on a cadence (the /ship skill nudges when it goes
-# stale). After bumping, run `cargo clippy --workspace --all-targets -- -D
+# Bump `channel` manually on a cadence. After bumping, run `cargo clippy --workspace --all-targets -- -D
 # warnings` locally and fix any newly-surfaced lints before committing, then
 # re-run `just setup` — a channel switch drops any component not listed here,
 # including rust-analyzer.

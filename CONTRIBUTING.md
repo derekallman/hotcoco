@@ -66,9 +66,8 @@ Rust Core (all logic) ─┤
 `AGENTS.md` holds the rules a coding agent needs in this repo; Codex reads it
 directly and Claude Code reads it through the one-line `CLAUDE.md`. A second
 `AGENTS.md` under `crates/hotcoco/` covers the core crate's layering. Claude
-Code users also get two skills from `.claude/skills/`: `/ship-it`, the checklist
-that runs before every commit, and `/bench`, which refreshes the benchmark
-tables. Everything else under `.claude/` is local and ignored.
+Code users also get `/bench` from `.claude/skills/`, which refreshes the
+benchmark tables. Everything else under `.claude/` is local and ignored.
 
 ### Pre-commit hook
 

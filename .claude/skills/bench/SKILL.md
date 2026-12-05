@@ -70,8 +70,7 @@ than about 5%.
 
    `just bench` builds the extension first. Each cell is already the median of 3
    fresh-process runs (`--reps`), so don't rerun the suite and take medians across
-   runs. An earlier version of this skill said to run the suite three times, which
-   made 9 runs per cell and tripled the capture time. If every library comes out
+   runs: that triples the capture time. If every library comes out
    slow together, that is machine state: fix the machine and rerun that one
    command. Use **wall clock time**, not CPU time. ultrafast-pycocotools and vernier
    are dev extras; a missing one leaves its column blank.

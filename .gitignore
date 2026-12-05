@@ -125,12 +125,11 @@ Thumbs.db
 # Docs build output
 site/
 
-# Claude Code state. Everything is local except the two shared workflow skills;
+# Claude Code state. Everything is local except the shared bench skill;
 # a skill stays ignored until it has been test-driven.
 .claude/*
 !.claude/skills/
 .claude/skills/*
-!.claude/skills/ship-it/
 !.claude/skills/bench/
 
 # Benchmark / annotation data (large files, not in repo)

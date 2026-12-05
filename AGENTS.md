@@ -16,7 +16,7 @@ see `plans/PLAN.md` for the ladder, `plans/POSITIONING.md` for how the docs say 
 
 - `[tool.uv] package = false` in `pyproject.toml` means uv won't auto-build — always use `just build` explicitly.
 - `hotcoco-pyo3` uses `hotcoco-core` as the Cargo dependency alias for `hotcoco` to avoid name collision with the `hotcoco` Python module name
-- Python bindings return plain dicts (not wrapped Rust structs) matching pycocotools conventions
+- The pycocotools-compatible surface (`COCO`, `COCOeval`, `mask`) returns plain dicts and lists, as pycocotools does. The native API returns its own frozen classes (`Dataset`, `Predictions`, `Report`), whose containers are plain dicts and numpy arrays.
 - **Algorithms live in core; the binding is an adapter.** A PyO3 function converts Python objects, borrows numpy memory, picks the core function, and converts the result. Mask layout is no exception: core's `mask::encode` reads column-major bytes and `mask::encode_rows` row-major ones, and the binding only chooses between them. Logic that would land in `hotcoco-pyo3` without touching a Python object goes in `crates/hotcoco` instead, with a public API agreed first if it needs one. `plans/BINDING-TO-CORE.md` lists what still sits in the binding.
 - `COCO.dataset` is live: the wrapper's data sits behind `live::LiveDataset` in
   `crates/hotcoco-pyo3/src/live.rs`, whose `get` reads an edit to the dict back
@@ -263,7 +263,7 @@ If formatting fails, run `cargo fmt --all` to fix, then re-commit. If clippy fai
 - When committing and pushing, always verify the current git status first to avoid trying to commit already-committed changes. Check `git status` and `git log --oneline -3` before any commit/push operation.
 - Keep commits clean: never include build artifacts, compiled files, or `__pycache__` directories. Review staged files carefully before committing. If unsure, ask before committing.
 - Commit message body: use bullet points, not prose paragraphs.
-- **Per-feature sequence:** gate → code → `/ship-it` → `/commit`. Review is optional
+- **Per-feature sequence:** gate → code → docs and CHANGELOG → `just test` → commit. Review is optional
   and used once, when the change touches evaluation logic or a public API shape.
   - **The gate comes first.** The test that would catch the bug class — a row in
     `tests/test_array_spellings.py`, a path in `tests/test_input_errors.py`, a parity
@@ -281,7 +281,8 @@ If formatting fails, run `cargo fmt --all` to fix, then re-commit. If clippy fai
   asks, not by default: its findings tend to land in code with no gate, and the lasting
   fix for that is a gate — a conformance test, a spelling row, an error-path case — not
   another reader.
-- `/ship-it` is the gate for communication surfaces — CHANGELOG, ROADMAP, docs sync, and parity. Do not commit and then update docs/CHANGELOG after; update everything first, then commit once.
+- **Docs, CHANGELOG, and ROADMAP go in the same commit as the change.** Update them first, then commit once. A CHANGELOG entry goes under `[Unreleased]`, in the one `### Added`, `### Changed`, `### Fixed`, or `### Removed` group of that name; a bullet is at most five lines, names the function, file, or flag, and leaves the explanation to the guide page. A new or changed public Rust item has a doc comment: `cargo doc --no-deps -p hotcoco -p hotcoco-cli 2>&1 | grep warning` prints nothing (name the crates: `hotcoco-pyo3`'s library is also called `hotcoco`, and on that collision the grep passes on empty output).
+- **A push is done when CI is green.** After pushing, watch the run (`gh run watch`), and read a failure with `gh run view <id> --log-failed`. Fix a real failure in a new commit. Rerun a job that never started (`gh run rerun <id> --failed`): GitHub sometimes can't get a macOS runner.
 
 ### Worktrees
 
