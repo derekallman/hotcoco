@@ -11,6 +11,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Changed
 
+### Fixed
+
+## [1.6.1] - 2026-12-06
+
+### Changed
+
 Each of the first four changes a name or a rule of the 1.6 preview, with no
 alias for the old one.
 
