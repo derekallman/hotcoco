@@ -880,9 +880,14 @@ fn no_geometry(iou_type: IouType, who: &str) -> Error {
         IouType::Keypoints => "keypoints",
         IouType::Obb => "oriented boxes",
     };
+    let geometry = iou_type.geometry();
+    let article = if geometry.starts_with(['a', 'e', 'i', 'o', 'u']) {
+        "an"
+    } else {
+        "a"
+    };
     Error::InvalidInput(format!(
-        "{who} no {column}, which a {} run reads",
-        iou_type.geometry()
+        "{who} no {column}, which {article} {geometry} run reads"
     ))
 }
 

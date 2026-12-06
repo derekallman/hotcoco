@@ -215,8 +215,9 @@ def test_a_label_outside_the_categories_is_a_key_error_and_changes_nothing():
     ev.update(first, first_pred)
     before = ev.compute().to_dict()
     stray = Predictions.from_records([{**second_pred.to_records()[0], "category_id": 77}])
-    with pytest.raises(KeyError, match="77"):
+    with pytest.raises(KeyError, match="77") as unknown:
         ev.update(second, stray)
+    assert "`categories`" not in str(unknown.value), "DetectionEval takes classes="
     assert ev.compute().to_dict() == before
 
 
@@ -740,7 +741,7 @@ def test_a_dict_item_names_what_it_lacks_and_what_cannot_be_read():
     # Only ``labels`` is the dict's own requirement. The column a run reads and
     # the scores that rank predictions are the evaluator's rules, in its
     # words, the same as for ``Annotations`` and ``Predictions``.
-    with pytest.raises(ValueError, match=r"gt\[1\]: missing key 'labels'"):
+    with pytest.raises(ValueError, match=r"gt\[1\]: missing key 'labels', which every run reads"):
         update("box", {"boxes": truth["boxes"]}, output)
     with pytest.raises(ValueError, match=r"pred\[1\]: missing key 'labels'"):
         update("box", truth, {k: v for k, v in output.items() if k != "labels"})

@@ -32,15 +32,13 @@ pub enum Error {
     #[error("annotation id(s) not in this dataset: {0:?}")]
     UnknownAnnIds(Vec<u64>),
 
-    /// Category ids in a batch handed to
-    /// [`StreamingEval::update`](crate::StreamingEval::update) or
-    /// [`DetectionEval::update`](crate::DetectionEval::update) that the
-    /// evaluator's fixed categories do not have. Its own variant for the same
-    /// reason as `UnknownAnnIds`.
-    #[error(
-        "category id(s) {0:?} are not in the evaluator's categories; pass every \
-         category the run will see to `categories`"
-    )]
+    /// Category ids that the classes they are looked up in do not have: a
+    /// batch handed to [`StreamingEval::update`](crate::StreamingEval::update)
+    /// or [`DetectionEval::update`](crate::DetectionEval::update) against the
+    /// evaluator's fixed classes, or a label map or synset map against a
+    /// dataset's classes. Its own variant for the same reason as
+    /// `UnknownAnnIds`.
+    #[error("category id(s) {0:?} are not among the classes given")]
     UnknownCategoryIds(Vec<u64>),
 
     /// The caller's data or arguments are malformed: a value out of range,

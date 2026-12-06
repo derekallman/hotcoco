@@ -43,6 +43,11 @@ Each of these is in the 1.6 preview: `Dataset`, `Annotations`, `Predictions`, an
   `ValueError`.** It returned no rows.
 - **A warning from `DetectionEval.update` no longer names `load_res()`**, a method
   its caller never called.
+- **An unknown label's `KeyError` no longer blames "the evaluator's categories".**
+  `Dataset.map_labels` and `Classes.with_synsets` raised it too, and `DetectionEval`
+  takes `classes=`. It now says the ids "are not among the classes given".
+- **"which a obb run reads" reads "which an obb run reads"**, and a dict with no
+  `labels` says every run reads that key.
 - **The stability page said the extras on `COCOeval` warn from 1.6.** They do not;
   the warning starts in 1.7.
 

@@ -1633,8 +1633,9 @@ def test_dataset_map_labels_moves_objects_and_their_classes(gt, tmp_path):
         assert_still_a_dataset(mapped, tmp_path)
     assert gt.to_dict() == before, "the original is unchanged"
 
-    with pytest.raises(KeyError, match=r"\[7, 9\]"):
+    with pytest.raises(KeyError, match=r"\[7, 9\]") as unknown:
         gt.map_labels({7: 1, 1: 2, 9: None})
+    assert "evaluator" not in str(unknown.value), "a dataset's labels are not an evaluator's"
     with pytest.raises(ValueError, match="map_labels"):
         gt.map_labels({1: -1})
     with pytest.raises(ValueError, match="map_labels"):

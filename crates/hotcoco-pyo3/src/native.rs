@@ -130,12 +130,6 @@ fn dict_columns(
         Ok(dict.get_item(key)?.filter(|value| !value.is_none()))
     };
     let get = |key: &str| raw(key)?.map(|value| as_array(&value, key)).transpose();
-    let missing = |key: &str| {
-        pyo3::exceptions::PyValueError::new_err(format!(
-            "missing key '{key}', which a {} run reads",
-            geometry.geometry()
-        ))
-    };
     // A key that is another spelling of one read here would be ignored
     // with the rest, and the run would go on without the column.
     for (given, read) in MISSPELLED_KEYS {
@@ -145,7 +139,9 @@ fn dict_columns(
             )));
         }
     }
-    let labels = get("labels")?.ok_or_else(|| missing("labels"))?;
+    let labels = get("labels")?.ok_or_else(|| {
+        pyo3::exceptions::PyValueError::new_err("missing key 'labels', which every run reads")
+    })?;
     let mut columns = ObjectColumns::new(labels_arg(&labels, "labels")?);
     if let Some(boxes) = get("boxes")? {
         columns = columns.boxes(boxes_arg(&boxes, "boxes")?, BoxFormat::Xyxy);

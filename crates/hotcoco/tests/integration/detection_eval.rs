@@ -1027,7 +1027,7 @@ fn a_side_without_the_column_its_geometry_reads_is_refused() {
         &truth(true, true, true),
         &output(true, true, true),
     );
-    assert_eq!(obb, "gt[0] has no oriented boxes, which a obb run reads");
+    assert_eq!(obb, "gt[0] has no oriented boxes, which an obb run reads");
 
     // A ground truth and predictions paired by id go by the same rule.
     let image = Image {
