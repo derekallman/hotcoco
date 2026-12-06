@@ -2,11 +2,7 @@
 # Run: cargo deny check
 
 [advisories]
-ignore = [
-    # number_prefix is unmaintained but only used transitively via indicatif;
-    # no security risk, just missing a new maintainer.
-    { id = "RUSTSEC-2025-0119", reason = "transitive dep of indicatif, no security impact" },
-]
+ignore = []
 
 [licenses]
 allow = [
