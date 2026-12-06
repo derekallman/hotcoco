@@ -1173,7 +1173,7 @@ mod tests {
             .expect_err("category 7 is not in the list");
         let msg = err.to_string();
         assert!(msg.contains("[7]"), "names the id: {msg}");
-        assert!(msg.contains("classes given"), "says what to fix: {msg}");
+        assert!(msg.contains("categories given"), "says what to fix: {msg}");
     }
 
     /// A ground truth in an unlisted category is lost the same way, so both

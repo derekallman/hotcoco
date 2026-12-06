@@ -391,6 +391,47 @@ def test_detection_field(tmp_path, field, value, expect, skip):
     assert_agree(dt_outcomes(tmp_path, field, value, skip=skip), expect)
 
 
+def nan_box_outcomes(iou_type):
+    """A detection whose box holds NaN beside a readable mask, on every path
+    that evaluates it as ``iou_type``."""
+    det = {**DT, "bbox": [math.nan, 10, 20, 20], "segmentation": SQUARE}
+    gt_ann = {**GT, "segmentation": SQUARE}
+    gt = COCO({"images": IMAGES, "annotations": [gt_ann], "categories": CATS})
+
+    def edited_dict():
+        dt = gt.load_res([{**DT, "segmentation": SQUARE}])
+        dt.dataset["annotations"][0]["bbox"] = [math.nan, 10, 20, 20]
+        dt.createIndex()
+        return dt
+
+    def native_pred():
+        return Predictions.from_records([det])
+
+    paths = {
+        "list": lambda: gt.load_res([det]),
+        "edited dict": edited_dict,
+        "streaming list": streamed(iou_type, [gt_ann], [det]),
+        "native list": native(iou_type, lambda: native_gt("segm"), native_pred),
+    }
+    return {name: outcome(load, role_of(name, "dt"), iou_type) for name, load in paths.items()}
+
+
+def test_a_nan_box_is_refused_only_by_a_run_that_reads_boxes():
+    """A box run reads the box, so a NaN in it is refused: with a NaN ``x`` it
+    scored as a perfect match. A mask run never reads it, and evaluates as
+    pycocotools does, so a results set that carries placeholder boxes beside
+    its masks is unaffected."""
+    assert_agree(nan_box_outcomes("bbox"), "reject")
+    assert_agree(nan_box_outcomes("segm"), "accept")
+
+
+def test_a_box_that_converts_to_nan_is_refused():
+    """``inf - inf`` is NaN: the box as stored is what a box run reads."""
+    pred = Predictions(labels=[1], xyxy=[[math.inf, 10, math.inf, 30]], scores=[0.9], image_ids=[1])
+    with pytest.raises(ValueError, match="NaN in its box"):
+        native("bbox", native_gt, lambda: pred)()
+
+
 # ------------------------------------------------------------ segmentation
 
 # Not pinned to accept or reject: a loaded RLE is kept as given until a mask is

@@ -13,6 +13,7 @@ use std::sync::Arc;
 
 use crate::ann_index::{AnnIndex, IdIndex};
 use crate::coco::{COCO, DetectionColumns, GroundTruthColumns};
+use crate::error::{Error, Result};
 use crate::params::IouType;
 use crate::primitives::sim::{GtPose, SimKind};
 use crate::table::{DetectionTable, GroundTruthTable, GtFlags};
@@ -393,6 +394,37 @@ impl DtHandle {
                 };
                 if !held {
                     let _ = columns.coco();
+                }
+            }
+        }
+    }
+
+    /// The error for the first detection whose box holds NaN, which a box
+    /// run would read: as stored, after any conversion to `[x, y, w, h]`, so
+    /// `inf - inf` counts.
+    pub(super) fn check_boxes(&self) -> Result<()> {
+        let nan = |b: &[f64; 4]| b.iter().any(|v| v.is_nan());
+        let why = crate::coco::NAN_BOX_WHY;
+        match self {
+            DtHandle::Records { coco, .. } => {
+                let anns = &coco.dataset.annotations;
+                match anns.iter().position(|a| a.bbox.as_ref().is_some_and(nan)) {
+                    Some(i) => Err(Error::InvalidInput(format!(
+                        "annotation {i} (id {}, image_id {}) has a NaN in its box. {why}",
+                        anns[i].id, anns[i].image_id
+                    ))),
+                    None => Ok(()),
+                }
+            }
+            DtHandle::Columns(columns) => {
+                let table = &columns.table;
+                match (0..table.len()).find(|&i| table.bbox(i).as_ref().is_some_and(nan)) {
+                    // Row `i` is id `i + 1`, as `load_res` numbers its results.
+                    Some(i) => Err(Error::InvalidInput(format!(
+                        "annotation {i} (id {}) has a NaN in its box. {why}",
+                        i + 1
+                    ))),
+                    None => Ok(()),
                 }
             }
         }

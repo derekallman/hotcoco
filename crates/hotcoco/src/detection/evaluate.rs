@@ -130,8 +130,9 @@ impl COCOeval {
     /// to validate inputs without evaluating them. It covers a NaN score on a
     /// detection, which `load_res` refuses but a results set built from a
     /// dataset dict never passed through — see
-    /// [`COCO::check_scores`](crate::COCO::check_scores) — and mask geometry
-    /// (segm), where a polygon on an image without `height` and `width`
+    /// [`COCO::check_scores`](crate::COCO::check_scores) — a detection box
+    /// holding NaN in a box run, which can score as a perfect match, and mask
+    /// geometry (segm), where a polygon on an image without `height` and `width`
     /// rasterizes to an empty mask and AP comes out 0 with nothing to say why
     /// — see [`COCO::check_mask_dims`](crate::COCO::check_mask_dims).
     ///
@@ -145,6 +146,11 @@ impl COCOeval {
         // Columns were checked by `load_res`, which refuses a NaN score.
         if !self.dt.is_columns() {
             self.coco_dt().check_scores()?;
+        }
+        // Only a box run reads a detection's box: a mask or keypoint run
+        // leaves a placeholder box alone, as pycocotools does.
+        if SimKind::from(self.params.iou_type) == SimKind::Bbox {
+            self.dt.check_boxes()?;
         }
         if SimKind::from(self.params.iou_type) == SimKind::Mask {
             // Only the (image, category) pairs `evaluate()` will visit: an

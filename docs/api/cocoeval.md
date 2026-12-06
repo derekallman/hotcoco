@@ -75,12 +75,13 @@ Run COCO evaluation to compute AP/AR metrics.
         masks carry their own size and are not affected. Box evaluation never
         reads the fields.
 
-    !!! note "A NaN score or box is an error"
+    !!! note "A NaN score is an error, and so is a NaN box in a box run"
         `evaluate()` raises the `ValueError` that `load_res()` raises for a
-        detection with a NaN score or a NaN in its box, so a results set built
-        from a dataset dict — the way torchmetrics builds one — gets the same
-        check. pycocotools evaluates it: a NaN score with an undefined ranking,
-        a NaN box sometimes as a perfect match.
+        detection with a NaN score, so a results set built from a dataset dict —
+        the way torchmetrics builds one — gets the same check. A `bbox` run also
+        raises for a detection box that holds NaN, which can score as a perfect
+        match; a `segm` or `keypoints` run never reads the box. pycocotools
+        evaluates both.
 
 === "Rust"
 
@@ -1078,7 +1079,8 @@ count: `params.cat_ids` narrows what is evaluated without making the rest
 unknown, and with `use_cats` false no category is checked, because every
 annotation pools into one.
 
-A NaN score or a NaN in a box raises the same `ValueError` as `load_res()`. Calling this after
+A NaN score raises the same `ValueError` as `load_res()`, and so does a NaN in
+a detection box in a `bbox` run. Calling this after
 `finalize()` raises `RuntimeError`.
 
 ### `merge`

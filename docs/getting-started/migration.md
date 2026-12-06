@@ -140,7 +140,7 @@ data without copying it; an edit to that object, through `dataset` or
 | Editing a record through `anns`, `imgs`, `imgToAnns`, or `loadAnns()` | Edits the dataset: each holds the same dict | Not read back: each is a copy. Edit `dataset`, or call [`update_anns`](../api/coco.md#update_anns) |
 | Evaluating a detection with no `score` | Raises `KeyError` in `evaluate()` | `evaluate()` and `confusion_matrix()` raise `ValueError` naming the detection |
 | Evaluating a detection with a NaN score | Evaluates, with an undefined ranking | `load_res()` and `evaluate()` raise `ValueError` naming the detection |
-| Evaluating a detection whose box holds NaN | Evaluates; the box can score as a perfect match | `load_res()` and `evaluate()` raise `ValueError` naming the detection |
+| Evaluating a detection whose box holds NaN, in a box run | Evaluates; the box can score as a perfect match | `evaluate()` and `confusion_matrix()` raise `ValueError` naming the detection. A mask or keypoint run never reads the box and evaluates it |
 | `loadRes` of a `float32` array | Computes each box's area as a `float32` product | Computes it in `float64`, as pycocotools does for the same boxes as Python floats (`arr.tolist()`, which most frameworks pass). A box whose `w × h` is within `float32` rounding of `32²` or `96²` can land in the other area range |
 | `mask.decode` of RLEs of different sizes | Reads the size off the first RLE and returns a scrambled array | Raises `ValueError` naming the first that differs; see [`decode`](../api/mask.md#decode) |
 | `summarize()` or `run()` with non-default params | Prints the table only | Also emits a [`ReferenceDeviationWarning`](../guide/results.md#filtering-the-warnings) per deviation |

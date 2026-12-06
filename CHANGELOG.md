@@ -45,12 +45,13 @@ Each of these is in the 1.6 preview: `Dataset`, `Annotations`, `Predictions`, an
   its caller never called.
 - **An unknown label's `KeyError` no longer blames "the evaluator's categories".**
   `Dataset.map_labels` and `Classes.with_synsets` raised it too, and `DetectionEval`
-  takes `classes=`. It now says the ids "are not among the classes given".
+  takes `classes=`. It now says the ids "are not among the categories given", from
+  `StreamingEval` too.
 - **"which a obb run reads" reads "which an obb run reads"**, and a dict with no
   `labels` says every run reads that key.
-- **A detection box that holds NaN raises `ValueError`**, as a NaN score does, from
-  `load_res()`, `evaluate()`, `StreamingEval`, `Predictions`, and `DetectionEval`.
-  With a NaN `x` it scored as a perfect match. pycocotools evaluates it; see
+- **A box run raises `ValueError` for a detection box that holds NaN**, from
+  `COCOeval`, `StreamingEval`, and `DetectionEval`. With a NaN `x` it scored as a
+  perfect match. A mask or keypoint run never reads the box and is unchanged; see
   [Known differences](https://derekallman.github.io/hotcoco/getting-started/migration/#known-differences).
 - **The stability page said the extras on `COCOeval` warn from 1.6.** They do not;
   the warning starts in 1.7.

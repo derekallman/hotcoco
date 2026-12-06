@@ -38,7 +38,7 @@ pub enum Error {
     /// evaluator's fixed classes, or a label map or synset map against a
     /// dataset's classes. Its own variant for the same reason as
     /// `UnknownAnnIds`.
-    #[error("category id(s) {0:?} are not among the classes given")]
+    #[error("category id(s) {0:?} are not among the categories given")]
     UnknownCategoryIds(Vec<u64>),
 
     /// The caller's data or arguments are malformed: a value out of range,

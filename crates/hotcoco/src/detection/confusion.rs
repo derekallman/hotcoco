@@ -264,6 +264,11 @@ impl COCOeval {
                 .unwrap_or(self.coco_dt())
                 .check_scores()?;
         }
+        if crate::primitives::sim::SimKind::from(self.params.iou_type)
+            == crate::primitives::sim::SimKind::Bbox
+        {
+            self.dt.check_boxes()?;
+        }
         // Respect user-set params filters but do not mutate. `resolved_ids` is the
         // owner — the same derivation `evaluate()`'s `resolve_params` writes back
         // — so a standalone `confusion_matrix()` covers exactly the ids an

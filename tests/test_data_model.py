@@ -1249,18 +1249,14 @@ def test_saved_mask_predictions_load_in_pycocotools(tmp_path):
 def test_save_refuses_a_number_json_cannot_hold(tmp_path, bad):
     """As a pickle does, and in its words: ``null`` would lose the value."""
     out = tmp_path / "out.json"
-    if bad != bad:
-        # A NaN box never becomes a prediction, so it never reaches save.
-        with pytest.raises(ValueError, match="NaN in its box"):
-            Predictions(labels=[1], xyxy=[[0, 0, bad, 5]], scores=[0.5])
-    else:
-        box = Predictions(labels=[1], xyxy=[[0, 0, bad, 5]], scores=[0.5])
-        with pytest.raises(ValueError, match="row 0 holds inf in boxes, which JSON cannot write") as saved:
-            box.save(out)
-        with pytest.raises(ValueError) as pickled:
-            pickle.dumps(box)
-        assert str(saved.value) in str(pickled.value)
-        assert not out.exists()
+    box = Predictions(labels=[1], xyxy=[[0, 0, bad, 5]], scores=[0.5])
+    with pytest.raises(ValueError, match="row 0 holds (NaN|inf) in boxes, which JSON cannot write") as saved:
+        box.save(out)
+    with pytest.raises(ValueError) as pickled:
+        pickle.dumps(box)
+    assert str(saved.value) in str(pickled.value)
+    assert not out.exists()
+    if bad == float("inf"):
         with pytest.raises(ValueError, match="row 0 holds inf in scores"):
             Predictions(labels=[1], scores=[bad]).save(out)
     data = copy.deepcopy(DATA)
