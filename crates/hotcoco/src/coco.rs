@@ -345,13 +345,34 @@ pub(crate) const NAN_SCORE_WHY: &str = "Scores order the detection ranking, and 
      undefined — every metric downstream would be meaningless. Filter or repair these \
      detections before evaluating.";
 
-/// [`COCO::check_scores`] over `anns`: every one has a score, and none is
-/// NaN.
+/// Whether a detection box holds a NaN: its overlap with any box is
+/// undefined, and comparisons on it can make it a perfect match.
+pub(crate) fn is_nan_box(bbox: &[f64; 4]) -> bool {
+    bbox.iter().any(|v| v.is_nan())
+}
+
+/// The error for detection `i` whose box holds a NaN; `context` is the
+/// caller's prefix (`"load_res(): "`), empty for the evaluator.
+pub(crate) fn nan_box_error(context: &str, i: usize, id: u64, image_id: u64) -> Error {
+    Error::InvalidInput(format!(
+        "{context}annotation {i} (id {id}, image_id {image_id}) has a NaN in its box. \
+         {NAN_BOX_WHY}"
+    ))
+}
+
+pub(crate) const NAN_BOX_WHY: &str = "A box holding NaN has no defined overlap with any \
+     other, and can score as a perfect match. Filter or repair these detections before \
+     evaluating.";
+
+/// [`COCO::check_scores`] over `anns`: every one has a score, and no score
+/// or box holds NaN.
 pub(crate) fn check_scores(anns: &[Annotation]) -> crate::error::Result<()> {
     // Every `evaluate()` runs this over the whole results set, which at
     // validation scale is a walk over a million records: in parallel past
     // the shared threshold, still naming the first offender.
-    let unrankable = |ann: &Annotation| ann.score.is_none_or(f64::is_nan);
+    let unrankable = |ann: &Annotation| {
+        ann.score.is_none_or(f64::is_nan) || ann.bbox.as_ref().is_some_and(is_nan_box)
+    };
     let first = if worth_parallel(anns.len()) {
         anns.par_iter().fork_safe().position_first(unrankable)
     } else {
@@ -364,7 +385,10 @@ pub(crate) fn check_scores(anns: &[Annotation]) -> crate::error::Result<()> {
              file, reads as none.",
             anns[i].id, anns[i].image_id
         ))),
-        Some(i) => Err(nan_score_error("", i, anns[i].id, anns[i].image_id)),
+        Some(i) if anns[i].score.is_some_and(f64::is_nan) => {
+            Err(nan_score_error("", i, anns[i].id, anns[i].image_id))
+        }
+        Some(i) => Err(nan_box_error("", i, anns[i].id, anns[i].image_id)),
         None => Ok(()),
     }
 }
@@ -410,7 +434,7 @@ fn check_results_against<'a>(
             }
         };
         let firsts = [
-            ann.score.is_some_and(f64::is_nan).then_some(i),
+            (ann.score.is_some_and(f64::is_nan) || ann.bbox.is_some_and(is_nan_box)).then_some(i),
             img.is_none().then_some(i),
             (has_cats && !has_cat(ann.category_id)).then_some(i),
         ];
@@ -447,7 +471,10 @@ fn check_results_against<'a>(
     };
     if let Some(i) = first_nan {
         let ann = at(i);
-        return Err(nan_score_error("load_res(): ", i, ann.id, ann.image_id));
+        if ann.score.is_some_and(f64::is_nan) {
+            return Err(nan_score_error("load_res(): ", i, ann.id, ann.image_id));
+        }
+        return Err(nan_box_error("load_res(): ", i, ann.id, ann.image_id));
     }
     let mut warnings = Vec::new();
     if 2 * m > n {
@@ -1346,7 +1373,9 @@ impl COCO {
         }
     }
 
-    /// Check that every annotation has a score, and that none is NaN.
+    /// Check that every annotation has a score, and that no score or box
+    /// holds NaN. A NaN box has no defined overlap with any other, and
+    /// [`load_res`](Self::load_res) refuses one as it refuses a NaN score.
     ///
     /// Scores order the detection ranking. [`load_res`](Self::load_res)
     /// refuses a NaN one, which makes that order undefined, so AP becomes a

@@ -1010,7 +1010,8 @@ fn save_refuses_a_number_json_cannot_hold() {
     let path = dir.path().join("saved.json");
     let cases = [
         (
-            ObjectColumns::new(vec![1]).boxes(vec![[0.0, 0.0, f64::NAN, 5.0]], BoxFormat::Xyxy),
+            ObjectColumns::new(vec![1])
+                .boxes(vec![[0.0, 0.0, f64::INFINITY, 5.0]], BoxFormat::Xyxy),
             "boxes",
         ),
         (

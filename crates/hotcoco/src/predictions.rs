@@ -18,7 +18,7 @@ use std::str::FromStr;
 
 use std::sync::Arc;
 
-use crate::coco::{COCO, DetectionColumns, DetectionSource, GtSource, NAN_SCORE_WHY};
+use crate::coco::{COCO, DetectionColumns, DetectionSource, GtSource, NAN_BOX_WHY, NAN_SCORE_WHY};
 use crate::error::{Error, Result};
 use crate::params::IouType;
 use crate::types::Annotation;
@@ -168,8 +168,8 @@ impl Predictions {
     ///
     /// # Errors
     ///
-    /// `Error::InvalidInput` for columns of different lengths, or a NaN
-    /// score.
+    /// `Error::InvalidInput` for columns of different lengths, a NaN score,
+    /// or a box that holds NaN.
     pub fn from_boxes(mut dets: BoxDetections, format: BoxFormat) -> Result<Self> {
         let n = dets.image_ids.len();
         for (name, len) in [
@@ -187,6 +187,12 @@ impl Predictions {
         if let Some(i) = dets.scores.iter().position(|s| s.is_nan()) {
             return Err(Error::InvalidInput(format!(
                 "detection {i} (image_id {}) has a NaN score. {NAN_SCORE_WHY}",
+                dets.image_ids[i]
+            )));
+        }
+        if let Some(i) = dets.boxes.iter().position(crate::coco::is_nan_box) {
+            return Err(Error::InvalidInput(format!(
+                "detection {i} (image_id {}) has a NaN in its box. {NAN_BOX_WHY}",
                 dets.image_ids[i]
             )));
         }

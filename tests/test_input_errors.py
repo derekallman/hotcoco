@@ -381,7 +381,8 @@ DT_CASES = [
     ("bbox of 3", "bbox", [10, 10, 20], "reject", {}),
     ("bbox holding a str", "bbox", ["a", 10, 20, 20], "reject", {}),
     ("bbox holding a bool", "bbox", [True, 10, 20, 20], "reject", {}),
-    ("bbox holding NaN", "bbox", [10, 10, math.nan, 20], None, {"json": NAN_TOKEN}),
+    ("bbox holding NaN", "bbox", [10, 10, math.nan, 20], "reject", {"json": NAN_TOKEN}),
+    ("bbox x NaN", "bbox", [math.nan, 10, 20, 20], "reject", {"json": NAN_TOKEN}),
 ]
 
 

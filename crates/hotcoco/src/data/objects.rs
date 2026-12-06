@@ -48,7 +48,9 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use super::masks::{FileMasks, Masks};
-use crate::coco::{DetectionSource, NAN_SCORE_WHY, nan_score_error};
+use crate::coco::{
+    DetectionSource, NAN_BOX_WHY, NAN_SCORE_WHY, is_nan_box, nan_box_error, nan_score_error,
+};
 use crate::error::{Error, Result};
 use crate::params::IouType;
 use crate::predictions::{self as engine, BoxDetections, BoxFormat};
@@ -792,6 +794,18 @@ impl Columns {
                     "detection {i}{on} has a NaN score. {NAN_SCORE_WHY}"
                 )));
             }
+        }
+        if role == Role::Predictions
+            && let Some((boxes, _)) = &boxes
+            && let Some(i) = boxes.iter().position(is_nan_box)
+        {
+            let on = image_ids
+                .as_ref()
+                .map(|ids| format!(" (image_id {})", ids[i]))
+                .unwrap_or_default();
+            return Err(Error::InvalidInput(format!(
+                "detection {i}{on} has a NaN in its box. {NAN_BOX_WHY}"
+            )));
         }
         let boxes = boxes.map(|(mut boxes, format)| {
             if format != BoxFormat::Xywh {
@@ -1724,7 +1738,8 @@ impl Predictions {
     /// # Errors
     ///
     /// `Error::InvalidInput` when a column's length is not `labels`', naming
-    /// the column and both lengths, and for a NaN score.
+    /// the column and both lengths, and for a NaN score or a box that holds
+    /// NaN.
     pub fn from_columns(columns: ObjectColumns) -> Result<Self> {
         Columns::from_columns(columns, Role::Predictions).map(|columns| Predictions {
             columns,
@@ -1743,8 +1758,8 @@ impl Predictions {
     ///
     /// # Errors
     ///
-    /// `Error::InvalidInput` for a NaN score, for a score on some records
-    /// only, and for a polygon or box on an image whose `height * width`
+    /// `Error::InvalidInput` for a NaN score or a box that holds NaN, for a
+    /// score on some records only, and for a polygon or box on an image whose `height * width`
     /// exceeds `u32::MAX`.
     pub fn from_records(
         records: Vec<Annotation>,
@@ -1781,6 +1796,13 @@ impl Predictions {
             if let Some(i) = scores.values.iter().position(|s| s.is_nan()) {
                 return Err(nan_score_error("", i, id(i), image_id(i)));
             }
+        }
+        if let Some(boxes) = &columns.boxes
+            && let Some(i) = boxes.values.iter().position(is_nan_box)
+        {
+            let id = columns.ids.as_ref().map_or(0, |ids| ids[i]);
+            let image_id = columns.image_ids.as_ref().map_or(0, |ids| ids[i]);
+            return Err(nan_box_error("", i, id, image_id));
         }
         Ok(Predictions { columns, warnings })
     }

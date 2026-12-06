@@ -240,7 +240,7 @@ pred.filter(lambda p: p.scores > 0.5).top_k(100)
 
 Loading needs no ground truth. Scores are optional when predictions are made
 or loaded, on every record or on none: a NaN score, or a score on some records
-only, raises `ValueError`. [`DetectionEval`](detection.md) ranks predictions by
+only, raises `ValueError`, as does a prediction box that holds NaN. [`DetectionEval`](detection.md) ranks predictions by
 score and raises `ValueError` for predictions without them. Beside a
 `Dataset`, an evaluator pairs each prediction with its image by `image_ids`.
 

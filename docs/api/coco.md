@@ -449,7 +449,7 @@ type:
     floats; its `loadRes` of a `float32` array keeps the `float32` product instead
     (see [Known differences](../getting-started/migration.md#known-differences)).
     An `image_id` or `category_id` that is NaN, negative, or not a whole number
-    raises `ValueError`; so does a NaN score.
+    raises `ValueError`; so does a NaN score or a NaN in a box.
     Matches pycocotools `loadNumpyAnnotations` convention:
     ```python
     arr = np.array([[42, 10, 20, 100, 80, 0.95, 1]], dtype=np.float64)
