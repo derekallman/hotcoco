@@ -1109,8 +1109,8 @@ Export the dataset to YOLO label format.
     | `output_dir` | `str` | Directory to write label files and `data.yaml`. Created if it doesn't exist. |
 
     Writes one `<stem>.txt` per image (normalized `class_idx cx cy w h` lines) and a
-    `data.yaml` with `nc` and `names` (names containing commas are quoted). Returns
-    a stats dict:
+    `data.yaml` with `nc` and `names`. A name that holds YAML punctuation, or that YAML
+    reads as something other than text (`no`, `1`), is quoted. Returns a stats dict:
 
     | Key | Type | Description |
     |-----|------|-------------|
@@ -1165,7 +1165,7 @@ Load a YOLO label directory as a COCO dataset. Class method.
     ```
 
     `data.yaml` `names` is accepted in all three common forms — the flow list
-    (`names: [a, b]`), the block list, and the Ultralytics index-keyed dict
+    (`names: [a, b]`), the block list, indented or not, and the Ultralytics index-keyed dict
     (`names:\n  0: person`).
 
     Raises `ValueError` for an image whose dimensions cannot be determined,
