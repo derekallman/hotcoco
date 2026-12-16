@@ -13,6 +13,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+## [1.6.2] - 2026-12-16
+
+### Fixed
+
+- **The wheels build with `serde_json` 1.0.157.** It clears RUSTSEC-2026-0649, 0650,
+  and 0659, among them a stack overflow when parsing deeply nested JSON.
 - **`from_yolo` reads a `names:` list that is not indented.** This is how PyYAML
   writes one, so a `data.yaml` written from Python failed with "`names:` has no entries".
 - **`to_yolo` quotes a category name that YAML reads as something other than text.** A
