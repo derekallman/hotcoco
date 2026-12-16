@@ -1617,6 +1617,61 @@ fn yolo_block_list_names_parse() {
     assert_eq!(ds.categories[0].name, "person");
 }
 
+/// PyYAML's `dump` puts a list at its key's own indent, so this is how a
+/// `data.yaml` written from Python looks. The list ends at the next key, or at
+/// a document marker, which starts with a dash too.
+#[test]
+fn yolo_unindented_block_list_names_parse() {
+    for rest in ["nc: 2\n", "---\n", ""] {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(
+            dir.path().join("data.yaml"),
+            format!("names:\n- person\n- 'no'\n{rest}"),
+        )
+        .expect("write data.yaml");
+
+        let ds = yolo_to_coco(dir.path(), &HashMap::new()).expect("yolo_to_coco");
+        let names: Vec<&str> = ds.categories.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(names, ["person", "no"], "followed by {rest:?}");
+    }
+}
+
+/// Written bare, these names reach a YAML reader as a boolean, a null, a
+/// number, or a date. Ours reads every scalar as text, so the file itself is
+/// checked as well as the round trip.
+#[test]
+fn yolo_names_yaml_would_retype_are_quoted() {
+    let names = [
+        "no",
+        "Yes",
+        "null",
+        "1",
+        "1.5",
+        ".inf",
+        "~",
+        "2024-01-01",
+        "nose",
+    ];
+    let dataset = one_image_dataset("img.jpg", &names, &[]);
+    let dir = tempfile::tempdir().expect("tempdir");
+    coco_to_yolo(&dataset, dir.path()).expect("coco_to_yolo");
+
+    let yaml = std::fs::read_to_string(dir.path().join("data.yaml")).expect("data.yaml");
+    assert!(
+        yaml.contains("names: ['no', 'Yes', 'null', '1', '1.5', '.inf', '~', '2024-01-01', nose]"),
+        "yaml was: {yaml}"
+    );
+
+    let dims: HashMap<String, (u32, u32)> = [("img".to_string(), (100u32, 100u32))].into();
+    let recovered = yolo_to_coco(dir.path(), &dims).expect("re-import of our own export");
+    let back: Vec<&str> = recovered
+        .categories
+        .iter()
+        .map(|c| c.name.as_str())
+        .collect();
+    assert_eq!(back, names);
+}
+
 /// Gaps or duplicates in the mapping indices would silently shift class ids.
 #[test]
 fn yolo_block_mapping_with_gap_is_an_error() {

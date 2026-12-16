@@ -13,6 +13,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- **`from_yolo` reads a `names:` list that is not indented.** This is how PyYAML
+  writes one, so a `data.yaml` written from Python failed with "`names:` has no entries".
+- **`to_yolo` quotes a category name that YAML reads as something other than text.** A
+  class called `no` came out of PyYAML as `False`, `1` as a number, and `null` as `None`.
+
 ## [1.6.1] - 2026-12-06
 
 ### Changed

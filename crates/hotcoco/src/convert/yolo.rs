@@ -30,7 +30,8 @@ pub struct YoloStats {
 /// Each label line has the format `class_idx cx cy w h` where all coordinates are
 /// normalized to `[0, 1]` by the image dimensions. Categories are sorted by COCO ID
 /// and assigned 0-indexed YOLO class IDs in that order. Category names that would
-/// break the YAML flow list (commas, quotes, `#`, ...) are single-quoted.
+/// break the YAML flow list (commas, quotes, `#`, ...), or that YAML reads as
+/// something other than text (`no`, `1`, `null`), are single-quoted.
 ///
 /// # Skipping rules
 ///
@@ -280,12 +281,19 @@ pub fn yolo_to_coco(
 }
 
 /// Quote a category name for the `names:` flow list when writing it bare would
-/// change the YAML structure — the flow-list mirror of `oid.rs`'s `csv_field`.
-/// A comma written bare would split the name and shift every later class index.
+/// change the YAML structure — the flow-list mirror of `oid.rs`'s `csv_field` —
+/// or its type. A comma written bare would split the name and shift every later
+/// class index; a class called `no` would reach PyYAML's readers as `False`.
 fn yaml_scalar(name: &str) -> Cow<'_, str> {
+    // The words YAML 1.1, which PyYAML follows, reads as a boolean or a null.
+    const NOT_TEXT: [&str; 7] = ["yes", "no", "true", "false", "on", "off", "null"];
+
     let needs_quoting = name.is_empty()
         || name != name.trim()
-        || name.starts_with('-')
+        // How a number, a date, `.inf`, `~`, `=`, and `<<` start. Quoting a
+        // name like `3d printer` with them costs nothing.
+        || name.starts_with(|c: char| c.is_ascii_digit() || "+-.~=<".contains(c))
+        || NOT_TEXT.iter().any(|word| name.eq_ignore_ascii_case(word))
         || name.contains([
             ',', ':', '#', '[', ']', '{', '}', '\'', '"', '\n', '&', '*', '?', '|', '>', '!', '%',
             '@', '`',
@@ -361,7 +369,7 @@ fn split_yaml_flow(inner: &str) -> Vec<String> {
 ///   0: person                   # block mapping (Ultralytics default)
 ///   1: bicycle
 /// names:
-///   - person                    # block list
+///   - person                    # block list, indented or not
 ///   - bicycle
 /// ```
 fn parse_data_yaml(yaml_path: &Path, content: &str) -> Result<Vec<String>, ConvertError> {
@@ -421,7 +429,10 @@ fn parse_block_names(
             continue;
         }
         let indent = raw.len() - raw.trim_start().len();
-        if indent <= names_indent {
+        // A list may sit at its key's own indent, which is where PyYAML's
+        // `dump` writes it. The space keeps a `---` marker out.
+        let is_item = trimmed == "-" || trimmed.starts_with("- ");
+        if indent < names_indent || (indent == names_indent && !is_item) {
             break; // next top-level key
         }
         if let Some(item) = trimmed.strip_prefix('-') {
