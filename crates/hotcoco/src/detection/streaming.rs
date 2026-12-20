@@ -463,7 +463,15 @@ impl StreamingEval {
                                 ignore.row_mut(t)[d] = block.ignore(d, t..t + 1) != 0;
                             }
                         }
-                        writer.push_area(live.num_gt(cell), &matched, &ignore);
+                        // Every detection is read from the matrices.
+                        let nd = scores.len();
+                        writer.push_area(
+                            live.num_gt(cell),
+                            0..nd,
+                            &vec![false; nd],
+                            &matched,
+                            &ignore,
+                        );
                     }
                 }
             },
