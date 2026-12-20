@@ -4,12 +4,14 @@
 
 Five libraries evaluate COCO-format detections from Python; three of them are
 Rust engines. Versions: pycocotools 2.0.11, faster-coco-eval 1.8.0,
-ultrafast-pycocotools 0.1.14, vernier 0.6.0, hotcoco `main` (1.5 development).
+ultrafast-pycocotools 0.1.14, vernier 0.6.0, hotcoco `main` (1.5 development). The
+arm64 segm entries were measured again on 2026-12-20, with ultrafast-pycocotools 0.1.20
+and vernier 0.6.2.
 
 | Feature | pycocotools | faster-coco-eval | ultrafast-pycocotools | vernier | hotcoco |
 |---------|-------------|------------------|-----------------------|---------|---------|
 | **Installation** | Prebuilt wheels | Prebuilt wheels | Prebuilt wheels | Prebuilt wheels | Prebuilt wheels — `pip install` just works |
-| **Metric parity** | Reference | Exact | `precision`/`recall`/`scores` bit-identical on x86-64; segm differs on arm64 (see [Segmentation](#segmentation)) | Bit-identical in `parity_mode="strict"` on x86-64; segm differs on arm64 | `precision`/`recall`/`scores` bit-identical on x86-64 and arm64; summary metrics bit-identical (measured on arm64) |
+| **Metric parity** | Reference | Exact | `precision`/`recall`/`scores` bit-identical on x86-64; segm precision bit-identical on arm64 in 0.1.20 (see [Segmentation](#segmentation)) | Bit-identical in `parity_mode="strict"` on x86-64; segm differs on arm64 | `precision`/`recall`/`scores` bit-identical on x86-64 and arm64; summary metrics bit-identical (measured on arm64) |
 | **LVIS evaluation** | No | Yes — via `lvis_style=True` flag | Yes — via `lvis_style=True` flag | Yes — federated AP | Yes — 13 metrics, `LVISeval` class, `init_as_lvis()` |
 | **Open Images, oriented boxes** | No | No | No | No | Yes — Challenge protocol with group-of; OBB IoU |
 | **Panoptic, semantic** | No | No | No | Yes — PQ, mIoU | PQ/SQ/RQ matching panopticapi ([parity](#panoptic)), from PNG files or from masks with no PNG files; mIoU/fwIoU/mAcc/aAcc matching mmsegmentation ([parity](#semantic)), from arrays or PNG label maps |
@@ -130,7 +132,7 @@ ultrafast-pycocotools leads six of the eight timings and vernier the other two.
 hotcoco is behind most on bbox, at about 1.6× ultrafast-pycocotools' time, and uses
 the least memory on the 44k row. The hotcoco column is the pycocotools-compatible
 API; `hotcoco.Dataset` and `hotcoco.Predictions` take the same time on bbox and
-keypoints and up to 1.3× as long on segm, with 5–22% more memory. Reproduce with `just bench-model`.
+keypoints and up to 1.3× as long on segm, with 4–22% more memory. Reproduce with `just bench-model`.
 
 ### Results (boxes passed as arrays)
 
@@ -266,11 +268,11 @@ rasterization, where the reference's C compiler contracts `s*t+ys` into a single
 fused multiply-add on arm64 but not on x86-64, whose PyPI wheels target a baseline
 without the instruction. hotcoco mirrors that choice per architecture, so the
 comparison is exact on either kind of machine. Masks can differ by a boundary pixel
-between the two architectures — as pycocotools' own do. The other two Rust
-evaluators do not mirror the contraction: on Apple Silicon, ultrafast-pycocotools
-0.1.11 and vernier 0.5.4 differ from the arm64 pycocotools wheel in 283 cells of the
-segm precision tensor on these detections, by up to 0.72 per cell and 1e-5 in AP
-(measured 2026-09-25); on x86-64 all three agree.
+between the two architectures — as pycocotools' own do. On Apple Silicon,
+ultrafast-pycocotools 0.1.20 also matches the arm64 pycocotools wheel in every cell of
+the segm precision tensor on these detections, where 0.1.11 differed in 283. vernier
+0.6.2 still differs there, by 1e-5 in AP (both measured 2026-12-20). On x86-64, all
+three agreed when last compared (2026-09-25).
 
 ### Keypoints
 
