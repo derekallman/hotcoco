@@ -992,22 +992,18 @@ pub fn fr_poly(xy: &[f64], h: u32, w: u32) -> crate::error::Result<Rle> {
     Ok(POLY_SCRATCH.with(|s| fr_poly_impl(&mut s.borrow_mut(), xy, h, w, hw)))
 }
 
-/// Reusable buffers for [`fr_poly`]'s three rasterization stages.
+/// Reusable buffers for [`fr_poly`].
 ///
 /// Every field is scratch — cleared on entry, meaningless after return. Only
 /// the `counts` vector of the produced [`Rle`] is allocated per call, because
 /// it is the value handed back. Rasterizing a val2017 segm run makes ~10⁵
-/// `fr_poly` calls from rayon workers, and the five buffers below were five
-/// mallocs each against one process-wide allocator lock; per-thread reuse
-/// leaves each buffer sized for the largest polygon its thread has seen
-/// (kilobytes) and takes the rasterizer off the lock entirely.
+/// `fr_poly` calls from rayon workers, and a malloc per buffer per call put
+/// them all on one process-wide allocator lock; per-thread reuse leaves each
+/// buffer sized for the largest polygon its thread has seen (kilobytes).
 #[derive(Default)]
 struct PolyScratch {
-    x_int: Vec<i32>,
-    y_int: Vec<i32>,
-    u: Vec<i32>,
-    v: Vec<i32>,
-    a: Vec<u32>,
+    vertices: Vec<(i32, i32)>,
+    crossings: Vec<u32>,
 }
 
 thread_local! {
@@ -1025,129 +1021,74 @@ fn fr_poly_impl(scratch: &mut PolyScratch, xy: &[f64], h: u32, w: u32, hw: u32) 
         };
     }
 
-    // Stage 1: upsample the vertices by `SCALE` and walk each edge.
-    //
     // Untrusted coordinates like ±1e9 would overflow the i32 edge subtractions
-    // in the walk (a debug panic), so vertices are clamped to ±2²² pixels — far
-    // beyond any real annotation, and the bound that keeps every edge length
-    // inside i32. pycocotools' `(int)` cast is undefined behavior past i32
-    // anyway. Float-to-int casts saturate and NaN casts to 0, so no coordinate
-    // value can panic here. The clamp is the only place a vertex moves: the walk
-    // bounds its own length by the image (see `walk_edge`), not by bending
-    // edges, so every polygon inside the ceiling rasterizes like the reference.
+    // in `edge_crossings` (a debug panic), so vertices are clamped to ±2²²
+    // pixels — far beyond any real annotation, and the bound that keeps every
+    // edge length inside i32. pycocotools' `(int)` cast is undefined behavior
+    // past i32 anyway. Float-to-int casts saturate and NaN casts to 0, so no
+    // coordinate value can panic here. The clamp is the only place a vertex
+    // moves, so every polygon inside the ceiling rasterizes like the reference.
     const MAX_ABS_UPSAMPLED: f64 = SCALE * (1u32 << 22) as f64;
-    let x_int = &mut scratch.x_int;
-    let y_int = &mut scratch.y_int;
-    x_int.clear();
-    y_int.clear();
-    for j in 0..k {
-        let up = |c: f64| (SCALE * c + 0.5).clamp(-MAX_ABS_UPSAMPLED, MAX_ABS_UPSAMPLED) as i32;
-        x_int.push(up(xy[j * 2]));
-        y_int.push(up(xy[j * 2 + 1]));
-    }
+    let up = |c: f64| (SCALE * c + 0.5).clamp(-MAX_ABS_UPSAMPLED, MAX_ABS_UPSAMPLED) as i32;
+    let vertices = &mut scratch.vertices;
+    vertices.clear();
+    vertices.extend(xy.chunks_exact(2).map(|p| (up(p[0]), up(p[1]))));
     // Close the polygon by repeating the first vertex
-    x_int.push(x_int[0]);
-    y_int.push(y_int[0]);
+    vertices.push(vertices[0]);
 
-    let u = &mut scratch.u;
-    let v = &mut scratch.v;
-    u.clear();
-    v.clear();
-    let bands = Bands::new(h, w);
-    for j in 0..k {
-        walk_edge(
-            (x_int[j], y_int[j]),
-            (x_int[j + 1], y_int[j + 1]),
-            &bands,
-            u,
-            v,
-        );
+    let crossings = &mut scratch.crossings;
+    crossings.clear();
+    for edge in vertices.windows(2) {
+        edge_crossings(edge[0], edge[1], h, w, crossings);
     }
-
-    boundary_to_rle(u, v, &mut scratch.a, h, w, hw)
+    crossings_to_rle(crossings, h, w, hw)
 }
 
 /// `rleFrPoly`'s upsampling factor.
 const SCALE: f64 = 5.0;
 
-/// The upsampled coordinate ranges outside which a boundary point cannot change
-/// [`boundary_to_rle`]'s output, inclusive.
+/// Where one edge crosses from a pixel column into the next, appended to `out`
+/// as column-major pixel indices.
 ///
-/// Stage 2 emits a crossing for consecutive points `(u₀, v₀) → (u₁, v₁)` with
-/// `u₀ ≠ u₁` only when the crossed boundary `min(u₀, u₁)` (or `u₁ − 1` when
-/// rising) is `5·xd + 2` for a column `xd` in `0..w` — so only in
-/// `[2, 5w − 3]`. A point outside `[−5, 5w + 5]` is more than two steps past
-/// that range, and consecutive points are at most two apart in `u` (one along
-/// an edge, one more where `(int)(x + 0.5)` truncates a negative vertex toward
-/// zero), so no pair touching it crosses, and dropping a run of such points
-/// joins two points that cross nothing either. `v` never gates a crossing — it
-/// only places it, clamped to row `0` at or below `v = 2` and to row `h` at or above
-/// `v = 5h + 2` — so points beyond `[−5, 5h + 5]` matter only through their
-/// `u`: one point per distinct `u` reproduces every crossing they make.
-struct Bands {
-    u: (i64, i64),
-    v: (i64, i64),
-}
-
-impl Bands {
-    fn new(h: u32, w: u32) -> Self {
-        let band = |extent: u32| (-(SCALE as i64), SCALE as i64 * (i64::from(extent) + 1));
-        Bands {
-            u: band(w),
-            v: band(h),
-        }
-    }
-}
-
-/// The first `t` in `lo..hi` for which `pred` holds, or `hi` if none does.
-/// `pred` must be monotone over the range: false, then true.
-fn first_true(mut lo: i32, mut hi: i32, pred: impl Fn(i32) -> bool) -> i32 {
-    while lo < hi {
-        let mid = lo + (hi - lo) / 2;
-        if pred(mid) {
-            hi = mid;
-        } else {
-            lo = mid + 1;
-        }
-    }
-    lo
-}
-
-/// Stage 1 for one edge: append its upsampled boundary points to `u`/`v`,
-/// minus the points [`Bands`] proves cannot change the mask.
+/// `rleFrPoly` traces every point of the 5×-upsampled edge, then keeps the
+/// steps between `u = 5c + 2` and `u = 5c + 3` for a column `c` of the image,
+/// in either direction, each at the smaller `v` of its two points. Those steps
+/// are about one point in five on a flat edge and fewer on a steep one. This
+/// goes to each directly: `u` is monotone along an edge, so every column
+/// between its ends is crossed exactly once, at a step that can be computed.
+/// The cost is bounded by the image's width, however long the edge.
 ///
-/// The points are maskApi.c's — `t` steps along the longer axis and the other
-/// coordinate is interpolated with [`interp`] — and so are their values; only
-/// which of them are materialized differs. A vertex at `x = 10⁶` on a 640 px
-/// image is a five-million-point edge in maskApi.c and a few thousand here.
-/// Both coordinates are monotone in `t` along one edge (a rounded linear
-/// function), which is what lets the band edges and the `u`-steps be found by
-/// bisection instead of by walking.
-fn walk_edge(
-    start: (i32, i32),
-    end: (i32, i32),
-    bands: &Bands,
-    u: &mut Vec<i32>,
-    v: &mut Vec<i32>,
-) {
-    let ((mut xs, mut ys), (mut xe, mut ye)) = (start, end);
-    let dx = (xe - xs).unsigned_abs() as i32;
-    let dy = (ys - ye).unsigned_abs() as i32;
-    // If the edge runs "backwards" (right-to-left or bottom-to-top), flip the
-    // direction so `t` always steps forward, then reverse the traversal order.
-    let flip = (dx >= dy && xs > xe) || (dx < dy && ys > ye);
-    if flip {
-        std::mem::swap(&mut xs, &mut xe);
-        std::mem::swap(&mut ys, &mut ye);
-    }
+/// Nothing is lost between edges. The trace's last point of one edge and first
+/// point of the next are the same vertex, except that `(int)(x + 0.5)` moves a
+/// negative coordinate by one, and no column is crossed at a negative `u`.
+/// The order of the crossings does not matter either, since they are sorted.
+fn edge_crossings(start: (i32, i32), end: (i32, i32), h: u32, w: u32, out: &mut Vec<u32>) {
+    let dx = (end.0 - start.0).abs();
+    let dy = (end.1 - start.1).abs();
+    // The trace steps along the longer axis, upward: maskApi.c swaps the ends
+    // of an edge that runs the other way.
     let x_major = dx >= dy;
-    let len = if x_major { dx } else { dy };
-    // Slope of the minor axis per step along the major axis
-    let s: f64 = match (x_major, len) {
-        (_, 0) => 0.0,
-        (true, _) => (ye - ys) as f64 / dx as f64,
-        (false, _) => (xe - xs) as f64 / dy as f64,
+    let swap = if x_major {
+        start.0 > end.0
+    } else {
+        start.1 > end.1
     };
+    let ((xs, ys), (xe, ye)) = if swap { (end, start) } else { (start, end) };
+
+    // The columns `c` in the image with `5c + 2` and `5c + 3` both on the edge.
+    let (u_lo, u_hi) = (i64::from(xs.min(xe)), i64::from(xs.max(xe)));
+    let first = (u_lo + 2).div_euclid(5).max(0);
+    let last = (u_hi - 3).div_euclid(5).min(i64::from(w) - 1);
+    if first > last {
+        return;
+    }
+    // Row of the boundary below upsampled `v`: `ceil((v + 0.5) / 5 - 0.5)`,
+    // clamped to the image. Both bounds fit i32: a vertex is within ±5 · 2²².
+    let mut push = |c: i64, v: i32| {
+        let row = (i64::from(v) + 2).div_euclid(5).clamp(0, i64::from(h));
+        out.push(c as u32 * h + row as u32);
+    };
+
     // `interp`, not a bare `base + s * t`, reproduces the reference's
     // arithmetic *per architecture*. maskApi.c writes `(int)(ys+s*t+.5)`;
     // whether the compiler fuses `s*t+ys` into one FMA (one rounding) or
@@ -1160,135 +1101,66 @@ fn walk_edge(
     // this after passing on an arm64 Mac). This path builds every segm GT
     // mask, so mirroring the platform is what keeps segmentation parity exact
     // wherever hotcoco and pycocotools are compared on the same machine.
-    let at = |t: i32| -> (i32, i32) {
-        if x_major {
-            (t + xs, (interp(s, t as f64, ys as f64) + 0.5) as i32)
-        } else {
-            ((interp(s, t as f64, xs as f64) + 0.5) as i32, t + ys)
+    if x_major {
+        // `u = xs + t`, so the step is known. `v` is monotone: its smaller
+        // point is the step's near end when it rises and the far end when not.
+        let s = f64::from(ye - ys) / f64::from(dx);
+        let far = i64::from(ye < ys);
+        for c in first..=last {
+            let t = 5 * c + 2 - i64::from(xs) + far;
+            push(c, (interp(s, t as f64, f64::from(ys)) + 0.5) as i32);
         }
-    };
-
-    // The `t` range whose `u` lies in the band, as a half-open `[lo, hi)`.
-    // `key` turns a falling `u` into a rising one so one bisection serves both.
-    let (u0, u1) = (at(0).0, at(len).0);
-    let key = |t: i32| -> i64 {
-        let ut = i64::from(at(t).0);
-        if u1 >= u0 { ut } else { -ut }
-    };
-    let (band_lo, band_hi) = if u1 >= u0 {
-        bands.u
     } else {
-        (-bands.u.1, -bands.u.0)
-    };
-    let lo = first_true(0, len + 1, |t| key(t) >= band_lo);
-    let hi = first_true(lo, len + 1, |t| key(t) > band_hi);
-
-    // Inside `[v_in_lo, v_in_hi)` every point is kept; outside it, one point
-    // per distinct `u`. An x-major edge keeps everything: `u = t + xs` is
-    // already one point per `u`. A y-major edge has `v = t + ys`, so the
-    // range is where `v` lies in its band.
-    let (v_in_lo, v_in_hi) = if x_major {
-        (lo, hi)
-    } else {
-        let clip = |t: i64| t.clamp(i64::from(lo), i64::from(hi)) as i32;
-        (
-            clip(bands.v.0 - i64::from(ys)),
-            clip(bands.v.1 - i64::from(ys) + 1),
-        )
-    };
-    let first = u.len();
-    let mut t = lo;
-    while t < hi {
-        let (ut, vt) = at(t);
-        u.push(ut);
-        v.push(vt);
-        t = if (v_in_lo..v_in_hi).contains(&t) {
-            t + 1
-        } else {
-            let run_end = if t < v_in_lo { v_in_lo } else { hi };
-            first_true(t + 1, run_end, |t2| at(t2).0 != ut)
-        };
-    }
-    if flip {
-        u[first..].reverse();
-        v[first..].reverse();
+        // `v = ys + t`, so the smaller `v` is the near end of the step `t` to
+        // `t + 1` that crosses. Solve for it, then settle the rounding with
+        // the trace's own arithmetic.
+        let s = f64::from(xe - xs) / f64::from(dy);
+        let u = |t: i32| (interp(s, f64::from(t), f64::from(xs)) + 0.5) as i32;
+        let rising = xe > xs;
+        for c in first..=last {
+            let left = (5 * c + 2) as i32;
+            // Whether the trace has yet to cross at `t`.
+            let before = |t: i32| (u(t) <= left) == rising;
+            let guess = (f64::from(left) + 0.5 - f64::from(xs)) / s;
+            let mut t = (guess as i32).clamp(0, dy - 1);
+            while t > 0 && !before(t) {
+                t -= 1;
+            }
+            while t < dy - 1 && before(t + 1) {
+                t += 1;
+            }
+            push(c, ys + t);
+        }
     }
 }
 
-/// Stages 2 and 3 of `rleFrPoly`: turn the upsampled boundary `u`/`v` into the
-/// RLE of the polygon's interior. `a` is scratch.
-fn boundary_to_rle(u: &[i32], v: &[i32], a: &mut Vec<u32>, h: u32, w: u32, hw: u32) -> Rle {
-    let h_s = h as i64;
-    let w_s = w as i64;
-
-    // Stage 2: Detect column transitions (x-boundary crossings) in the upsampled
-    // boundary, downsample back to original resolution, and convert directly to
-    // column-major flat indices (skipping intermediate bx/by storage).
-    let m = u.len();
-    a.clear();
-    a.reserve(m);
-
-    for j in 1..m {
-        // Only process points where the x-coordinate changed (column crossing)
-        if u[j] != u[j - 1] {
-            // Determine which column boundary was crossed and downsample
-            let xd_raw = if u[j] < u[j - 1] { u[j] } else { u[j] - 1 };
-            let xd: f64 = (xd_raw as f64 + 0.5) / SCALE - 0.5;
-            // Skip if this doesn't land on an integer column boundary within image bounds
-            if xd != xd.floor() || xd < 0.0 || xd > (w_s - 1) as f64 {
-                continue;
-            }
-            // Downsample the y-coordinate and clamp to image bounds
-            let yd_raw = if v[j] < v[j - 1] { v[j] } else { v[j - 1] };
-            let mut yd: f64 = (yd_raw as f64 + 0.5) / SCALE - 0.5;
-            if yd < 0.0 {
-                yd = 0.0;
-            } else if yd > h_s as f64 {
-                yd = h_s as f64;
-            }
-            yd = yd.ceil();
-            // Convert (column, row) directly to column-major flat index
-            a.push((xd as u32) * h + (yd as u32));
-        }
-    }
-
-    // Stage 3: Sort flat indices, compute successive differences to get run lengths,
-    // then merge any zero-length runs (which arise when two boundary points land on
-    // the same pixel).
+/// The RLE whose runs change at `crossings`, column-major pixel indices in any
+/// order. The buffer is left holding scratch values.
+fn crossings_to_rle(crossings: &mut Vec<u32>, h: u32, w: u32, hw: u32) -> Rle {
     // Sentinel: total pixel count marks the end of the mask
-    a.push(hw);
-    a.sort_unstable();
+    crossings.push(hw);
+    crossings.sort_unstable();
 
-    // Convert sorted positions to run lengths via successive differences
-    let mut prev: u32 = 0;
-    for val in a.iter_mut() {
-        let t = *val;
-        *val = t - prev;
-        prev = t;
-    }
-
-    // Merge zero-length runs (two boundary points at the same position cancel out)
-    let mut counts: Vec<u32> = Vec::with_capacity(a.len());
-    let mut i = 0;
-    if !a.is_empty() {
-        counts.push(a[0]);
-        i = 1;
-    }
-    while i < a.len() {
-        if a[i] > 0 {
-            counts.push(a[i]);
-            i += 1;
-        } else {
-            i += 1; // skip zero
-            if i < a.len() {
-                if let Some(last) = counts.last_mut() {
-                    *last += a[i];
-                }
-                i += 1;
+    // Runs are the successive differences. Two crossings at one pixel cancel,
+    // so a zero-length run joins its neighbors; a leading one stays, since an
+    // RLE starts with background.
+    let mut counts: Vec<u32> = Vec::with_capacity(crossings.len());
+    let mut prev = 0;
+    let mut join = false;
+    for &at in crossings.iter() {
+        let run = at - prev;
+        prev = at;
+        if join {
+            if let Some(last) = counts.last_mut() {
+                *last += run;
             }
+            join = false;
+        } else if run == 0 && !counts.is_empty() {
+            join = true;
+        } else {
+            counts.push(run);
         }
     }
-
     Rle { h, w, counts }
 }
 
@@ -2843,9 +2715,8 @@ mod tests {
         assert_eq!(errors.len(), 5, "every error kind exercised: {errors:?}");
     }
 
-    /// maskApi.c's stage 1 verbatim: every boundary point of every edge, none
-    /// skipped. The reference [`walk_edge`] must reproduce through
-    /// [`boundary_to_rle`].
+    /// maskApi.c's `rleFrPoly` with nothing skipped: every point of every edge,
+    /// then every step between two points. What [`edge_crossings`] must equal.
     fn fr_poly_full_walk(xy: &[f64], h: u32, w: u32) -> Rle {
         let k = xy.len() / 2;
         let up = |c: f64| (SCALE * c + 0.5) as i32;
@@ -2881,7 +2752,20 @@ mod tests {
                 }
             }
         }
-        boundary_to_rle(&u, &v, &mut Vec::new(), h, w, h * w)
+        let mut a = Vec::new();
+        for j in 1..u.len() {
+            if u[j] == u[j - 1] {
+                continue;
+            }
+            let xd = (f64::from(u[j].min(u[j - 1])) + 0.5) / SCALE - 0.5;
+            if xd != xd.floor() || xd < 0.0 || xd > f64::from(w) - 1.0 {
+                continue;
+            }
+            let yd = (f64::from(v[j].min(v[j - 1])) + 0.5) / SCALE - 0.5;
+            let yd = yd.clamp(0.0, f64::from(h)).ceil();
+            a.push(xd as u32 * h + yd as u32);
+        }
+        crossings_to_rle(&mut a, h, w, h * w)
     }
 
     /// Skipping the points that cannot reach the image changes no mask.

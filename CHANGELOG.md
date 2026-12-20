@@ -11,6 +11,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Changed
 
+- **Polygon masks are drawn about 3× faster**, with the same pixels. Evaluating val2017's
+  instance masks from files takes 45% less time at one thread. `mask.frPyObjects`,
+  `COCO.annToRLE`, and every segm evaluation use it.
+
 ### Fixed
 
 ## [1.6.2] - 2026-12-16
