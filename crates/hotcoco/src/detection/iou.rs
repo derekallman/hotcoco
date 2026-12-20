@@ -1,118 +1,19 @@
 use std::borrow::Cow;
 
-use rayon::prelude::*;
-
-use crate::primitives::sim::ForkSafe;
-use rustc_hash::FxHashMap;
-
 use crate::ann_index::AnnIndex;
 use crate::coco::COCO;
+use crate::mask::MaskView;
 use crate::params::Params;
-use crate::primitives::sim::{self, SimKind};
-use crate::types::Rle;
+use crate::primitives::sim::{self, MaskBatch, Pushed, SimKind};
 
 use super::dets::{Dets, Gts};
 use super::matching::IouMatrix;
 use super::{COCOeval, EvalMode};
 use crate::table::GtFlags;
 
-/// Every annotation's mask that a both-non-empty `(img, cat)` cell will
-/// actually read, converted to RLE once per `evaluate()`.
-///
-/// pycocotools converts every in-scope mask in `_prepare`, before the IoU
-/// loop; converting inside the per-cell IoU computation instead put
-/// `fr_polys` — the 5×-upsampled polygon rasterizer — at ~48% of all samples
-/// in a val2017 segm profile. hotcoco's `_prepare` twin narrows that further:
-/// [`COCOeval::compute_iou_static`] never reads a mask from a cell with only
-/// GT or only DT, so this only converts the ids [`COCOeval::segm_cell_ann_ids`]
-/// finds in a cell with both — a DETR-shaped result set puts most detections
-/// in a cell with no matching GT. Rebuilt on each `evaluate()` call, exactly
-/// like the `ious` cache, so it can never go stale relative to the datasets
-/// it was drawn from.
-///
-/// A GT-less-cell DT id — excluded from this cache on purpose — still gets a
-/// correct answer from `confusion_matrix`/`tide`'s cross-category matrices:
-/// they fall back to converting it on the spot (see
-/// [`gt_rle_or_convert`](Self::gt_rle_or_convert)) once per image per call,
-/// the same per-id cost `_prepare` used to pay upfront for every id in scope.
-/// That fallback isn't itself cached, so calling `confusion_matrix()`/`tide()`
-/// more than once repeats it each time — a trade `_prepare`'s original
-/// "re-paid it in every … build" comment was written to avoid, now accepted
-/// for the ids this cache no longer holds.
-///
-/// Annotations without a convertible mask (no segmentation *and* no bbox) are
-/// absent; readers fall back to [`COCO::ann_to_rle`].
-pub(super) struct SegmRles {
-    // Private on purpose, mirroring the `ious` cache discipline ("the
-    // visibility is the enforcement"): consumers get one RLE at a time via the
-    // `*_rle_or_convert` helpers and can never iterate or retain the map.
-    gt: FxHashMap<u64, Rle>,
-    dt: FxHashMap<u64, Rle>,
-}
-
-impl SegmRles {
-    /// The cache-miss policy, in one place: a hit lends the prepared RLE, a
-    /// miss — or no cache at all — converts on the spot. Correctness never
-    /// depends on what the cache happens to hold; a miss only costs speed.
-    /// Lent rather than cloned: a clone was an allocation and a copy of the
-    /// run list for every detection of every cell.
-    ///
-    /// `convert` reads the ground truth's mask on a miss: [`Gts::mask`] for
-    /// the evaluation's ground truth however it is held, or
-    /// [`COCO::ann_to_rle`] for a caller holding the records.
-    pub(super) fn gt_rle_or_convert<'a>(
-        cache: Option<&'a Self>,
-        id: u64,
-        convert: impl FnOnce() -> Option<Cow<'a, Rle>>,
-    ) -> Option<Cow<'a, Rle>> {
-        if let Some(rle) = cache.and_then(|c| c.gt.get(&id)) {
-            return Some(Cow::Borrowed(rle));
-        }
-        convert()
-    }
-
-    /// Detection twin of [`gt_rle_or_convert`](Self::gt_rle_or_convert):
-    /// `convert` is [`Dets::mask`], or [`COCO::ann_to_rle`] for a caller
-    /// holding the records.
-    pub(super) fn dt_rle_or_convert<'a>(
-        cache: Option<&'a Self>,
-        id: u64,
-        convert: impl FnOnce() -> Option<Cow<'a, Rle>>,
-    ) -> Option<Cow<'a, Rle>> {
-        if let Some(rle) = cache.and_then(|c| c.dt.get(&id)) {
-            return Some(Cow::Borrowed(rle));
-        }
-        convert()
-    }
-
-    /// Convert exactly the annotations that [`COCOeval::compute_segm_iou_static`]
-    /// will actually read: the GT/DT ids living in `(img, cat)` cells where
-    /// *both* sides are non-empty.
-    ///
-    /// [`COCOeval::compute_iou_static`] returns early — no RLE ever read —
-    /// for a cell with only GT or only DT, so rasterizing that cell's masks
-    /// here bought nothing; `gt_ids`/`dt_ids` come from
-    /// [`COCOeval::segm_cell_ann_ids`], the one place that walks the
-    /// `(img, cat)` index to find the both-non-empty cells. A caller outside
-    /// that shape (`confusion_matrix`, `tide`, a cross-category read) still
-    /// gets a correct answer on a cache miss — see
-    /// [`gt_rle_or_convert`](Self::gt_rle_or_convert) — just paid for on the
-    /// spot instead of upfront.
-    pub(super) fn prepare(gts: Gts<'_>, dets: Dets<'_>, gt_ids: &[u64], dt_ids: &[u64]) -> Self {
-        // Each side's masks however it is held: off its records, or off its
-        // columns, where an RLE they hold is copied rather than decoded
-        // again.
-        let convert = |ids: &[u64], mask: &(dyn Fn(u64) -> Option<Rle> + Sync)| {
-            ids.par_iter()
-                .fork_safe()
-                .filter_map(|&id| Some((id, mask(id)?)))
-                .collect::<FxHashMap<u64, Rle>>()
-        };
-        SegmRles {
-            gt: convert(gt_ids, &|id| gts.mask(id).map(Cow::into_owned)),
-            dt: convert(dt_ids, &|id| dets.mask(id).map(Cow::into_owned)),
-        }
-    }
+thread_local! {
+    /// The buffers the last cell's masks were decoded into, for the next one.
+    static CELL_MASKS: std::cell::Cell<MaskBatch> = std::cell::Cell::default();
 }
 
 /// Whether this ground truth's similarity column uses intersection-over-area.
@@ -232,7 +133,6 @@ impl COCOeval {
         img_id: u64,
         cat_id: u64,
         eval_mode: EvalMode,
-        segm_rles: Option<&SegmRles>,
     ) -> Option<IouMatrix> {
         let gt_anns = Self::get_anns_static(gts.index(), params, img_id, cat_id);
         let dt_anns = Self::get_anns_static(dets.index(), params, img_id, cat_id);
@@ -252,12 +152,8 @@ impl COCOeval {
         let (coco_gt, records) = (|| gts.records(), || dets.records());
         let values = match SimKind::from(params.iou_type) {
             SimKind::Mask => Self::compute_segm_iou_static(
-                |id| {
-                    let flags = gts.get(id)?.flags;
-                    let rle = SegmRles::gt_rle_or_convert(segm_rles, id, || gts.mask(id))?;
-                    Some((rle, flags))
-                },
-                |id| SegmRles::dt_rle_or_convert(segm_rles, id, || dets.mask(id)),
+                |id| Some((gts.mask(id)?, gts.get(id)?.flags)),
+                |id| dets.mask(id),
                 dt_anns,
                 gt_anns,
                 eval_mode,
@@ -317,27 +213,60 @@ impl COCOeval {
         )
     }
 
-    /// Compute segmentation mask IoU by converting annotations to RLE and calling `sim::mask_iou`.
+    /// Compute segmentation mask IoU. `gt_mask` reads a ground truth's mask
+    /// and flags, and `dt_mask` a detection's mask, however the caller holds
+    /// them.
     ///
-    /// RLEs come through [`SegmRles::dt_rle_or_convert`]/[`SegmRles::gt_rle_or_convert`],
-    /// which own the cache-or-convert policy. `gt_mask` reads a ground
-    /// truth's mask and flags, and `dt_mask` a detection's mask, through
-    /// them, from each side however the caller holds it.
+    /// The cell's masks are decoded or drawn here and dropped with it, so an
+    /// evaluation never holds more masks than its threads are reading. The
+    /// cross-category matrices of TIDE and the confusion matrix read theirs
+    /// the same way.
     pub(super) fn compute_segm_iou_static<'a>(
-        gt_mask: impl Fn(u64) -> Option<(Cow<'a, Rle>, GtFlags)>,
-        dt_mask: impl Fn(u64) -> Option<Cow<'a, Rle>>,
+        gt_mask: impl Fn(u64) -> Option<(MaskView<'a>, GtFlags)>,
+        dt_mask: impl Fn(u64) -> Option<MaskView<'a>>,
         dt_ids: &[u64],
         gt_ids: &[u64],
         eval_mode: EvalMode,
     ) -> Vec<f64> {
-        iou_scaffold(
-            dt_ids,
-            gt_ids,
-            eval_mode,
-            dt_mask,
-            gt_mask,
-            sim::mask_iou_flat_of,
-        )
+        // Taken, not borrowed: a large matrix fans out, and a thread that
+        // waits on it may be handed another cell.
+        let mut batch = CELL_MASKS.take();
+        batch.clear();
+        let mut push = |mask: Option<MaskView<'a>>| {
+            match mask.map_or(Pushed::Invalid, |mask| batch.push(mask.as_ref())) {
+                Pushed::Added => true,
+                // No mask: a row or column of zeros.
+                Pushed::Invalid => {
+                    batch.push_empty();
+                    true
+                }
+                Pushed::Unlike => false,
+            }
+        };
+        let mut iscrowd = Vec::with_capacity(gt_ids.len());
+        let alike = dt_ids.iter().all(|&id| push(dt_mask(id)))
+            && gt_ids.iter().all(|&id| {
+                let (mask, flags) = gt_mask(id).unzip();
+                iscrowd.push(flags.is_some_and(|flags| uses_ioa(flags, eval_mode)));
+                push(mask)
+            });
+        let values = if alike {
+            batch.iou(dt_ids.len(), &iscrowd)
+        } else {
+            iou_scaffold(
+                dt_ids,
+                gt_ids,
+                eval_mode,
+                |id| dt_mask(id)?.into_rle(),
+                |id| {
+                    let (mask, flags) = gt_mask(id)?;
+                    Some((mask.into_rle()?, flags))
+                },
+                sim::mask_iou_flat,
+            )
+        };
+        CELL_MASKS.set(batch);
+        values
     }
 
     /// Compute bounding box IoU by extracting bbox arrays and calling `sim::bbox_iou`.
@@ -415,99 +344,80 @@ impl COCOeval {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used)]
 mod tests {
-    use crate::coco::COCO;
-    use crate::params::IouType;
-    use crate::types::{Annotation, Category, Dataset, Image, Segmentation};
+    use super::*;
+    use crate::mask::{RleRef, rle_to_string};
+    use crate::types::Rle;
 
-    use super::COCOeval;
-
-    /// A whole-image, all-background RLE — pixel content is irrelevant here,
-    /// only that `ann_to_rle` succeeds.
-    fn blank_rle(h: u32, w: u32) -> Segmentation {
-        Segmentation::UncompressedRle {
-            size: [h, w],
-            counts: vec![h * w],
-        }
-    }
-
-    fn segm_ann(id: u64, category_id: u64, score: Option<f64>) -> Annotation {
-        Annotation {
-            id,
-            image_id: 1,
-            category_id,
-            bbox: Some([0.0, 0.0, 4.0, 4.0]),
-            area: Some(16.0),
-            segmentation: Some(blank_rle(10, 10)),
-            score,
-            ..Default::default()
-        }
-    }
-
-    /// Regression for candidate F: the segm RLE cache must hold ids from
-    /// `(img, cat)` cells with both a GT and a DT, and skip ids from a
-    /// DT-only cell — `compute_iou_static` never reads that cell's mask, so
-    /// converting it was pure waste. Reverting `SegmRles::prepare` to convert
-    /// every in-scope id regardless of pairing makes `cat 2`'s DT id 102
-    /// reappear in the cache, and this test catches it.
+    /// A cell's matrix has a row and a column for every annotation, zeros for
+    /// one with no mask or one that does not decode, and the IoU of the two
+    /// masks everywhere else: whether the masks are all one size, and are
+    /// read into one batch, or one of them is not.
     #[test]
-    fn segm_rle_cache_skips_dt_only_cells() {
-        let img = Image {
-            id: 1,
-            height: 10,
-            width: 10,
-            ..Default::default()
+    fn an_annotation_without_a_mask_keeps_its_row_and_column() {
+        let rle = |h: u32, counts: &[u32]| Rle {
+            h,
+            w: 4,
+            counts: counts.to_vec(),
         };
-        let gt = Dataset {
-            images: vec![img.clone()],
-            categories: vec![
-                Category {
-                    id: 1,
-                    name: "matched".into(),
-                    ..Default::default()
-                },
-                Category {
-                    id: 2,
-                    name: "dt_only".into(),
-                    ..Default::default()
-                },
-            ],
-            annotations: vec![segm_ann(1, 1, None)],
-            ..Default::default()
+        let masks = [
+            rle(5, &[2, 6, 12]),
+            rle(5, &[0, 20]),
+            rle(5, &[6, 3, 2, 4, 5]),
+            rle(4, &[1, 9, 6]),
+        ];
+        let strings: Vec<String> = masks.iter().map(rle_to_string).collect();
+        // Ids 0 to 3 are the masks, 4 has none, 5 decodes past its size, and
+        // 6 is the first mask again, drawn rather than held.
+        let mask = |id: u64| match id {
+            4 => None,
+            5 => Some(MaskView::Held(RleRef::Compressed {
+                counts: &strings[1],
+                h: 2,
+                w: 4,
+            })),
+            6 => Some(MaskView::Drawn(masks[0].clone())),
+            id => Some(MaskView::Held(RleRef::Compressed {
+                counts: &strings[id as usize],
+                h: masks[id as usize].h,
+                w: 4,
+            })),
         };
-        let dt = Dataset {
-            images: vec![img],
-            categories: gt.categories.clone(),
-            annotations: vec![
-                segm_ann(101, 1, Some(0.9)), // cat 1: GT and DT both present
-                segm_ann(102, 2, Some(0.8)), // cat 2: DT only, no GT
-            ],
-            ..Default::default()
+        let crowd = |id: u64| id == 2;
+        let flags = |id: u64| {
+            GtFlags::of(&crate::types::Annotation {
+                iscrowd: crowd(id),
+                ..Default::default()
+            })
         };
-
-        let mut ev = COCOeval::new(
-            COCO::from_dataset(gt),
-            COCO::from_dataset(dt),
-            IouType::Segm,
-        );
-        ev.evaluate().expect("evaluable inputs");
-
-        let cache = ev
-            .segm_rles
-            .take()
-            .expect("segm run always builds the RLE cache");
-        assert!(
-            cache.gt.contains_key(&1),
-            "GT id in a both-non-empty cell must be cached"
-        );
-        assert!(
-            cache.dt.contains_key(&101),
-            "DT id in a both-non-empty cell must be cached"
-        );
-        assert!(
-            !cache.dt.contains_key(&102),
-            "DT id in a DT-only cell (cat 2 has no GT) must not be cached — \
-             compute_iou_static never reads it"
-        );
+        for (dt_ids, gt_ids) in [
+            (vec![4, 0, 5, 1, 6], vec![2, 4, 1, 5, 0]),
+            (vec![0, 4, 3, 1], vec![5, 2, 3, 0]),
+        ] {
+            let got = COCOeval::compute_segm_iou_static(
+                |id| Some((mask(id)?, flags(id))),
+                mask,
+                &dt_ids,
+                &gt_ids,
+                EvalMode::Coco,
+            );
+            assert_eq!(got.len(), dt_ids.len() * gt_ids.len());
+            for (i, &d) in dt_ids.iter().enumerate() {
+                for (j, &g) in gt_ids.iter().enumerate() {
+                    let pair = mask(d)
+                        .and_then(MaskView::into_rle)
+                        .zip(mask(g).and_then(MaskView::into_rle));
+                    let want = pair.map_or(0.0, |(d, g)| {
+                        sim::mask_iou(&[d], &[g], &[crowd(gt_ids[j])])[0][0]
+                    });
+                    assert_eq!(
+                        got[i * gt_ids.len() + j],
+                        want,
+                        "detection {d}, ground truth {g}"
+                    );
+                }
+            }
+        }
     }
 }

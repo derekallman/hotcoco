@@ -39,7 +39,6 @@
 //! was given: the same order, the same fields present or absent on each row,
 //! the same unknown keys, and each segmentation in the form it had.
 
-use std::borrow::Cow;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -50,12 +49,13 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use super::masks::{FileMasks, Masks};
 use crate::coco::{DetectionSource, NAN_SCORE_WHY, nan_score_error};
 use crate::error::{Error, Result};
+use crate::mask::MaskView;
 use crate::params::IouType;
 use crate::predictions::{self as engine, BoxDetections, BoxFormat};
 use crate::primitives::greedy::descending_score_key;
 use crate::primitives::sim::{ForkSafe, worth_parallel};
 use crate::table::{BoxColumn, FlagFields, GtFlags};
-use crate::types::{Annotation, Extra, Rle, Segmentation};
+use crate::types::{Annotation, Extra, Segmentation};
 
 /// Which of the fields every [`Annotation`] record holds a written record
 /// carries.
@@ -874,17 +874,19 @@ impl Columns {
     /// row holds as its record would is borrowed or rasterized from the
     /// column, and any other row is read as its record is, its kept
     /// segmentation or its box through the same rule
-    /// (`coco::rle_on_canvas`). A box with no segmentation is drawn as the
+    /// (`coco::mask_on_canvas`). A box with no segmentation is drawn as the
     /// box, which is also the mask `load_res` gives a box result without one.
-    fn mask_rle_on(&self, row: usize, h: u32, w: u32) -> Option<Cow<'_, Rle>> {
+    fn mask_view_on(&self, row: usize, h: u32, w: u32) -> Option<MaskView<'_>> {
         if let Some(column) = self
             .masks
             .as_ref()
             .filter(|column| column.holds_stored(row))
         {
-            return column.masks.rle_on(row, h, w);
+            return column.masks.view_on(row, h, w);
         }
-        crate::coco::rle_on_canvas(&self.mask_record(row), h, w).map(Cow::Owned)
+        let record = self.mask_record(row);
+        let mask = crate::coco::mask_on_canvas(&record, h, w)?;
+        mask.into_rle().map(MaskView::Drawn)
     }
 
     /// Whether row `row`'s record has a mask drawn on its image's canvas,
@@ -1644,8 +1646,8 @@ impl Annotations {
 
     /// What [`COCO::ann_to_rle`](crate::COCO::ann_to_rle) gives for row
     /// `row`'s record on an image of `h × w`, without the record.
-    pub(crate) fn mask_rle_on(&self, row: usize, h: u32, w: u32) -> Option<Cow<'_, Rle>> {
-        self.columns.mask_rle_on(row, h, w)
+    pub(crate) fn mask_view_on(&self, row: usize, h: u32, w: u32) -> Option<MaskView<'_>> {
+        self.columns.mask_view_on(row, h, w)
     }
 
     /// Whether row `row`'s record has a mask drawn on its image's canvas.
@@ -2042,8 +2044,8 @@ impl DetectionSource for Predictions {
         (self.columns.image_ids.as_ref()).map_or(0, |ids| ids[row])
     }
 
-    fn mask_rle(&self, row: usize, h: u32, w: u32) -> Option<Cow<'_, Rle>> {
-        self.columns.mask_rle_on(row, h, w)
+    fn mask_view(&self, row: usize, h: u32, w: u32) -> Option<MaskView<'_>> {
+        self.columns.mask_view_on(row, h, w)
     }
 
     fn mask_needs_canvas(&self, row: usize) -> bool {

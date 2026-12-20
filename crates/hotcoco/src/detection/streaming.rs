@@ -674,7 +674,7 @@ impl StreamingEval {
 /// Swap each area-less polygon or rectangle ground truth's segmentation for
 /// the RLE it rasterizes to, so it is rasterized once per batch instead of
 /// twice: the evaluator's area fill needs the mask for the area, and
-/// `evaluate()`'s `SegmRles::prepare` needs it again for the IoUs. Both read
+/// `evaluate()` needs it again for the IoUs. Both read
 /// the RLE back through `ann_to_rle` unchanged — the same mask, a copy rather
 /// than a rasterization. An annotation that cannot be rasterized (no image
 /// size) keeps its polygon, for `check_inputs` to report.

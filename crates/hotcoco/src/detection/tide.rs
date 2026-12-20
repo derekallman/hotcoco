@@ -369,11 +369,6 @@ impl COCOeval {
         let iou_type = evaluated.iou_type;
         let coco_gt = self.coco_gt();
         let coco_dt = self.coco_dt();
-        // `tide_errors` requires `evaluate()` first (checked by its caller), so on
-        // a segm run this cache is populated and the matrices below skip
-        // re-rasterizing every polygon.
-        let segm_rles = self.segm_rles.as_ref();
-
         evaluated
             .img_ids
             .par_iter()
@@ -398,9 +393,8 @@ impl COCOeval {
                 // Cross-category IoU matrix [D × G].
                 let dt_ids: Vec<u64> = dt_pairs.iter().map(|&(_, ann_id)| ann_id).collect();
                 let gt_ids: Vec<u64> = gt_pairs.iter().map(|&(_, ann_id)| ann_id).collect();
-                let iou_matrix = Self::cross_category_iou(
-                    &dt_ids, &gt_ids, coco_dt, coco_gt, iou_type, segm_rles,
-                );
+                let iou_matrix =
+                    Self::cross_category_iou(&dt_ids, &gt_ids, coco_dt, coco_gt, iou_type);
 
                 // Strictly greater, so ties keep the earliest GT in `gt_pairs`
                 // order. An IoU of exactly 0.0 never claims the argmax, which is

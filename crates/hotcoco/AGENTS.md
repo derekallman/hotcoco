@@ -68,10 +68,10 @@ second evaluation of the same ground truth builds neither.
   about 400 bytes. The exceptions are a columns-backed ground truth's
   keypoints and masks, which already sit in the dataset's own columns: OKS
   borrows the keypoints (`Gts::pose`), and the mask IoU reads each mask
-  through `Gts::mask`, an RLE the column holds borrowed and polygons
+  through `Gts::mask`, an RLE the column holds lent as it is and polygons
   rasterized on the image's canvas, with no copy and no mask table. A row
   whose record would not hold the column's mask (none, unreadable, or kept as
-  given) is read through `coco::rle_on_canvas`, the rule `ann_to_rle` uses,
+  given) is read through `coco::mask_on_canvas`, the rule `ann_to_rle` uses,
   so the two cannot drift. TIDE, the confusion matrix, and diagnostics read records
   too; they need each detection's image and category, which a table leaves to
   the index.

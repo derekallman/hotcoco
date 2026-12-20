@@ -39,7 +39,7 @@ use rayon::prelude::*;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::error::{Error, Result};
-use crate::mask::{self, Order, RleRef};
+use crate::mask::{self, MaskView, Order, RleRef};
 use crate::primitives::sim::{ForkSafe, worth_parallel};
 use crate::types::{Rle, Segmentation};
 
@@ -667,31 +667,29 @@ impl Masks {
         item.rle().map_err(|e| at(i, e))
     }
 
-    /// Mask `i` as [`COCO::ann_to_rle`](crate::COCO::ann_to_rle) gives it for
+    /// Mask `i` as [`COCO::ann_mask`](crate::COCO::ann_mask) gives it for
     /// a record holding [`Masks::segmentation`]`(i)` on an image of `h × w`:
-    /// a stored RLE borrowed or decoded, polygons or a box rasterized on that canvas, and
+    /// a stored RLE lent, polygons or a box rasterized on that canvas, and
     /// `None` for polygons or a box when the image has no size, or when there
     /// is no mask `i`.
-    pub(crate) fn rle_on(&self, i: usize, h: u32, w: u32) -> Option<Cow<'_, Rle>> {
-        match self.items.get(i)? {
-            item @ (Stored::Rle(_) | Stored::Counts { .. }) => item.rle().ok(),
-            Stored::Polygons { .. } | Stored::Rect { .. } if h == 0 || w == 0 => None,
-            Stored::Polygons { polygons, .. } => {
-                mask::fr_polys(polygons, h, w).ok().map(Cow::Owned)
-            }
-            Stored::Rect { bbox, .. } => mask::fr_bbox(bbox, h, w).ok().map(Cow::Owned),
+    pub(crate) fn view_on(&self, i: usize, h: u32, w: u32) -> Option<MaskView<'_>> {
+        if let Some(rle) = self.stored_rle(i) {
+            return Some(MaskView::Held(rle));
         }
+        let drawn = match self.items.get(i)? {
+            _ if h == 0 || w == 0 => return None,
+            Stored::Polygons { polygons, .. } => mask::fr_polys(polygons, h, w),
+            Stored::Rect { bbox, .. } => mask::fr_bbox(bbox, h, w),
+            Stored::Rle(_) | Stored::Counts { .. } => return None,
+        };
+        drawn.ok().map(MaskView::Drawn)
     }
 
     /// Mask `i` when it is stored as an RLE, as runs or as their string;
     /// `None` for polygons, a box, or no mask `i`.
     pub(crate) fn stored_rle(&self, i: usize) -> Option<RleRef<'_>> {
         match self.items.get(i)? {
-            Stored::Rle(rle) => Some(RleRef::Runs {
-                counts: &rle.counts,
-                h: rle.h,
-                w: rle.w,
-            }),
+            Stored::Rle(rle) => Some(rle.into()),
             Stored::Counts { counts, h, w } => Some(RleRef::Compressed {
                 counts,
                 h: *h,

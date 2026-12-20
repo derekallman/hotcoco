@@ -66,7 +66,6 @@ impl COCOeval {
         coco_dt: &COCO,
         coco_gt: &COCO,
         iou_type: IouType,
-        segm_rles: Option<&super::iou::SegmRles>,
     ) -> Vec<f64> {
         let d = dt_ann_ids.len();
         let g = gt_ann_ids.len();
@@ -99,24 +98,13 @@ impl COCOeval {
         match SimKind::from(iou_type) {
             SimKind::Bbox | SimKind::Oks => zero_if_short(bbox()),
             SimKind::Mask => {
-                // The last `evaluate()` already rasterized these; the
-                // cache-or-convert policy lives on `SegmRles`. An annotation
-                // with no mask gets zero IoU in every cell, as the scaffold
-                // behind every kernel gives it.
+                // An annotation with no mask gets zero IoU in every cell.
                 zero_if_short(Self::compute_segm_iou_static(
                     |id| {
                         let ann = coco_gt.get_ann(id)?;
-                        let convert = || coco_gt.ann_to_rle(ann).map(std::borrow::Cow::Owned);
-                        let rle = super::iou::SegmRles::gt_rle_or_convert(segm_rles, id, convert)?;
-                        Some((rle, crate::table::GtFlags::of(ann)))
+                        Some((coco_gt.ann_mask(ann)?, crate::table::GtFlags::of(ann)))
                     },
-                    |id| {
-                        let convert = || {
-                            let ann = coco_dt.get_ann(id)?;
-                            coco_dt.ann_to_rle(ann).map(std::borrow::Cow::Owned)
-                        };
-                        super::iou::SegmRles::dt_rle_or_convert(segm_rles, id, convert)
-                    },
+                    |id| coco_dt.ann_mask(coco_dt.get_ann(id)?),
                     dt_ann_ids,
                     gt_ann_ids,
                     super::EvalMode::Coco,
@@ -287,15 +275,6 @@ impl COCOeval {
         // predicted as the child, with the child's own box missed.
         let coco_gt = self.unexpanded_gt.as_ref().unwrap_or(self.coco_gt());
         let coco_dt = self.unexpanded_dt.as_ref().unwrap_or(self.coco_dt());
-        // Populated iff the last `evaluate()` was a segm run; per-id fallback
-        // inside `cross_category_iou` covers the standalone-call case. Keyed
-        // by the ids of the datasets `evaluate()` matched, so not used beside
-        // the unexpanded ones.
-        let segm_rles = self
-            .segm_rles
-            .as_ref()
-            .filter(|_| self.unexpanded_gt.is_none());
-
         // Per-worker accumulation is **sparse**: an image touches at most `d + g`
         // of the `(K+1)²` cells, so each split collects that many `(row, col)`
         // pairs and one dense matrix is filled at the end. Counts are integer
@@ -328,9 +307,8 @@ impl COCOeval {
                 // --- Compute cross-category IoU matrix [D × G] ---
                 let dt_ids: Vec<u64> = dt_pairs.iter().map(|&(_, ann_id)| ann_id).collect();
                 let gt_ids: Vec<u64> = gt_pairs.iter().map(|&(_, ann_id)| ann_id).collect();
-                let iou_flat = Self::cross_category_iou(
-                    &dt_ids, &gt_ids, coco_dt, coco_gt, iou_type, segm_rles,
-                );
+                let iou_flat =
+                    Self::cross_category_iou(&dt_ids, &gt_ids, coco_dt, coco_gt, iou_type);
 
                 // --- Greedy matching at iou_thr (DTs already in score-sorted order) ---
                 //

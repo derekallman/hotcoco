@@ -8,16 +8,15 @@
 //! set — [`DetectionColumns::coco`] is the `COCO` — with the same ids and the
 //! same index, so the matcher cannot tell which it was handed.
 
-use std::borrow::Cow;
 use std::sync::Arc;
 
 use crate::ann_index::{AnnIndex, IdIndex};
 use crate::coco::{COCO, DetectionColumns, GroundTruthColumns};
 use crate::error::{Error, Result};
+use crate::mask::MaskView;
 use crate::params::IouType;
 use crate::primitives::sim::{GtPose, SimKind};
 use crate::table::{DetectionTable, GroundTruthTable, GtFlags};
-use crate::types::Rle;
 
 use super::EvalMode;
 
@@ -80,13 +79,13 @@ impl<'a> Gts<'a> {
         Some((self.table.bbox(i)?, self.table.flags(i)))
     }
 
-    /// The mask of the ground truth with `id`, as [`COCO::ann_to_rle`]
+    /// The mask of the ground truth with `id`, as [`COCO::ann_mask`]
     /// gives it for its record: read off the record, or for a ground truth
-    /// held as columns off the columns, an RLE they hold borrowed.
-    pub(super) fn mask(self, id: u64) -> Option<Cow<'a, Rle>> {
+    /// held as columns off the columns, an RLE they hold lent.
+    pub(super) fn mask(self, id: u64) -> Option<MaskView<'a>> {
         match self.source {
-            GtHandle::Records { coco, .. } => coco.ann_to_rle(coco.get_ann(id)?).map(Cow::Owned),
-            GtHandle::Columns(columns) => columns.mask_rle(self.ids.position(id)?),
+            GtHandle::Records { coco, .. } => coco.ann_mask(coco.get_ann(id)?),
+            GtHandle::Columns(columns) => columns.mask_view(self.ids.position(id)?),
         }
     }
 
@@ -316,18 +315,18 @@ impl<'a> Dets<'a> {
         self.source.coco()
     }
 
-    /// The mask of the detection with `id`, as [`COCO::ann_to_rle`] gives it
+    /// The mask of the detection with `id`, as [`COCO::ann_mask`] gives it
     /// for its record: read off the record, or for detections held as
     /// columns that lend their masks, off the columns, an RLE they hold
-    /// borrowed.
-    pub(super) fn mask(self, id: u64) -> Option<Cow<'a, Rle>> {
+    /// lent.
+    pub(super) fn mask(self, id: u64) -> Option<MaskView<'a>> {
         if let DtHandle::Columns(columns) = self.source
             && columns.lends_masks()
         {
-            return columns.mask_rle(self.ids.position(id)?);
+            return columns.mask_view(self.ids.position(id)?);
         }
         let coco = self.records();
-        coco.ann_to_rle(coco.get_ann(id)?).map(Cow::Owned)
+        coco.ann_mask(coco.get_ann(id)?)
     }
 
     /// The keypoints OKS reads of the detection with `id`, empty for one

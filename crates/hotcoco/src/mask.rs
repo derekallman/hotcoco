@@ -655,54 +655,6 @@ impl Extent {
     }
 }
 
-/// What the mask IoU kernel needs of one mask, from one walk of its runs.
-pub(crate) struct MaskStats {
-    /// [`area`].
-    pub(crate) area: u64,
-    /// The half-open range of columns the foreground spans, `None` for an
-    /// empty mask. Two masks whose spans are apart share no pixel — the span
-    /// covers every foreground pixel — so their [`intersection_area`] is 0
-    /// without walking either.
-    pub(crate) columns: Option<(usize, usize)>,
-    /// Whether the runs end within `h * w`, as every decoded or encoded mask's
-    /// do: then [`intersection_within`] is its [`intersection_area`].
-    pub(crate) within: bool,
-}
-
-/// [`MaskStats`] of a mask.
-pub(crate) fn mask_stats(rle: &Rle) -> MaskStats {
-    let h = rle.h as usize;
-    let (mut pos, mut area) = (0usize, 0u64);
-    let (mut first, mut end) = (None, 0usize);
-    for (i, &count) in rle.counts.iter().enumerate() {
-        let c = count as usize;
-        if i % 2 == 1 && c > 0 {
-            area += u64::from(count);
-            first.get_or_insert(pos);
-            end = pos + c;
-        }
-        pos += c;
-    }
-    let columns = match first {
-        Some(first) if h > 0 => Some((first / h, (end - 1) / h + 1)),
-        _ => None,
-    };
-    let hw = (rle.h as u64) * (rle.w as u64);
-    MaskStats {
-        area,
-        columns,
-        within: pos as u64 <= hw,
-    }
-}
-
-/// Whether two [`MaskStats::columns`] spans share a column.
-pub(crate) fn columns_overlap(a: Option<(usize, usize)>, b: Option<(usize, usize)>) -> bool {
-    match (a, b) {
-        (Some((a0, a1)), Some((b0, b1))) => a0 < b1 && b0 < a1,
-        _ => false,
-    }
-}
-
 /// Merge multiple RLE masks with union (intersect=false) or intersection (intersect=true).
 ///
 /// Errors when the masks do not all share the same dimensions (the result
@@ -886,73 +838,6 @@ pub(crate) fn intersection_area(a: &Rle, b: &Rle) -> u64 {
     }
 
     count
-}
-
-/// [`intersection_area`] of two masks whose runs both end within `h * w`
-/// ([`MaskStats::within`]): their foreground runs as position intervals,
-/// merged two-pointer, the overlap of each pair added. Half the items of the
-/// run-by-run walk — background runs only move a position — and no branch
-/// on which stream to advance past a zero-length run. For runs that end
-/// within `h * w` the two walks count the same pixels; past it the run-by-run
-/// walk counts the whole step that crosses the end, which is why only masks
-/// that stay within it come here.
-pub(crate) fn intersection_within(a: &Rle, b: &Rle) -> u64 {
-    let (mut fa, mut fb) = (
-        ForegroundRuns::new(&a.counts),
-        ForegroundRuns::new(&b.counts),
-    );
-    let (mut x, mut y) = (fa.next(), fb.next());
-    let mut count = 0u64;
-    while let (Some((xs, xe)), Some((ys, ye))) = (x, y) {
-        let (lo, hi) = (xs.max(ys), xe.min(ye));
-        if lo < hi {
-            count += hi - lo;
-        }
-        if xe <= ye {
-            x = fa.next();
-        } else {
-            y = fb.next();
-        }
-    }
-    count
-}
-
-/// A run list's foreground runs as half-open position intervals, in order,
-/// zero-length ones left out.
-struct ForegroundRuns<'a> {
-    counts: &'a [u32],
-    /// The next background run's index.
-    i: usize,
-    /// Where it starts.
-    pos: u64,
-}
-
-impl<'a> ForegroundRuns<'a> {
-    fn new(counts: &'a [u32]) -> Self {
-        ForegroundRuns {
-            counts,
-            i: 0,
-            pos: 0,
-        }
-    }
-}
-
-impl Iterator for ForegroundRuns<'_> {
-    type Item = (u64, u64);
-
-    #[inline]
-    fn next(&mut self) -> Option<(u64, u64)> {
-        while let [background, foreground, ..] = self.counts[self.i..] {
-            let start = self.pos + u64::from(background);
-            let end = start + u64::from(foreground);
-            self.i += 2;
-            self.pos = end;
-            if end > start {
-                return Some((start, end));
-            }
-        }
-        None
-    }
 }
 
 /// `base + s * t`, rounded the way the pycocotools wheel for this architecture
@@ -1374,6 +1259,42 @@ pub fn check_counts(counts: &[u32], h: u32, w: u32) -> crate::error::Result<()> 
     Ok(())
 }
 
+/// An annotation's mask, as whoever holds the annotation hands it over: an
+/// RLE lent in the spelling it is held in, or polygons or a box drawn.
+pub(crate) enum MaskView<'a> {
+    Held(RleRef<'a>),
+    Drawn(Rle),
+}
+
+impl MaskView<'_> {
+    /// The mask, however it was handed over.
+    pub(crate) fn as_ref(&self) -> RleRef<'_> {
+        match self {
+            MaskView::Held(rle) => *rle,
+            MaskView::Drawn(rle) => RleRef::from(rle),
+        }
+    }
+
+    /// The mask as an owned [`Rle`]; `None` for a held RLE that does not
+    /// decode or that overruns its size, which is no mask.
+    pub(crate) fn into_rle(self) -> Option<Rle> {
+        match self {
+            MaskView::Held(rle) => rle.to_rle().ok(),
+            MaskView::Drawn(rle) => Some(rle),
+        }
+    }
+}
+
+impl<'a> From<&'a Rle> for RleRef<'a> {
+    fn from(rle: &'a Rle) -> Self {
+        RleRef::Runs {
+            counts: &rle.counts,
+            h: rle.h,
+            w: rle.w,
+        }
+    }
+}
+
 /// One RLE in either of COCO's spellings, borrowed from wherever it is held:
 /// a compressed `counts` string or a run list, with the mask's `h` and `w`.
 ///
@@ -1419,6 +1340,42 @@ impl RleRef<'_> {
                 Ok((counts_area(counts), runs_bbox(counts, h, w)))
             }
         }
+    }
+
+    /// The `(h, w)` the mask was given with.
+    pub(crate) fn size(self) -> (u32, u32) {
+        match self {
+            RleRef::Compressed { h, w, .. } | RleRef::Runs { h, w, .. } => (h, w),
+        }
+    }
+
+    /// Appends the foreground runs to `out`, in order, each as the half-open
+    /// range `[start, end]` of the column-major pixels it covers, empty ones
+    /// left out. The caller has checked that `h * w` fits a `u32`.
+    ///
+    /// On an error, `out` may hold some of the runs.
+    pub(crate) fn push_foreground(self, out: &mut Vec<[u32; 2]>) -> crate::error::Result<()> {
+        let (mut pos, mut foreground) = (0u32, false);
+        // Runs that overrun the mask are an error either way, but a string's
+        // are summed only as they decode, so a position may wrap before it.
+        let mut push = |count: u32| {
+            let end = pos.wrapping_add(count);
+            if foreground && count > 0 {
+                out.push([pos, end]);
+            }
+            pos = end;
+            foreground = !foreground;
+        };
+        match self {
+            RleRef::Compressed { counts, h, w } => fr_string_runs(counts, h, w, push)?,
+            RleRef::Runs { counts, h, w } => {
+                check_counts(counts, h, w)?;
+                for &count in counts {
+                    push(count);
+                }
+            }
+        }
+        Ok(())
     }
 
     /// The run list, as an owned [`Rle`].

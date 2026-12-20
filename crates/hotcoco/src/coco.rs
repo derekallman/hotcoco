@@ -13,7 +13,7 @@ use rustc_hash::{FxBuildHasher, FxHashMap};
 
 use crate::ann_index::{AnnIndex, Duplicates, IdIndex};
 use crate::error::Error;
-use crate::mask;
+use crate::mask::{self, MaskView, RleRef};
 use crate::predictions::BoxDetections;
 use crate::primitives::greedy::descending_score_key;
 use crate::primitives::sim::worth_parallel;
@@ -1545,7 +1545,15 @@ impl COCO {
     /// is how a caller turns that into an error up front.
     pub fn ann_to_rle(&self, ann: &Annotation) -> Option<Rle> {
         let img = self.get_img(ann.image_id)?;
-        rle_on_canvas(ann, img.height, img.width)
+        mask_on_canvas(ann, img.height, img.width)?.into_rle()
+    }
+
+    /// [`ann_to_rle`](Self::ann_to_rle) without decoding an RLE: it is lent as
+    /// the annotation holds it, so one that does not decode is not `None`
+    /// here but is found when it is read.
+    pub(crate) fn ann_mask<'a>(&self, ann: &'a Annotation) -> Option<MaskView<'a>> {
+        let img = self.get_img(ann.image_id)?;
+        mask_on_canvas(ann, img.height, img.width)
     }
 
     /// The `(height, width)` [`ann_to_rle`](Self::ann_to_rle) rasterizes
@@ -1885,24 +1893,24 @@ pub(crate) fn derive_mask_result(ann: &mut Annotation) {
     }
 }
 
-/// [`COCO::ann_to_rle`] for `ann` on an image of `h × w`: `None` when its
-/// mask is drawn on the image's canvas and the image has no size, when its
-/// RLE counts overrun the mask, and when it has neither a segmentation nor a
-/// box. The one rule, for a ground truth held as records or as columns.
-pub(crate) fn rle_on_canvas(ann: &Annotation, h: u32, w: u32) -> Option<Rle> {
+/// [`COCO::ann_mask`] for `ann` on an image of `h × w`: `None` when its mask
+/// is drawn on the image's canvas and the image has no size, and when it has
+/// neither a segmentation nor a box. The one rule, for a ground truth held as
+/// records or as columns.
+pub(crate) fn mask_on_canvas(ann: &Annotation, h: u32, w: u32) -> Option<MaskView<'_>> {
     if (h == 0 || w == 0) && COCO::needs_image_dims(ann) {
         return None;
     }
-    match &ann.segmentation {
-        // Either RLE spelling is validated on the way: a string that does
-        // not decode, or runs past `h * w`, is no mask.
-        Some(seg) => seg.to_rle(h, w).ok(),
-        None => {
-            // For bbox-only annotations, convert bbox to RLE
-            ann.bbox
-                .as_ref()
-                .and_then(|bb| mask::fr_bbox(bb, h, w).ok())
-        }
+    match (&ann.segmentation, &ann.bbox) {
+        // An RLE in either spelling is validated where it is read: a string
+        // that does not decode, or runs past `h * w`, is no mask.
+        (Some(seg), _) => match seg.rle_ref() {
+            Some(rle) => Some(MaskView::Held(rle)),
+            None => seg.to_rle(h, w).ok().map(MaskView::Drawn),
+        },
+        // A box-only annotation's mask is its box.
+        (None, Some(bbox)) => mask::fr_bbox(bbox, h, w).ok().map(MaskView::Drawn),
+        (None, None) => None,
     }
 }
 
@@ -1934,7 +1942,7 @@ pub(crate) fn mask_dims_result(bad: &std::collections::BTreeSet<u64>) -> crate::
 /// about its images and categories that pairing predictions with it and the
 /// LVIS protocol read. Each row's keypoints and mask stay with the source,
 /// which lends them ([`GroundTruthColumns::keypoints`],
-/// [`GroundTruthColumns::mask_rle`]).
+/// [`GroundTruthColumns::mask_view`]).
 pub(crate) struct GtView {
     /// Each annotation's area, flags, and box, in array order. An annotation
     /// without an area has the one an evaluator's fill gives its record.
@@ -2033,7 +2041,7 @@ pub(crate) trait GroundTruthSource:
     /// What [`COCO::ann_to_rle`] gives for the record of the annotation at
     /// `row` of [`view`](Self::view): borrowed when the source holds that
     /// RLE, rasterized otherwise.
-    fn mask_rle(&self, row: usize) -> Option<std::borrow::Cow<'_, Rle>>;
+    fn mask_view(&self, row: usize) -> Option<MaskView<'_>>;
     /// What [`COCO::check_mask_dims`] says of [`to_coco`](Self::to_coco).
     fn check_mask_dims(&self, img_ids: &[u64], cat_ids: Option<&[u64]>)
     -> crate::error::Result<()>;
@@ -2086,7 +2094,7 @@ pub struct GroundTruthColumns {
     evaluated: [OnceLock<Arc<COCO>>; 2],
     results_base: OnceLock<Arc<COCO>>,
     /// Each annotation's mask once a second run has drawn it, one slot a
-    /// row: see [`mask_rle`](Self::mask_rle).
+    /// row: see [`mask_view`](Self::mask_view).
     drawn: OnceLock<Vec<DrawnSlot>>,
 }
 
@@ -2192,43 +2200,42 @@ impl GroundTruthColumns {
     }
 
     /// The mask of the annotation at `row` of [`view`](Self::view), as
-    /// [`COCO::ann_to_rle`] gives it for its record.
+    /// [`COCO::ann_mask`] gives it for its record.
     ///
-    /// A mask the source holds as runs is lent. One it draws, from polygons
+    /// A mask the source holds as an RLE is lent. One it draws, from polygons
     /// or a box, is kept as its compressed string when it is drawn a second
     /// time, so every run of the same ground truth after that decodes it
     /// rather than drawing it again; that there is no mask is kept too. A
     /// ground truth evaluated once keeps nothing. On COCO val2017 the
     /// drawing is about a third of a mask run, and the strings take less
     /// memory than the polygons they were drawn from.
-    pub(crate) fn mask_rle(&self, row: usize) -> Option<std::borrow::Cow<'_, Rle>> {
-        use std::borrow::Cow;
+    pub(crate) fn mask_view(&self, row: usize) -> Option<MaskView<'_>> {
         use std::sync::atomic::Ordering;
         let drawn = self.drawn.get_or_init(|| {
             let n = self.view().len();
             std::iter::repeat_with(DrawnSlot::default).take(n).collect()
         });
         let Some(slot) = drawn.get(row) else {
-            return self.source.mask_rle(row);
+            return self.source.mask_view(row);
         };
         if let Some(kept) = slot.kept.get() {
             return match kept {
-                Drawn::Mask { h, w, counts } => {
-                    let rle = mask::rle_from_string(counts, *h, *w)
-                        .expect("a string this cache encoded decodes");
-                    Some(Cow::Owned(rle))
-                }
+                Drawn::Mask { h, w, counts } => Some(MaskView::Held(RleRef::Compressed {
+                    counts,
+                    h: *h,
+                    w: *w,
+                })),
                 Drawn::None => None,
             };
         }
-        let rle = self.source.mask_rle(row);
+        let rle = self.source.mask_view(row);
         // The first draw is only noted: a ground truth evaluated once pays
         // nothing for the strings.
         if !slot.seen.swap(true, Ordering::Relaxed) {
             return rle;
         }
         match &rle {
-            Some(Cow::Owned(drawn)) => {
+            Some(MaskView::Drawn(drawn)) => {
                 let _ = slot.kept.set(Drawn::Mask {
                     h: drawn.h,
                     w: drawn.w,
@@ -2238,12 +2245,12 @@ impl GroundTruthColumns {
             None => {
                 let _ = slot.kept.set(Drawn::None);
             }
-            Some(Cow::Borrowed(_)) => {}
+            Some(MaskView::Held(_)) => {}
         }
         rle
     }
 
-    /// How many masks [`mask_rle`](Self::mask_rle) has kept.
+    /// How many masks [`mask_view`](Self::mask_view) has kept.
     #[cfg(test)]
     pub(crate) fn kept_masks(&self) -> usize {
         (self.drawn.get()).map_or(0, |slots| {
@@ -2405,7 +2412,7 @@ pub(crate) trait DetectionSource:
     /// What [`COCO::ann_to_rle`] gives for the record `load_res` makes of
     /// the detection at `row`, a box result, on its image of `h × w`: the
     /// segmentation given, or the box drawn as one when there is none.
-    fn mask_rle(&self, row: usize, h: u32, w: u32) -> Option<std::borrow::Cow<'_, Rle>>;
+    fn mask_view(&self, row: usize, h: u32, w: u32) -> Option<MaskView<'_>>;
     /// Whether that record's mask is drawn on its image's canvas, as
     /// [`COCO::check_mask_dims`] asks of it.
     fn mask_needs_canvas(&self, row: usize) -> bool;
@@ -2673,7 +2680,7 @@ impl DetectionColumns {
     }
 
     /// Whether a mask evaluation reads these columns without their records:
-    /// whether [`mask_rle`](Self::mask_rle) lends.
+    /// whether [`mask_view`](Self::mask_view) lends.
     pub(crate) fn lends_masks(&self) -> bool {
         self.source.is_some()
     }
@@ -2682,10 +2689,10 @@ impl DetectionColumns {
     /// for its record in [`coco`](Self::coco), on its image's canvas: `None`
     /// on an image the ground truth lacks, and for detections that lend no
     /// masks.
-    pub(crate) fn mask_rle(&self, row: usize) -> Option<std::borrow::Cow<'_, Rle>> {
+    pub(crate) fn mask_view(&self, row: usize) -> Option<MaskView<'_>> {
         let source = self.source.as_ref()?;
         let (h, w) = self.gt.image_size(source.image_id(row))?;
-        source.mask_rle(row, h, w)
+        source.mask_view(row, h, w)
     }
 
     /// What [`COCO::check_mask_dims`] says of [`coco`](Self::coco), for

@@ -17,6 +17,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - **JSON files load faster**: a results file of boxes in about 30% less time at one
   thread, one of masks in 40% less. `hotcoco.Predictions.load` takes half the time on
   masks, and keeps each one compressed until it is read.
+- **A mask evaluation takes about half the memory.** Masks are decoded one image and
+  category at a time instead of all up front, and the pixels two masks share are
+  counted faster. `tide_errors` and `confusion_matrix` read their masks the same way.
 
 ### Fixed
 
