@@ -88,6 +88,8 @@ pub struct Image {
 }
 
 /// The same record, written with the same keys.
+impl crate::json::Record for Image {}
+
 impl PartialEq for Image {
     fn eq(&self, other: &Self) -> bool {
         self.record == other.record && self.written() == other.written()

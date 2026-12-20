@@ -1262,31 +1262,51 @@ pub fn rle_from_string(s: &str, h: u32, w: u32) -> crate::error::Result<Rle> {
     Ok(Rle { h, w, counts })
 }
 
-/// [`rle_from_string`], and whether `s` is the string [`rle_to_string`]
-/// writes for the runs it decodes to, without writing it: a value's
-/// characters are fixed by the value and their number, so `s` is that string
-/// exactly when every run took as few characters as the encoder uses.
-pub(crate) fn rle_from_string_written(
-    s: &str,
-    h: u32,
-    w: u32,
-) -> crate::error::Result<(Rle, bool)> {
-    let max_runs = (h as usize).saturating_mul(w as usize).saturating_add(1);
-    let mut counts: Vec<u32> = Vec::with_capacity(s.len().min(max_runs));
-    let mut written = true;
-    fr_string_runs_sized(s, h, w, |count, chars| {
-        let m = counts.len();
-        // The value the encoder writes: the run, or after the third its
-        // difference from the run two before.
-        let x = if m > 2 {
-            i64::from(count).wrapping_sub(i64::from(counts[m - 2]))
-        } else {
-            i64::from(count)
-        };
-        written &= chars == encoded_len(x);
-        counts.push(count);
+/// The value at `bytes[start..]`, which is not empty, read one character at a
+/// time, and how many characters it takes. A string that ends inside a value
+/// ends the value, as maskApi.c reads it.
+fn value_by_group(bytes: &[u8], start: usize) -> Result<(i64, usize), FrStringError> {
+    let (mut x, mut shift) = (0i64, 0);
+    for (pos, &byte) in bytes.iter().enumerate().skip(start) {
+        if byte < 48 {
+            return Err(FrStringError::BelowZero { byte, pos });
+        }
+        // Bound the LEB-style shift: any valid u32 run length — even
+        // delta-encoded, hence possibly negative — fits well within 11
+        // five-bit groups. Unbounded, an untrusted string of continuation
+        // bits grows `shift` past 63 and overflows the `<<` below (a debug
+        // panic, a masked shift in release).
+        if shift > 55 {
+            return Err(FrStringError::TooManyGroups { pos });
+        }
+        let c = i64::from(byte - 48);
+        x |= (c & 0x1f) << shift;
+        shift += 5;
+        if c & 0x20 == 0 {
+            break;
+        }
+    }
+    // Sign extend if the highest bit (bit 4 of the last group) is set
+    if x & (1 << (shift - 1)) != 0 {
+        x |= !0i64 << shift;
+    }
+    Ok((x, shift / 5))
+}
+
+/// Whether `s` is the string [`rle_to_string`] writes for canonical runs on an
+/// `h × w` mask: runs that fill it exactly, none of them empty but perhaps the
+/// first. There is one such string per mask. Nothing is decoded into memory.
+///
+/// Errors on exactly the strings [`rle_from_string`] refuses.
+pub(crate) fn is_canonical_string(s: &str, h: u32, w: u32) -> crate::error::Result<bool> {
+    let mut canonical = true;
+    let (mut m, mut total) = (0usize, 0u64);
+    fr_string_runs_sized(s, h, w, |count, minimal| {
+        canonical &= minimal && (count > 0 || m == 0);
+        total += u64::from(count);
+        m += 1;
     })?;
-    Ok((Rle { h, w, counts }, written))
+    Ok(canonical && m > 0 && total == u64::from(h) * u64::from(w))
 }
 
 /// How many characters [`rle_encode_i64`] writes for `x`.
@@ -1337,19 +1357,6 @@ pub fn area_and_bbox_from_string(s: &str, h: u32, w: u32) -> crate::error::Resul
     let mut extent = Extent::new(h, w);
     fr_string_runs(s, h, w, |count| extent.push(count))?;
     Ok((extent.area, extent.bbox()))
-}
-
-/// [`area_and_bbox_from_string`] for the runs a string decodes to: the same
-/// fold over the same runs, so the same numbers. The runs fit the canvas.
-pub(crate) fn area_and_bbox_of_runs(counts: &[u32], h: u32, w: u32) -> (u64, [f64; 4]) {
-    if h == 0 || w == 0 {
-        return (counts_area(counts), [0.0; 4]);
-    }
-    let mut extent = Extent::new(h, w);
-    for &count in counts {
-        extent.push(count);
-    }
-    (extent.area, extent.bbox())
 }
 
 /// Check that a run list fits an `h × w` mask: an error when the runs sum past
@@ -1515,13 +1522,14 @@ fn fr_string_runs(s: &str, h: u32, w: u32, mut run: impl FnMut(u32)) -> Result<(
     fr_string_runs_sized(s, h, w, |count, _| run(count))
 }
 
-/// [`fr_string_runs`], handing `run` each count and the number of
-/// characters it was written in.
+/// [`fr_string_runs`], handing `run` each count and whether it was written in
+/// the fewest characters that hold it, as the encoder writes it.
+#[inline]
 fn fr_string_runs_sized(
     s: &str,
     h: u32,
     w: u32,
-    mut run: impl FnMut(u32, usize),
+    mut run: impl FnMut(u32, bool),
 ) -> Result<(), FrStringError> {
     let bytes = s.as_bytes();
     // `cnts[m-2]` and `cnts[m-1]`: the two runs before the current one.
@@ -1531,43 +1539,26 @@ fn fr_string_runs_sized(
     let mut i = 0;
 
     while i < bytes.len() {
-        let start = i;
-        let mut x: i64 = 0;
-        let mut shift = 0;
-        let mut more = true;
-        // A run of one group — no continuation bit — is most runs of a real
-        // mask: the loop below's first pass with `more` false, without the
-        // loop.
-        let byte = bytes[i];
-        if byte >= 48 && (byte - 48) & 0x20 == 0 {
-            x = i64::from((byte - 48) & 0x1f);
-            i += 1;
-            shift = 5;
-            more = false;
-        }
-        while more && i < bytes.len() {
-            let byte = bytes[i];
-            if byte < 48 {
-                return Err(FrStringError::BelowZero { byte, pos: i });
-            }
-            // Bound the LEB-style shift: any valid u32 run length — even
-            // delta-encoded, hence possibly negative — fits well within 11
-            // five-bit groups. Unbounded, an untrusted string of continuation
-            // bits grows `shift` past 63 and overflows the `<<` below (a debug
-            // panic, a masked shift in release).
-            if shift > 55 {
-                return Err(FrStringError::TooManyGroups { pos: i });
-            }
-            let c = i64::from(byte - 48);
-            i += 1;
-            x |= (c & 0x1f) << shift;
-            more = (c & 0x20) != 0;
-            shift += 5;
-        }
-        // Sign extend if the highest bit (bit 4 of the last group) is set
-        if shift > 0 && (x & (1 << (shift - 1))) != 0 {
-            x |= !0i64 << shift;
-        }
+        // A run of one character or two is nearly every run of a real mask.
+        // Each is read on its own branch, with its sign extended by shifts. A
+        // branch-free read of any length is slower: the next run's start then
+        // waits on this one's length, which a predicted branch does not.
+        let ends = |b: u8| (48..80).contains(&b);
+        let five_bits = |b: u8| i64::from(i8::from_ne_bytes([(b - 48) << 3]) >> 3);
+        let first = bytes[i];
+        let (mut x, groups) = if ends(first) {
+            (five_bits(first), 1)
+        } else if let Some(&second) = bytes.get(i + 1)
+            && (80..112).contains(&first)
+            && ends(second)
+        {
+            ((five_bits(second) << 5) | i64::from(first - 80), 2)
+        } else {
+            value_by_group(bytes, i)?
+        };
+        i += groups;
+        // One character fewer would hold it if the rest were all sign.
+        let minimal = groups == 1 || !matches!(x >> (5 * (groups - 1) - 1).min(63), 0 | -1);
         // maskApi.c rleFrString: if(m>2) x += (long) cnts[m-2];
         if m > 2 {
             x = x.wrapping_add(i64::from(prev2));
@@ -1581,7 +1572,7 @@ fn fr_string_runs_sized(
             return Err(FrStringError::AboveU32 { count: x, index: m });
         };
         total += u64::from(count);
-        run(count, i - start);
+        run(count, minimal);
         (prev2, prev1) = (prev1, count);
         m += 1;
     }

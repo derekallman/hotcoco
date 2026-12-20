@@ -904,7 +904,7 @@ impl Columns {
     /// `None` for polygons, a box, a mask kept as given, and no mask.
     fn mask_size(&self, row: usize) -> Option<(u32, u32)> {
         let column = (self.masks.as_ref()).filter(|column| column.holds_stored(row))?;
-        column.masks.stored_rle(row).map(|rle| (rle.h, rle.w))
+        (column.masks.size(row)).filter(|_| !column.masks.is_drawn(row))
     }
 
     /// Whether any row's record has a segmentation.
@@ -2067,15 +2067,17 @@ impl DetectionSource for Predictions {
         }
         if let Some(column) = c.masks.as_ref().filter(|column| column.holds_stored(row)) {
             // The record holds what the column does: the string the encoder
-            // writes for these runs, read here off the runs, or polygons or
-            // a box, from which nothing is derived.
+            // writes for these runs, or polygons or a box, from which nothing
+            // is derived. A stored RLE passed its checks, so it reads.
             return match (column.masks.stored_rle(row), bbox) {
-                (Some(rle), None) => {
-                    let (area, bbox) =
-                        crate::mask::area_and_bbox_of_runs(&rle.counts, rle.h, rle.w);
-                    (Some(area as f64), Some(bbox))
-                }
-                (Some(rle), Some(bbox)) => (Some(crate::mask::area(rle) as f64), Some(bbox)),
+                (Some(rle), None) => match rle.area_and_bbox() {
+                    Ok((area, bbox)) => (Some(area as f64), Some(bbox)),
+                    Err(_) => (area, bbox),
+                },
+                (Some(rle), Some(bbox)) => (
+                    rle.area().map_or(area, |area| Some(area as f64)),
+                    Some(bbox),
+                ),
                 (None, bbox) => (area, bbox),
             };
         }

@@ -14,6 +14,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - **Polygon masks are drawn about 3× faster**, with the same pixels. Evaluating val2017's
   instance masks from files takes 45% less time at one thread. `mask.frPyObjects`,
   `COCO.annToRLE`, and every segm evaluation use it.
+- **JSON files load faster**: a results file of boxes in about 30% less time at one
+  thread, one of masks in 40% less. `hotcoco.Predictions.load` takes half the time on
+  masks, and keeps each one compressed until it is read.
 
 ### Fixed
 

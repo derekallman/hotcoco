@@ -4,7 +4,8 @@
 //! or a parse tree.** A tape-building parser turns every number and bracket
 //! into a node before serde sees any of it, and on COCO files — which are
 //! almost entirely numbers — that tape dwarfs the records it produces.
-//! serde_json streams straight into the structs. And the file is read a
+//! serde_json streams straight into the structs, and an annotation of the common
+//! shape skips serde too (the `scan` module). And the file is read a
 //! block at a time, so a results file that outweighs its own records never
 //! sits in memory beside them.
 //!
@@ -31,6 +32,8 @@
 //! Floats are read with serde_json's `float_roundtrip` feature. Its default
 //! parser is best-effort and can land one ULP off, and an `area` one ULP from
 //! 32² changes an annotation's size bucket.
+
+mod scan;
 
 use std::borrow::Cow;
 use std::fs::File;
@@ -99,7 +102,7 @@ pub(crate) fn read_dataset(path: &Path) -> crate::error::Result<(Dataset, NonFin
 }
 
 /// [`read_dataset`] with each image record read as `I`.
-pub(crate) fn read_dataset_of<I: DeserializeOwned + Send>(
+pub(crate) fn read_dataset_of<I: Record + Send>(
     path: &Path,
 ) -> crate::error::Result<(DatasetOf<I>, NonFinite)> {
     read(path, stream_dataset_of::<I>, dataset_of_whole::<I>)
@@ -335,9 +338,7 @@ fn stream_dataset(src: &mut Source) -> io::Result<Option<Dataset>> {
 }
 
 /// [`stream_dataset`] with each image record read as `I`.
-fn stream_dataset_of<I: DeserializeOwned + Send>(
-    src: &mut Source,
-) -> io::Result<Option<DatasetOf<I>>> {
+fn stream_dataset_of<I: Record + Send>(src: &mut Source) -> io::Result<Option<DatasetOf<I>>> {
     let (mut info, mut licenses) = (InfoBlock::default(), LicensesBlock::default());
     let (mut images, mut annotations, mut categories) = (Vec::new(), Vec::new(), Vec::new());
     let mut pos = src.skip_ws(0)?;
@@ -400,7 +401,7 @@ fn take<T: DeserializeOwned>(
 /// otherwise. `bulk` says the array is the rest of the file, near enough:
 /// its record density projects over what remains, and it is worth parsing
 /// in parallel runs.
-fn take_array<T: DeserializeOwned + Send>(
+fn take_array<T: Record + Send>(
     src: &mut Source,
     pos: usize,
     slot: &mut Vec<T>,
@@ -419,7 +420,7 @@ fn take_array<T: DeserializeOwned + Send>(
 /// offset just past its `]` in the buffer as it then stands. `None` when the
 /// array is not one of objects or the bytes are malformed: the source may
 /// then be part way through the input, and the caller starts over.
-fn stream_array<T: DeserializeOwned + Send>(
+fn stream_array<T: Record + Send>(
     src: &mut Source,
     open: usize,
     bulk: bool,
@@ -568,7 +569,7 @@ const MIN_CHUNK_BYTES: usize = 64 * 1024;
 /// follow it), so the first run to reach a `]` ends the span, every run
 /// before it must hand over exactly at the next run's start, and the runs
 /// that start past the array's end are discarded.
-fn parse_span<T: DeserializeOwned + Send>(
+fn parse_span<T: Record + Send>(
     bytes: &[u8],
     start: usize,
     stop: Option<usize>,
@@ -614,7 +615,7 @@ enum RunEnd {
 /// the array's `]`, whichever comes first. `None` for anything else: not
 /// records, or records that overran the next run's start — a boundary guess
 /// inside a record, a run that began past the array, or a malformed file.
-fn parse_run<T: DeserializeOwned>(
+fn parse_run<T: Record>(
     bytes: &[u8],
     start: usize,
     end: Option<usize>,
@@ -622,7 +623,7 @@ fn parse_run<T: DeserializeOwned>(
     let mut out = Vec::new();
     let mut pos = start;
     let stop = loop {
-        let (record, next) = value_at::<T>(bytes, pos)?.ok()?;
+        let (record, next) = record_at::<T>(bytes, pos)?.ok()?;
         out.push(record);
         pos = skip_ws(bytes, next);
         match bytes.get(pos) {
@@ -646,15 +647,11 @@ fn parse_run<T: DeserializeOwned>(
 /// unless `done` says the bytes are all there is, to the record the bytes
 /// cut off, which is where the next block's parse starts. `None` for bytes
 /// that are not records.
-fn parse_prefix<T: DeserializeOwned>(
-    bytes: &[u8],
-    start: usize,
-    done: bool,
-) -> Option<(Vec<T>, RunEnd)> {
+fn parse_prefix<T: Record>(bytes: &[u8], start: usize, done: bool) -> Option<(Vec<T>, RunEnd)> {
     let mut out = Vec::new();
     let mut pos = start;
     loop {
-        let (record, next) = match value_at::<T>(bytes, pos) {
+        let (record, next) = match record_at::<T>(bytes, pos) {
             Some(Ok(parsed)) => parsed,
             Some(Err(err)) if !err.is_eof() => return None,
             _ if done => return None,
@@ -712,6 +709,31 @@ fn last_record_start(bytes: &[u8], from: usize) -> Option<usize> {
 /// The last byte before `pos` that is not JSON whitespace.
 fn last_non_ws(bytes: &[u8], pos: usize) -> Option<usize> {
     bytes[..pos].iter().rposition(|&b| !is_ws(b))
+}
+
+/// A record of one of a COCO file's arrays.
+pub(crate) trait Record: DeserializeOwned {
+    /// The record whose `{` is at `pos`, and the offset just past it, when a
+    /// direct scanner reads this one. `None` leaves it to serde, which is the
+    /// definition of what any record means.
+    fn scan(_bytes: &[u8], _pos: usize) -> Option<(Self, usize)> {
+        None
+    }
+}
+
+impl Record for Annotation {
+    fn scan(bytes: &[u8], pos: usize) -> Option<(Self, usize)> {
+        scan::annotation(bytes, pos)
+    }
+}
+impl Record for Image {}
+impl Record for Category {}
+
+/// [`value_at`] for a record: scanned directly when it can be.
+fn record_at<T: Record>(bytes: &[u8], pos: usize) -> Option<serde_json::Result<(T, usize)>> {
+    T::scan(bytes, pos)
+        .map(Ok)
+        .or_else(|| value_at::<T>(bytes, pos))
 }
 
 /// One JSON value starting at `pos`, and the offset just past it; `None`
