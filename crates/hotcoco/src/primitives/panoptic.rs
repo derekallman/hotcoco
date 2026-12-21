@@ -232,6 +232,20 @@ impl OverlapsBuilder {
         }
     }
 
+    /// `n` pixels in a row, each `gt` on the ground-truth side and `pred`
+    /// on the prediction side: [`push`](Self::push) `n` times.
+    #[inline]
+    pub(crate) fn push_run(&mut self, gt: u32, pred: u32, n: u64) {
+        let key = pair_key(gt, pred);
+        if key == self.run_key && self.run_len > 0 {
+            self.run_len += n;
+        } else {
+            self.flush();
+            self.run_key = key;
+            self.run_len = n;
+        }
+    }
+
     fn flush(&mut self) {
         let (key, n) = (self.run_key, std::mem::take(&mut self.run_len));
         self.add(key, n);

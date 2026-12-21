@@ -22,6 +22,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   counted faster. `tide_errors` and `confusion_matrix` read their masks the same way.
 - **Matching is faster** when most detections overlap no ground truth enough to match,
   as in an uncut detector output: `evaluate()` on 500,000 boxes takes 30% less time.
+- **Panoptic evaluation is about 20% faster** at one thread on val2017: `PanopticEval`
+  counts overlapping pixels a run of identical pixels at a time.
 
 ### Fixed
 
