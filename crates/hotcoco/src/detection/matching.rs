@@ -215,10 +215,13 @@ pub(super) struct Cells {
     scores: Vec<f64>,
     /// Per pair, per area range: how many ground truths count toward recall.
     num_gt: Vec<u32>,
-    /// Per pair, from a word boundary: `n_areas` blocks of `nd` fields of
-    /// `2 * n_thr` bits — per detection, its matched flag at each threshold,
-    /// then its ignore flag at each. Detection-major because `accumulate()`
-    /// reads a detection's flags at every threshold together.
+    /// Per pair, from a word boundary: `nd` fields of `2 * n_areas * n_thr`
+    /// bits — per detection, its matched flag at each threshold of each area
+    /// range, area-range-major, then its ignore flags in the same order.
+    /// Detection-major because `accumulate()` reads a detection's flags at
+    /// every threshold and area range together: with COCO's 10 thresholds
+    /// and 4 ranges, a detection's matched flags are one read and its ignore
+    /// flags another.
     bits: Vec<u64>,
 }
 
@@ -275,7 +278,7 @@ pub(super) fn arena_index(i: usize) -> u32 {
 }
 
 /// The bit words a pair of `nd` detections takes: `2 * n_thr` flags per
-/// detection per area range, packed end to end.
+/// detection per area range, packed end to end, a detection's together.
 fn words_for(n_thr: usize, n_areas: usize, nd: usize) -> usize {
     (2 * n_thr * n_areas * nd).div_ceil(64)
 }
@@ -575,22 +578,47 @@ impl Cells {
     pub(super) fn block(&self, cell: CellRef) -> Block<'_> {
         debug_assert!(cell.area() < self.n_areas);
         let nd = self.scores(cell.pair()).len();
+        let lanes = self.n_thr * self.n_areas;
         Block {
             words: &self.bits,
-            base: self.pairs[cell.pair()].bits_start as usize * 64
-                + cell.area() * 2 * self.n_thr * nd,
+            base: self.pairs[cell.pair()].bits_start as usize * 64 + cell.area() * self.n_thr,
+            stride: 2 * lanes,
+            ignore_at: lanes,
             nd,
             n_thr: self.n_thr,
         }
     }
+
+    /// Detection `d` of `pair`'s matched flags and ignore flags at every
+    /// evaluate-time threshold of every area range, area range `a`'s
+    /// threshold `t` in bit `a * n_thr + t`: two reads, for thresholds times
+    /// area ranges up to 64, COCO's 40 included.
+    pub(super) fn all_flags(&self, pair: usize, d: usize) -> (u64, u64) {
+        let lanes = self.n_thr * self.n_areas;
+        debug_assert!(lanes <= 64 && d < self.scores(pair).len());
+        let at = self.pairs[pair].bits_start as usize * 64 + d * 2 * lanes;
+        (
+            read_bits(&self.bits, at, lanes),
+            read_bits(&self.bits, at + lanes, lanes),
+        )
+    }
+
+    /// Thresholds and area ranges at evaluate time.
+    pub(super) fn shape(&self) -> (usize, usize) {
+        (self.n_thr, self.n_areas)
+    }
 }
 
-/// One cell's bits: per detection, `n_thr` matched flags then `n_thr` ignore
-/// flags.
+/// One cell's bits: per detection, `n_thr` matched flags at its place in the
+/// detection's field, and `n_thr` ignore flags `ignore_at` bits on.
 pub(super) struct Block<'a> {
     words: &'a [u64],
-    /// Bit offset of the first detection's flags.
+    /// Bit offset of the first detection's matched flags in this cell.
     base: usize,
+    /// Bits from one detection's field to the next.
+    stride: usize,
+    /// Bits from a detection's matched flags to its ignore flags.
+    ignore_at: usize,
     nd: usize,
     n_thr: usize,
 }
@@ -600,35 +628,26 @@ impl Block<'_> {
     /// `rows`, at most 64 of them: threshold `rows.start + i` in bit `i`.
     pub(super) fn matched(&self, d: usize, rows: Range<usize>) -> u64 {
         debug_assert!(rows.end <= self.n_thr);
-        self.field(d, rows)
+        self.field(d, 0, rows)
     }
 
     /// Detection `d`'s `EvalImg::dt_ignore` flags, as [`matched`](Self::matched).
     pub(super) fn ignore(&self, d: usize, rows: Range<usize>) -> u64 {
         debug_assert!(rows.end <= self.n_thr);
-        self.field(d, self.n_thr + rows.start..self.n_thr + rows.end)
+        self.field(d, self.ignore_at, rows)
     }
 
-    /// [`matched`](Self::matched) and [`ignore`](Self::ignore) together. At
-    /// every threshold the two fields are adjacent, so when they fit one word
-    /// — up to 32 thresholds, COCO's 10 included — they are one read.
+    /// [`matched`](Self::matched) and [`ignore`](Self::ignore) together.
     pub(super) fn flags(&self, d: usize, rows: Range<usize>) -> (u64, u64) {
-        let n = self.n_thr;
-        if n > 0 && rows == (0..n) && 2 * n <= 64 {
-            let both = self.field(d, 0..2 * n);
-            let low = u64::MAX >> (64 - n);
-            (both & low, both >> n)
-        } else {
-            (self.matched(d, rows.clone()), self.ignore(d, rows))
-        }
+        (self.matched(d, rows.clone()), self.ignore(d, rows))
     }
 
-    fn field(&self, d: usize, bits: Range<usize>) -> u64 {
-        debug_assert!(d < self.nd && bits.len() <= 64);
+    fn field(&self, d: usize, offset: usize, rows: Range<usize>) -> u64 {
+        debug_assert!(d < self.nd && rows.len() <= 64);
         read_bits(
             self.words,
-            self.base + d * 2 * self.n_thr + bits.start,
-            bits.len(),
+            self.base + d * self.stride + offset + rows.start,
+            rows.len(),
         )
     }
 }
@@ -682,7 +701,7 @@ pub(super) struct CellWriter<'a> {
     n_scores: usize,
     n_words: usize,
     /// The pair being written: its score count, how many of its area ranges
-    /// are in, and the bit cursor within `bits`.
+    /// are in, and where its bits start within `bits`.
     nd: usize,
     areas_done: usize,
     bit: usize,
@@ -735,19 +754,27 @@ impl CellWriter<'_> {
         let mut next = contenders.peekable();
         for (d, &ignored) in ignored_unless_matched.iter().enumerate() {
             if next.next_if_eq(&d).is_none() {
-                self.push_unmatched(ignored);
+                self.push_unmatched(d, ignored);
                 continue;
             }
-            for flags in [matched, ignore] {
+            let (m_at, i_at) = self.fields_of(d);
+            for (flags, at) in [(matched, m_at), (ignore, i_at)] {
                 for rows in (0..self.n_thr).step_by(64) {
                     let len = (self.n_thr - rows).min(64);
                     let word = (0..len).fold(0, |w, t| w | u64::from(flags[(rows + t, d)]) << t);
-                    write_bits(self.bits, self.bit, len, word);
-                    self.bit += len;
+                    write_bits(self.bits, at + rows, len, word);
                 }
             }
         }
         self.areas_done += 1;
+    }
+
+    /// Where detection `d`'s matched flags and ignore flags under the current
+    /// area range start.
+    fn fields_of(&self, d: usize) -> (usize, usize) {
+        let lanes = self.n_thr * self.n_areas;
+        let m_at = self.bit + d * 2 * lanes + self.areas_done * self.n_thr;
+        (m_at, m_at + lanes)
     }
 
     /// [`push_area`](Self::push_area) from the matcher's own result: detection
@@ -773,9 +800,10 @@ impl CellWriter<'_> {
         let mut next = contenders.iter().copied().enumerate().peekable();
         for (d, &ignored) in ignored_unless_matched.iter().enumerate() {
             let Some((ci, _)) = next.next_if(|&(_, c)| c == d) else {
-                self.push_unmatched(ignored);
+                self.push_unmatched(d, ignored);
                 continue;
             };
+            let (m_at, i_at) = self.fields_of(d);
             for rows in (0..self.n_thr).step_by(64) {
                 let len = (self.n_thr - rows).min(64);
                 let (mut matched, mut ignore) = (0u64, 0u64);
@@ -787,10 +815,9 @@ impl CellWriter<'_> {
                     matched |= u64::from(m) << t;
                     ignore |= u64::from(i) << t;
                 }
-                write_bits(self.bits, self.bit + rows, len, matched);
-                write_bits(self.bits, self.bit + self.n_thr + rows, len, ignore);
+                write_bits(self.bits, m_at + rows, len, matched);
+                write_bits(self.bits, i_at + rows, len, ignore);
             }
-            self.bit += 2 * self.n_thr;
         }
         self.areas_done += 1;
     }
@@ -802,23 +829,22 @@ impl CellWriter<'_> {
         debug_assert!(self.areas_done < self.n_areas);
         self.num_gt[(self.n_pairs - 1) * self.n_areas + self.areas_done] = num_gt;
         for d in 0..self.nd {
-            self.push_unmatched(ignored(d));
+            self.push_unmatched(d, ignored(d));
         }
         self.areas_done += 1;
     }
 
-    /// The next detection's flags when nothing matches it: ignored at every
+    /// Detection `d`'s flags when nothing matches it: ignored at every
     /// threshold, or at none.
-    fn push_unmatched(&mut self, ignored: bool) {
-        // The arena starts zeroed, so the matched flags need only be skipped.
-        self.bit += self.n_thr;
+    fn push_unmatched(&mut self, d: usize, ignored: bool) {
+        // The arena starts zeroed, so the matched flags need no write.
         if ignored {
+            let (_, i_at) = self.fields_of(d);
             for rows in (0..self.n_thr).step_by(64) {
                 let len = (self.n_thr - rows).min(64);
-                write_bits(self.bits, self.bit + rows, len, u64::MAX >> (64 - len));
+                write_bits(self.bits, i_at + rows, len, u64::MAX >> (64 - len));
             }
         }
-        self.bit += self.n_thr;
     }
 
     /// Whether every arena window is written to its end.
@@ -1697,6 +1723,22 @@ mod tests {
                     assert_eq!(cells.num_gt(cell) as usize, num_gt, "{label}: num_gt");
                     let block = cells.block(cell);
                     for d in 0..e.dt_scores.len() {
+                        // The two-word read `accumulate()` takes sees what
+                        // the block sees, at this range's lanes.
+                        if t * n_areas <= 64 {
+                            let (m, i) = cells.all_flags(pair, d);
+                            let lanes = |w: u64| (w >> (a * t)) & ((1 << t) - 1);
+                            assert_eq!(
+                                lanes(m),
+                                block.matched(d, 0..t),
+                                "{label}: det {d} matched word"
+                            );
+                            assert_eq!(
+                                lanes(i),
+                                block.ignore(d, 0..t),
+                                "{label}: det {d} ignore word"
+                            );
+                        }
                         for ti in 0..t {
                             assert_eq!(
                                 block.matched(d, ti..ti + 1) == 1,

@@ -24,6 +24,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   as in an uncut detector output, and an area range that ignores the same ground truths
   as an earlier one reuses its matches: `evaluate()` on 500,000 boxes takes 40% less time
   at one thread.
+- **`accumulate()` is about 10% faster**: each detection's flags under every area range
+  are stored together, two words a detection at COCO's settings. `StreamingEval` state
+  that an earlier version wrote, through `to_bytes()` or a pickle, is refused with an
+  error, as the state format says.
 - **Ground truth with polygons loads about 30% faster**: a JSON file's polygons wait as
   text until they are used, so a box evaluation never reads them. A bad polygon is
   still an error at load. In Rust, these load as the new `Segmentation::PolygonText`;

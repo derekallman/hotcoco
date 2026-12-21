@@ -189,3 +189,61 @@ fn the_per_threshold_sweep_writes_what_the_fused_sweep_writes() {
         );
     }
 }
+
+/// Narrowing `params` between `evaluate()` and `accumulate()` — thresholds
+/// that start past the first, area ranges reordered and cut — reads each
+/// kept threshold and range out of the evaluated cells, where the fused sweep
+/// shifts them out of a detection's flags. A threshold or range matches on
+/// its own, so it must come out as evaluating the narrowed `params` does.
+#[test]
+fn narrowed_params_read_what_evaluating_them_writes() {
+    let mut rng = StdRng::seed_from_u64(0x5A1);
+    let (ten, _, _) = thresholds();
+    for trial in 0..6 {
+        let (gt, dt) = datasets(&mut rng, true);
+        let new = || COCOeval::new(Arc::clone(&gt), Arc::clone(&dt), IouType::Bbox);
+        let ranges = new().params.area_ranges.clone();
+        let (iou_thrs, area_ranges) = match trial % 3 {
+            0 => (ten[2..6].to_vec(), ranges.clone()),
+            1 => (ten.clone(), vec![ranges[3].clone(), ranges[0].clone()]),
+            _ => (
+                ten[1..4].to_vec(),
+                vec![ranges[2].clone(), ranges[1].clone()],
+            ),
+        };
+        let mut narrowed = new();
+        narrowed.evaluate().unwrap();
+        narrowed.params.iou_thrs = iou_thrs.clone();
+        narrowed.params.area_ranges = area_ranges.clone();
+        narrowed.accumulate();
+        let mut fresh = new();
+        fresh.params.iou_thrs = iou_thrs;
+        fresh.params.area_ranges = area_ranges;
+        fresh.evaluate().unwrap();
+        fresh.accumulate();
+        let (a, b) = (
+            narrowed.accumulated().unwrap(),
+            fresh.accumulated().unwrap(),
+        );
+        assert_eq!(
+            (a.shape.t, a.shape.r, a.shape.k, a.shape.a, a.shape.m),
+            (b.shape.t, b.shape.r, b.shape.k, b.shape.a, b.shape.m),
+            "trial {trial}: shape"
+        );
+        for (name, x, y) in [
+            ("precision", &a.precision, &b.precision),
+            ("scores", &a.scores, &b.scores),
+            ("recall", &a.recall, &b.recall),
+        ] {
+            let first = x
+                .iter()
+                .zip(y)
+                .position(|(p, q)| p.to_bits() != q.to_bits());
+            assert_eq!(first, None, "trial {trial}: {name} differs");
+        }
+        assert!(
+            a.precision.iter().any(|&p| p > 0.0),
+            "trial {trial}: nothing was matched, so nothing was compared"
+        );
+    }
+}
