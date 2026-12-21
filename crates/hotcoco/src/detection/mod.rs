@@ -227,9 +227,6 @@ pub struct COCOeval {
     /// What the last `evaluate()` saw; `None` until it runs.
     eval_inputs: Option<evaluate::EvalInputs>,
     ious: HashMap<(u64, u64), matching::IouMatrix>,
-    /// Per-annotation RLEs for segm runs, rebuilt by each `evaluate()` (like
-    /// `ious`) and `None` for every other geometry. See [`iou::SegmRles`].
-    segm_rles: Option<iou::SegmRles>,
     pub(crate) eval: Option<AccumulatedEval>,
     pub(crate) stats: Option<Vec<f64>>,
     /// Which run `eval` and `stats` describe — see [`Stage`].
@@ -273,7 +270,6 @@ impl Drop for COCOeval {
                 self.eval_inputs.take(),
                 std::mem::take(&mut self.eval_imgs),
                 std::mem::take(&mut self.default_eval_imgs),
-                self.segm_rles.take(),
             );
             crate::primitives::sim::drop_in_background(state);
         }
@@ -358,7 +354,6 @@ impl COCOeval {
             cells: matching::Cells::default(),
             eval_inputs: None,
             ious: HashMap::new(),
-            segm_rles: None,
             eval: None,
             stats: None,
             stage: Stage::New,

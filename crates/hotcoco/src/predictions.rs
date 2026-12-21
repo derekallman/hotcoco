@@ -408,6 +408,27 @@ pub(crate) fn read_results_file(
     context: &str,
 ) -> Result<(Vec<Annotation>, Option<String>)> {
     let (anns, non_finite) = crate::json::read_results(path)?;
+    Ok((anns, results_note(path, context, non_finite)?))
+}
+
+/// [`read_results_file`], with a file of box results read as
+/// [`BoxRow`](crate::json::BoxRow)s: the same file, read once, with the same
+/// errors and warning.
+pub(crate) fn read_results_rows_file(
+    path: &Path,
+    context: &str,
+) -> Result<(crate::json::BoxResults, Option<String>)> {
+    let (results, non_finite) = crate::json::read_results_rows(path)?;
+    Ok((results, results_note(path, context, non_finite)?))
+}
+
+/// The error for a NaN score in a results file, or the warning for the
+/// non-finite tokens read as `null`.
+fn results_note(
+    path: &Path,
+    context: &str,
+    non_finite: crate::json::NonFinite,
+) -> Result<Option<String>> {
     if let Some(line) = non_finite.nan_score_line {
         return Err(Error::InvalidInput(format!(
             "{context}{} has a NaN score at line {line}. {NAN_SCORE_WHY}",
@@ -415,13 +436,12 @@ pub(crate) fn read_results_file(
         )));
     }
     let n = non_finite.rewritten;
-    let warning = (n > 0).then(|| {
+    Ok((n > 0).then(|| {
         format!(
             "normalized {n} non-finite float value(s) (NaN/Infinity) to null while loading {}",
             path.display()
         )
-    });
-    Ok((anns, warning))
+    }))
 }
 
 #[cfg(test)]

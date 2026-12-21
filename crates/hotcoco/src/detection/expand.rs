@@ -137,6 +137,15 @@ fn segmentation_digest(seg: &Segmentation, h: &mut DefaultHasher) {
                 floats(h, poly);
             }
         }
+        Segmentation::PolygonText(text) => {
+            // Hashed as the polygons it reads as.
+            let polys = text.polygons();
+            0u8.hash(h);
+            polys.len().hash(h);
+            for poly in &polys {
+                floats(h, poly);
+            }
+        }
         Segmentation::Rect(bbox) => {
             1u8.hash(h);
             floats(h, bbox);

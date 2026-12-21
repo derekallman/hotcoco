@@ -19,6 +19,10 @@ TorchMetrics' float32 threshold grids — with each library called the way that
 adapter calls it. No JSON is read, so "load" there is the cost of turning
 columns into the library's own dataset.
 
+`--workload model` reads files again, with detections shaped like a model's (see
+`model_shaped.py`): 100 per image, real mask shapes. The default workload's masks
+are all rectangles, so use this one for anything that touches masks or loading.
+
 Usage:
     uv run python scripts/bench.py
     uv run python scripts/bench.py --scale 10
@@ -26,8 +30,10 @@ Usage:
     uv run python scripts/bench.py --impls pycocotools hotcoco --reps 1
     uv run python scripts/bench.py --workload arrays --impls vernier hotcoco
     uv run python scripts/bench.py --workload arrays --threads 1
+    uv run python scripts/bench.py --workload model --threads 1
     just bench
     just bench-arrays
+    just bench-model
 """
 
 import argparse
@@ -43,6 +49,7 @@ import tempfile
 import time
 from concurrent.futures import ProcessPoolExecutor
 
+import model_shaped
 import numpy as np
 import pycocotools.mask as mask_utils
 from helpers import VAL2017, suppress_output
@@ -62,7 +69,11 @@ IMPORT_NAME = {
     "ultrafast": "ultrafast_pycocotools",
     "vernier": "vernier",
     "hotcoco": "hotcoco",
+    "hotcoco-native": "hotcoco",
 }
+# The model workload: who is timed by default (pycocotools takes 30 s a run), and its rows.
+MODEL_IMPLS = ["ultrafast", "vernier", "hotcoco", "hotcoco-native"]
+MODEL_ROWS = ["bbox", "segm", "keypoints", "segm-44k"]
 
 # The arrays workload: who is timed, and its fixed shape.
 ARRAY_IMPLS = ["pycocotools", "vernier", "hotcoco"]
@@ -282,12 +293,16 @@ def _run_cell(impl, iou_type, gt_path, dt_path):
         return t_load, time.perf_counter() - t0, float(ev.stats[0])
 
     if impl == "vernier":
-        from vernier.instance import Bbox, CocoDataset, Evaluator, Keypoints, Segm
+        from vernier.instance import Bbox, Evaluator, Keypoints, Segm
 
         kind = {"bbox": Bbox, "segm": Segm, "keypoints": Keypoints}[iou_type]()
         t0 = time.perf_counter()
+        # Bytes, as vernier's own runner passes them: `evaluate` then parses both
+        # files on its thread budget. A `CocoDataset` parses on one thread first,
+        # which doubled its 8-thread time in tables up to 2026-12-20. Parsing
+        # therefore counts as eval here; compare totals.
         with open(gt_path, "rb") as f:
-            gt = CocoDataset.from_json(f.read())
+            gt = f.read()
         with open(dt_path, "rb") as f:
             dt = f.read()
         t_load = time.perf_counter() - t0
@@ -313,6 +328,21 @@ def _run_cell(impl, iou_type, gt_path, dt_path):
         ev.accumulate()
         ev.summarize()
         return t_load, time.perf_counter() - t0, float(ev.stats[0])
+
+    if impl == "hotcoco-native":
+        import hotcoco
+        from hotcoco.detection import DetectionEval
+
+        geometry = {"bbox": "box", "segm": "mask", "keypoints": "keypoints"}[iou_type]
+        t0 = time.perf_counter()
+        gt = hotcoco.Dataset.load(gt_path)
+        dt = hotcoco.Predictions.load(dt_path)
+        t_load = time.perf_counter() - t0
+        t0 = time.perf_counter()
+        ev = DetectionEval(geometry)
+        ev.update(gt, dt)
+        ap = ev.compute().metrics["AP"]
+        return t_load, time.perf_counter() - t0, float(ap)
 
     raise SystemExit(f"unknown impl {impl!r}")
 
@@ -573,6 +603,33 @@ def main_arrays(args):
     _print_wall()
 
 
+def main_model(args):
+    """The `--workload model` tables: total time, then peak memory, per library."""
+    t0 = time.perf_counter()
+    files = model_shaped.ensure()
+    SETUP[0] += time.perf_counter() - t0
+    impls = [i for i in args.impls if _installed(i)]
+    rows = [r for r in MODEL_ROWS if r.split("-")[0] in args.types]
+    print("\nCOCO val2017, model-shaped detections: 500,000 boxes or masks, 100,000 keypoint")
+    print(f"detections, and the 44k parity results. {_threads()} thread(s).")
+    print(f"Per-cell median of {args.reps} fresh-process run(s): load + eval, then peak MB.")
+    results = {}
+    for name in rows:
+        iou_type, gt_path, dt_path = files[name]
+        for impl, r in run_cells(impls, iou_type, gt_path, dt_path, args.reps).items():
+            results[(name, impl)] = r
+    header = f"  {'Row':<12}" + "".join(f"{i:>18}" for i in impls)
+    print(header)
+    for name in rows:
+        cells = [results[(name, i)] for i in impls]
+        times = ["-" if c is None else f"{1e3 * (c['load'] + c['eval']):.0f} ms" for c in cells]
+        peaks = ["-" if c is None else f"{c['rss_mb']:.0f} MB" for c in cells]
+        print(f"  {name:<12}" + "".join(f"{t:>18}" for t in times))
+        print(f"  {'':<12}" + "".join(f"{m:>18}" for m in peaks))
+        _print_ap_spread(results, name, impls, 12)
+    _print_wall()
+
+
 def parse_args():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument(
@@ -592,9 +649,9 @@ def parse_args():
     p.add_argument(
         "--impls",
         nargs="+",
-        choices=IMPLS,
-        default=IMPLS,
-        help="Libraries to run (default: all five; a library that is not installed is skipped)",
+        choices=[*IMPLS, "hotcoco-native"],
+        help="Libraries to run (default: all five, or the Rust engines for --workload model; "
+        "a library that is not installed is skipped)",
     )
     p.add_argument(
         "--reps",
@@ -612,11 +669,12 @@ def parse_args():
     )
     p.add_argument(
         "--workload",
-        choices=["files", "arrays"],
+        choices=["files", "arrays", "model"],
         default="files",
         help="files: JSON ground truth and results (default). arrays: the RF-DETR "
         "compute() shape, boxes passed as in-memory columns; --scale, --types, and "
-        "--phases do not apply",
+        "--phases do not apply. model: files of detections shaped like a model's; "
+        "--scale and --phases do not apply",
     )
     p.add_argument(
         "--threads", type=int, metavar="N", help="Thread budget for every library that takes one (default: all cores)"
@@ -630,12 +688,16 @@ def main():
     if args._child:
         _child_main(*args._child)
         return
+    args.impls = args.impls or (MODEL_IMPLS if args.workload == "model" else IMPLS)
     if args.threads:
         # Children inherit both: rayon reads the first (hotcoco, ultrafast),
         # `_threads` the second (vernier takes its budget as an argument).
         os.environ["RAYON_NUM_THREADS"] = os.environ["BENCH_THREADS"] = str(args.threads)
     if args.workload == "arrays":
         main_arrays(args)
+        return
+    if args.workload == "model":
+        main_model(args)
         return
 
     n_dets = BASE_DETS * args.scale

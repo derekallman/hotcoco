@@ -11,6 +11,37 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Changed
 
+- **Polygon masks are drawn about 3× faster**, with the same pixels. Evaluating val2017's
+  instance masks from files takes 45% less time at one thread. `mask.frPyObjects`,
+  `COCO.annToRLE`, and every segm evaluation use it.
+- **JSON files load faster**: a results file of boxes in about 30% less time at one
+  thread, one of masks in 40% less. `hotcoco.Predictions.load` takes half the time on
+  masks, and keeps each one compressed until it is read. This holds for records with
+  COCO's own keys; a record with any other key, such as `file_name`, loads as before.
+- **A mask evaluation takes about half the memory.** Masks are decoded one image and
+  category at a time instead of all up front, and the pixels two masks share are
+  counted faster. `tide_errors` and `confusion_matrix` read their masks the same way.
+- **Matching is faster** when most detections overlap no ground truth enough to match,
+  as in an uncut detector output, and an area range that ignores the same ground truths
+  as an earlier one reuses its matches: `evaluate()` on 500,000 boxes takes 40% less time
+  at one thread.
+- **`accumulate()` is about 10% faster**: each detection's flags under every area range
+  are stored together, two words a detection at COCO's settings. `StreamingEval` state
+  that an earlier version wrote, through `to_bytes()` or a pickle, is refused with an
+  error, as the state format says.
+- **Ground truth with polygons loads about 30% faster**: a JSON file's polygons wait as
+  text until they are used, so a box evaluation never reads them. An indented file's
+  are read at load, as before. A bad polygon is still an error at load. In Rust, these
+  load as the new `Segmentation::PolygonText`; `Segmentation::polygons` and `to_rle`
+  read it as they read `Polygon`.
+- **Box results files load faster**: `hotcoco.Predictions.load` reads 500,000 boxes in
+  about 25% less time, and `loadRes("file.json")` in about 45% less, both at one thread.
+  A file of box-only records with COCO's own keys is read as compact rows, and `loadRes`
+  keeps it as columns, as it keeps an array, until something reads the annotations. A
+  list of dicts, and a file with any other key or a mask, loads as before.
+- **Panoptic evaluation is about 20% faster** at one thread on val2017: `PanopticEval`
+  counts overlapping pixels a run of identical pixels at a time.
+
 ### Fixed
 
 ## [1.6.2] - 2026-12-16

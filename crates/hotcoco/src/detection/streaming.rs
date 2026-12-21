@@ -463,7 +463,15 @@ impl StreamingEval {
                                 ignore.row_mut(t)[d] = block.ignore(d, t..t + 1) != 0;
                             }
                         }
-                        writer.push_area(live.num_gt(cell), &matched, &ignore);
+                        // Every detection is read from the matrices.
+                        let nd = scores.len();
+                        writer.push_area(
+                            live.num_gt(cell),
+                            0..nd,
+                            &vec![false; nd],
+                            &matched,
+                            &ignore,
+                        );
                     }
                 }
             },
@@ -674,7 +682,7 @@ impl StreamingEval {
 /// Swap each area-less polygon or rectangle ground truth's segmentation for
 /// the RLE it rasterizes to, so it is rasterized once per batch instead of
 /// twice: the evaluator's area fill needs the mask for the area, and
-/// `evaluate()`'s `SegmRles::prepare` needs it again for the IoUs. Both read
+/// `evaluate()` needs it again for the IoUs. Both read
 /// the RLE back through `ann_to_rle` unchanged — the same mask, a copy rather
 /// than a rasterization. An annotation that cannot be rasterized (no image
 /// size) keeps its polygon, for `check_inputs` to report.
@@ -689,7 +697,11 @@ fn keep_rasterized_masks_of_arealess(gt: &mut COCO) {
             ann.area.is_none()
                 && matches!(
                     ann.segmentation,
-                    Some(Segmentation::Polygon(_) | Segmentation::Rect(_))
+                    Some(
+                        Segmentation::Polygon(_)
+                            | Segmentation::PolygonText(_)
+                            | Segmentation::Rect(_)
+                    )
                 )
         })
         .filter_map(|(i, ann)| Some((i, gt.ann_to_rle(ann)?)))
@@ -706,7 +718,8 @@ const STATE_MAGIC: &[u8; 4] = b"HCSE";
 /// Bumped whenever the bytes `to_bytes` writes change meaning, so older bytes
 /// are refused rather than misread; `state_bytes_are_pinned` fails until it is.
 /// 2: each detection's matched and ignore flags are stored together.
-const STATE_VERSION: u32 = 2;
+/// 3: and its flags under every area range, rather than a block per range.
+const STATE_VERSION: u32 = 3;
 
 /// What precedes the arenas in a saved state. Floats are stored as their bit
 /// patterns: JSON has no spelling for an infinite area bound, and a round trip
@@ -1274,7 +1287,7 @@ mod tests {
         });
         assert_eq!(bytes[4..8], STATE_VERSION.to_le_bytes());
         assert_eq!(
-            fnv1a, 0xb111_1c56_d118_cce4,
+            fnv1a, 0xe2f0_b5c6_c5a7_882e,
             "to_bytes changed: if the layout or meaning changed, bump STATE_VERSION; \
              then pin {fnv1a:#018x}"
         );

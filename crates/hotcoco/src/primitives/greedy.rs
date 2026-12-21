@@ -349,27 +349,61 @@ pub fn greedy_match_masked(
 ) -> GreedyMatches {
     let mut out = GreedyMatches::default();
     greedy_match_into(
-        iou_flat,
-        d,
-        g,
+        (iou_flat, d, g),
         num_gt_not_ignored,
         masks,
         iou_thrs,
+        &mut Candidates::default(),
         &mut out,
     );
     out
 }
 
-/// [`greedy_match_masked`] into `out`, reusing its buffers: the detection
-/// driver matches one small cell after another, and allocating the result per
-/// cell cost more than matching it.
+/// The ground truths each detection reaches the lowest threshold with: every
+/// other pair matches at no threshold. Few are left of a detector's output, so
+/// the scan of each threshold reads these and not the whole matrix.
+#[derive(Default)]
+pub(crate) struct Candidates {
+    /// `(ground truth, IoU)`, ascending within a detection.
+    pairs: Vec<(usize, f64)>,
+    /// Per detection that has any: its index, and where its pairs with
+    /// non-ignored ground truths and all its pairs end.
+    detections: Vec<(usize, usize, usize)>,
+}
+
+impl Candidates {
+    fn fill(&mut self, (iou_flat, g): (&[f64], usize), num_gt_not_ignored: usize, lowest: f64) {
+        self.pairs.clear();
+        self.detections.clear();
+        if g == 0 {
+            return;
+        }
+        for (di, row) in iou_flat.chunks_exact(g).enumerate() {
+            let start = self.pairs.len();
+            let mut phase1_end = start;
+            for (gi, &iou) in row.iter().enumerate() {
+                // False for a NaN, as each scan's own comparison is.
+                if iou >= lowest {
+                    self.pairs.push((gi, iou));
+                    phase1_end += usize::from(gi < num_gt_not_ignored);
+                }
+            }
+            if self.pairs.len() > start {
+                self.detections.push((di, phase1_end, self.pairs.len()));
+            }
+        }
+    }
+}
+
+/// [`greedy_match_masked`] into `out`, reusing its buffers and `candidates`':
+/// the detection driver matches one small cell after another, and allocating
+/// the result per cell cost more than matching it.
 pub(crate) fn greedy_match_into(
-    iou_flat: &[f64],
-    d: usize,
-    g: usize,
+    (iou_flat, d, g): (&[f64], usize, usize),
     num_gt_not_ignored: usize,
     masks: GtMasks<'_>,
     iou_thrs: &[f64],
+    candidates: &mut Candidates,
     out: &mut GreedyMatches,
 ) {
     assert_eq!(
@@ -422,28 +456,32 @@ pub(crate) fn greedy_match_into(
                 .count()
     });
 
+    let lowest = iou_thrs.iter().copied().fold(f64::INFINITY, f64::min);
+    candidates.fill((iou_flat, g), num_gt_not_ignored, lowest);
+
     for (ti, &iou_thr) in iou_thrs.iter().enumerate() {
-        // One row borrow per threshold keeps the T×D×G inner scans on plain
-        // slice indexing instead of paying the strided-index arithmetic and
-        // bounds check on every probe.
+        // One row borrow per threshold keeps the inner scans on plain slice
+        // indexing instead of paying the strided-index arithmetic and bounds
+        // check on every probe.
         let dt_row = dt_gt.row_mut(ti);
         let gt_row = gt_matched.row_mut(ti);
         let mut open = takeable;
-        for (di, dt_slot) in dt_row.iter_mut().enumerate() {
+        let mut start = 0;
+        for &(di, phase1_end, end) in &candidates.detections {
             if open == Some(0) {
                 break;
             }
-            let base = di * g;
+            let phase1 = &candidates.pairs[start..phase1_end];
+            let phase2 = &candidates.pairs[phase1_end..end];
+            start = end;
             let mut best_iou = iou_thr;
             let mut best_gi: Option<usize> = None;
 
             // Phase 1: non-ignored GTs — highest-IoU available match.
-            for gi in 0..num_gt_not_ignored {
-                if gt_row[gi] && !rematchable.get(gi).copied().unwrap_or(false) {
-                    continue;
-                }
-                let iou_val = iou_flat[base + gi];
-                if iou_val >= best_iou {
+            for &(gi, iou_val) in phase1 {
+                if iou_val >= best_iou
+                    && (!gt_row[gi] || rematchable.get(gi).copied().unwrap_or(false))
+                {
                     best_iou = iou_val;
                     best_gi = Some(gi);
                 }
@@ -451,15 +489,11 @@ pub(crate) fn greedy_match_into(
 
             // Phase 2: ignored GTs — only if phase 1 found no match.
             if best_gi.is_none() {
-                for gi in num_gt_not_ignored..g {
-                    if !phase2_eligible.get(gi).copied().unwrap_or(true) {
-                        continue;
-                    }
-                    if gt_row[gi] && !rematchable.get(gi).copied().unwrap_or(false) {
-                        continue;
-                    }
-                    let iou_val = iou_flat[base + gi];
-                    if iou_val >= best_iou {
+                for &(gi, iou_val) in phase2 {
+                    if iou_val >= best_iou
+                        && phase2_eligible.get(gi).copied().unwrap_or(true)
+                        && (!gt_row[gi] || rematchable.get(gi).copied().unwrap_or(false))
+                    {
                         best_iou = iou_val;
                         best_gi = Some(gi);
                     }
@@ -467,7 +501,7 @@ pub(crate) fn greedy_match_into(
             }
 
             if let Some(gi) = best_gi {
-                *dt_slot = Some(gi);
+                dt_row[di] = Some(gi);
                 gt_row[gi] = true;
                 // Without a rematchable ground truth, the scans skip a taken
                 // one, so this match used up a ground truth that was open.

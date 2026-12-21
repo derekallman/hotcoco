@@ -491,8 +491,25 @@ impl PyCOCO {
         let inner = self.live.get(py)?;
         // An array of boxes alone stays the columns it is, its records built
         // only when something reads them; with masks, the records hold them.
+        // So does a results file of boxes alone.
         if segmentation.is_none() {
-            if let Some(columns) = columns_from_array(&inner, res, "load_res")? {
+            let columns = match res.extract::<String>() {
+                // The file is read once, whichever way it loads.
+                Ok(path) => match hotcoco_core::DetectionColumns::from_results_file(
+                    Arc::clone(&inner),
+                    Path::new(&path),
+                )
+                .map_err(to_pyerr)?
+                {
+                    hotcoco_core::ResultsFile::Columns(columns) => Some(columns),
+                    hotcoco_core::ResultsFile::Records(coco) => {
+                        warn_on_load(py, coco.load_warnings())?;
+                        return Ok(self.derived(coco));
+                    }
+                },
+                Err(_) => columns_from_array(&inner, res, "load_res")?,
+            };
+            if let Some(columns) = columns {
                 warn_on_load(py, columns.load_warnings())?;
                 return Ok(self.derived_live(live::LiveDataset::columns(Arc::new(columns))));
             }

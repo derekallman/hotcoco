@@ -51,6 +51,18 @@ bench: build
 bench-arrays: build
     uv run python scripts/bench.py --workload arrays --impls vernier hotcoco
 
+# Benchmark files of detections shaped like a model's: 100 per image, real mask shapes
+bench-model: build
+    uv run python scripts/bench.py --workload model --threads 1
+    uv run python scripts/bench.py --workload model
+
+# Dump every result array to FILE, or compare two dumps bit for bit
+results-dump file:
+    uv run python scripts/same_results.py dump {{file}}
+
+results-compare a b:
+    uv run python scripts/same_results.py compare {{a}} {{b}}
+
 # Download COCO val2017 annotations + generate parity result files (~240 MB)
 download-coco:
     uv run python scripts/download_coco.py

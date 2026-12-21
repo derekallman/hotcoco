@@ -4,12 +4,14 @@
 
 Five libraries evaluate COCO-format detections from Python; three of them are
 Rust engines. Versions: pycocotools 2.0.11, faster-coco-eval 1.8.0,
-ultrafast-pycocotools 0.1.14, vernier 0.6.0, hotcoco `main` (1.5 development).
+ultrafast-pycocotools 0.1.14, vernier 0.6.0, hotcoco `main` (1.5 development). The
+arm64 segm entries were measured again on 2026-12-20, with ultrafast-pycocotools 0.1.20
+and vernier 0.6.2.
 
 | Feature | pycocotools | faster-coco-eval | ultrafast-pycocotools | vernier | hotcoco |
 |---------|-------------|------------------|-----------------------|---------|---------|
 | **Installation** | Prebuilt wheels | Prebuilt wheels | Prebuilt wheels | Prebuilt wheels | Prebuilt wheels — `pip install` just works |
-| **Metric parity** | Reference | Exact | `precision`/`recall`/`scores` bit-identical on x86-64; segm differs on arm64 (see [Segmentation](#segmentation)) | Bit-identical in `parity_mode="strict"` on x86-64; segm differs on arm64 | `precision`/`recall`/`scores` bit-identical on x86-64 and arm64; summary metrics bit-identical (measured on arm64) |
+| **Metric parity** | Reference | Exact | `precision`/`recall`/`scores` bit-identical on x86-64; segm precision bit-identical on arm64 in 0.1.20 (see [Segmentation](#segmentation)) | Bit-identical in `parity_mode="strict"` on x86-64; segm differs on arm64 | `precision`/`recall`/`scores` bit-identical on x86-64 and arm64; summary metrics bit-identical (measured on arm64) |
 | **LVIS evaluation** | No | Yes — via `lvis_style=True` flag | Yes — via `lvis_style=True` flag | Yes — federated AP | Yes — 13 metrics, `LVISeval` class, `init_as_lvis()` |
 | **Open Images, oriented boxes** | No | No | No | No | Yes — Challenge protocol with group-of; OBB IoU |
 | **Panoptic, semantic** | No | No | No | Yes — PQ, mIoU | PQ/SQ/RQ matching panopticapi ([parity](#panoptic)), from PNG files or from masks with no PNG files; mIoU/fwIoU/mAcc/aAcc matching mmsegmentation ([parity](#semantic)), from arrays or PNG label maps |
@@ -37,12 +39,12 @@ ultrafast-pycocotools 0.1.14, vernier 0.6.0, hotcoco `main` (1.5 development).
 **Dataset:** COCO val2017 — 5,000 images
 **Detections:** 36,781 synthetic — see [Methodology](#methodology)
 **Timing:** Wall clock time — per-cell median of 3 runs, each in a fresh process, at
-both 1× and 10×, captured back to back in one session (2026-11-18). Absolute times
+both 1× and 10×, captured back to back in one session (2026-12-20). Absolute times
 drift between captures on this machine, so compare them only within a table; the
 speedup ratios are not affected. Peak memory is each process's own resident set.
-**Versions:** pycocotools 2.0.11, faster-coco-eval 1.8.0, ultrafast-pycocotools 0.1.14,
-vernier 0.6.0, hotcoco `main` (1.5 development). Every library that takes a thread
-count gets all eight cores.
+**Versions:** pycocotools 2.0.11, faster-coco-eval 1.8.0, ultrafast-pycocotools 0.1.20,
+vernier 0.6.2, hotcoco `main` (after 1.6.2). Every library that takes a thread
+count gets all eight cores, except where a table says one thread.
 
 ### Results (1x detections)
 
@@ -55,9 +57,9 @@ to pycocotools'. Chart drawn with <code>hotcoco.plot</code>.</figcaption>
 
 | Eval Type | pycocotools | faster-coco-eval | ultrafast-pycocotools | vernier | hotcoco |
 |-----------|-------------|------------------|-----------------------|---------|---------|
-| bbox      | 4.85s | 0.88s (5.5×) | 0.06s (75.0×) | 0.07s (71.3×) | **0.04s (133.5×)** |
-| segm      | 5.68s | 2.50s (2.3×) | 0.09s (61.7×) | 0.13s (44.7×) | **0.05s (113.7×)** |
-| keypoints | 2.28s | 0.92s (2.5×) | 0.07s (34.2×) | 0.06s (35.8×) | **0.04s (57.7×)** |
+| bbox      | 4.85s | 0.89s (5.5×) | **0.03s (173.4×)** | 0.03s (159.5×) | 0.03s (160.2×) |
+| segm      | 5.66s | 2.48s (2.3×) | 0.04s (133.5×) | 0.06s (95.1×) | **0.04s (154.2×)** |
+| keypoints | 2.26s | 0.92s (2.5×) | **0.03s (69.4×)** | 0.03s (66.3×) | 0.03s (65.3×) |
 
 Speedups in parentheses are vs pycocotools.
 
@@ -65,14 +67,15 @@ Peak resident memory, same runs (MB):
 
 | Eval Type | pycocotools | faster-coco-eval | ultrafast-pycocotools | vernier | hotcoco |
 |-----------|-------------|------------------|-----------------------|---------|---------|
-| bbox      | 741 | 634 | 100 | 142 | 124 |
-| segm      | 756 | 717 | 121 | 159 | 142 |
-| keypoints | 324 | 319 | 112 | 144 | 106 |
+| bbox      | 751 | 633 | 102 | 152 | 122 |
+| segm      | 764 | 717 | 122 | 182 | 131 |
+| keypoints | 325 | 318 | 111 | 155 | 102 |
 
-The three Rust engines are 34–133× ahead of pycocotools, and hotcoco is
-fastest on every row. On memory it sits below vernier and within about 1.25×
-of ultrafast-pycocotools, which parses detections straight into columnar
-arrays while hotcoco materializes one annotation record per detection.
+The three Rust engines are 65–173× ahead of pycocotools and close to each other.
+hotcoco is fastest on segm, and ultrafast-pycocotools on bbox and keypoints. On memory,
+hotcoco sits below vernier on every row, and within about 1.2× of
+ultrafast-pycocotools, which parses detections straight into columnar arrays while
+hotcoco materializes one annotation record per detection.
 
 ### Results (10x detections)
 
@@ -80,29 +83,56 @@ Scaling detections by 10x (~368,000) to test behavior under higher load:
 
 | Eval Type | pycocotools | faster-coco-eval | ultrafast-pycocotools | vernier | hotcoco |
 |-----------|-------------|------------------|-----------------------|---------|---------|
-| bbox      | 21.34s | 3.18s (6.7×) | 0.13s (164.0×) | 0.14s (154.8×) | **0.11s (194.3×)** |
-| segm      | 23.18s | 6.94s (3.3×) | 0.25s (93.6×) | 0.35s (66.8×) | **0.21s (109.7×)** |
-| keypoints | 9.20s | 5.90s (1.6×) | 0.31s (30.0×) | 0.31s (30.1×) | **0.24s (38.8×)** |
+| bbox      | 21.58s | 3.21s (6.7×) | **0.06s (374.4×)** | 0.09s (236.3×) | 0.10s (216.4×) |
+| segm      | 23.31s | 7.07s (3.3×) | **0.12s (192.6×)** | 0.21s (110.1×) | 0.15s (157.1×) |
+| keypoints | 9.25s | 5.91s (1.6×) | **0.12s (79.3×)** | 0.22s (42.2×) | 0.23s (40.5×) |
 
 Peak resident memory, same runs (MB):
 
 | Eval Type | pycocotools | faster-coco-eval | ultrafast-pycocotools | vernier | hotcoco |
 |-----------|-------------|------------------|-----------------------|---------|---------|
-| bbox      | 2261 | 1133 | 190 | 273 | 252 |
-| segm      | 2393 | 1657 | 383 | 599 | 415 |
-| keypoints | 1747 | 1759 | 475 | 643 | 360 |
+| bbox      | 1790 | 1131 | 196 | 290 | 247 |
+| segm      | 1735 | 1517 | 377 | 554 | 356 |
+| keypoints | 1637 | 1655 | 469 | 660 | 346 |
 
-The results file is read a few megabytes at a time, so at this scale the peak
-is set by the evaluation, not the load: hotcoco holds a record of about 210
-bytes per detection, plus a row of the numbers the matcher reads (48 bytes on
-bbox, 16 on segm and keypoints, which read no box), and the evaluator shares
-the datasets rather than copying them. The peak is below
-vernier's on every row, 1.3× ultrafast-pycocotools' on bbox, 1.1× on segm,
-and below it on keypoints. On keypoints, the 325 MB results file does not sit
-in memory beside its records.
+ultrafast-pycocotools is fastest on every row at this scale, by 1.2× over hotcoco on
+segm, 1.7× on bbox, and 2× on keypoints.
 
-Absolute times stay under 0.3s at 368,000 detections, and hotcoco is fastest
-on every row.
+The results file is read a few megabytes at a time, so the peak is set by the
+evaluation, not the load: hotcoco holds a record of about 210 bytes per detection,
+plus a row of the numbers the matcher reads (48 bytes on bbox, 16 on segm and
+keypoints, which read no box), and the evaluator shares the datasets rather than
+copying them. The peak is below vernier's on every row, below ultrafast-pycocotools'
+on segm and keypoints, and 1.3× ultrafast-pycocotools' on bbox.
+
+### Results (detections shaped like a model's)
+
+The preceding detections are random boxes, about one per ground truth, and every
+mask is a rectangle. A model emits something else: around 100 detections an image,
+most of them low-scoring near-duplicates, with ragged masks. These rows are jittered
+copies of the val2017 ground truth with their real mask shapes, plus false positives:
+500,000 boxes, 500,000 masks, and 100,000 keypoint sets. The last row is the 44k
+segm parity results. Milliseconds, then peak MB:
+
+| Row, 1 thread | ultrafast-pycocotools | vernier | hotcoco |
+|---------------|-----------------------|---------|---------|
+| bbox          | **191 ms**, 190 MB | 334 ms, 243 MB | 316 ms, 272 MB |
+| segm          | **716 ms**, 451 MB | 1307 ms, 643 MB | 882 ms, 453 MB |
+| keypoints     | **127 ms**, 147 MB | 191 ms, 203 MB | 155 ms, 147 MB |
+| segm, 44k     | 299 ms, 157 MB | **293 ms**, 171 MB | 328 ms, 133 MB |
+
+| Row, 8 threads | ultrafast-pycocotools | vernier | hotcoco |
+|----------------|-----------------------|---------|---------|
+| bbox           | **68 ms**, 209 MB | 102 ms, 289 MB | 108 ms, 287 MB |
+| segm           | **206 ms**, 480 MB | 334 ms, 698 MB | 237 ms, 468 MB |
+| keypoints      | **51 ms**, 150 MB | 58 ms, 218 MB | 55 ms, 150 MB |
+| segm, 44k      | 86 ms, 161 MB | **74 ms**, 189 MB | 84 ms, 142 MB |
+
+ultrafast-pycocotools leads six of the eight timings and vernier the other two.
+hotcoco is behind most on bbox, at about 1.6× ultrafast-pycocotools' time, and uses
+the least memory on the 44k row. The hotcoco column is the pycocotools-compatible
+API; `hotcoco.Dataset` and `hotcoco.Predictions` take the same time on bbox and
+keypoints and up to 1.3× as long on segm, with 4–22% more memory. Reproduce with `just bench-model`.
 
 ### Results (boxes passed as arrays)
 
@@ -117,10 +147,10 @@ into the library's dataset; no file is read.
 
 | Phase | pycocotools | vernier | hotcoco |
 |-------|-------------|---------|---------|
-| load  | 3.65s | 0.02s (219.7×) | 0.06s (65.2×) |
-| eval  | 46.21s | 0.12s (387.8×) | 0.07s (685.6×) |
-| total | 49.86s | 0.14s (367.3×) | 0.12s (404.3×) |
-| peak memory (MB) | 2640 | 420 | 381 |
+| load  | 3.78s | 0.02s (238.8×) | 0.06s (65.9×) |
+| eval  | 45.24s | 0.12s (376.8×) | 0.07s (688.7×) |
+| total | 49.02s | 0.14s (360.7×) | 0.12s (398.2×) |
+| peak memory (MB) | 2050 | 431 | 377 |
 
 hotcoco and vernier are level here: the 13 ms between their totals is within
 what repeated runs vary by. vernier defers part of its conversion to the
@@ -142,20 +172,21 @@ time (same protocol, same synthetic detections as the 1× table):
 
 | Eval type | Phase | pycocotools | faster-coco-eval | ultrafast-pycocotools | vernier | hotcoco |
 |-----------|-------|-------------|------------------|-----------------------|---------|---------|
-| bbox      | load  | 0.30s | 0.30s (1.0×) | 0.05s (6.4×) | 0.06s (5.4×) | **0.02s (12.3×)** |
-|           | eval  | 4.53s | 0.59s (7.7×) | 0.02s (271.6×) | 0.01s (360.8×) | **0.01s (420.6×)** |
-| segm      | load  | 0.33s | 0.33s (1.0×) | 0.05s (6.3×) | 0.06s (5.6×) | **0.03s (11.0×)** |
-|           | eval  | 5.41s | 2.19s (2.5×) | 0.04s (129.6×) | 0.07s (75.7×) | **0.02s (262.6×)** |
-| keypoints | load  | 0.49s | 0.48s (1.0×) | 0.04s (13.5×) | 0.03s (14.2×) | **0.03s (15.8×)** |
-|           | eval  | 1.80s | 0.45s (4.0×) | 0.03s (56.3×) | 0.03s (60.8×) | **0.01s (214.3×)** |
-| bbox, bbox-only GT | load | 0.16s | 0.15s (1.0×) | 0.03s (5.7×) | **0.01s (11.0×)** | 0.02s (9.6×) |
-|           | eval  | 4.41s | 0.52s (8.4×) | 0.02s (261.4×) | 0.01s (377.4×) | **0.01s (416.4×)** |
+| bbox      | load  | 0.30s | 0.30s (1.0×) | 0.01s (20.3×) | **0.00s (94.2×)** | 0.02s (14.4×) |
+|           | eval  | 4.56s | 0.58s (7.9×) | 0.01s (354.9×) | 0.03s (164.3×) | **0.01s (523.0×)** |
+| segm      | load  | 0.33s | 0.33s (1.0×) | 0.02s (19.0×) | **0.00s (70.0×)** | 0.02s (13.4×) |
+|           | eval  | 5.35s | 2.16s (2.5×) | 0.03s (213.1×) | 0.05s (99.1×) | **0.01s (469.4×)** |
+| keypoints | load  | 0.50s | 0.48s (1.0×) | 0.02s (30.7×) | **0.01s (97.7×)** | 0.03s (17.3×) |
+|           | eval  | 1.78s | 0.44s (4.0×) | 0.02s (102.7×) | 0.03s (62.3×) | **0.01s (242.6×)** |
+| bbox, bbox-only GT | load | 0.16s | 0.15s (1.0×) | 0.01s (14.1×) | **0.00s (104.4×)** | 0.01s (11.6×) |
+|           | eval  | 4.37s | 0.51s (8.5×) | 0.01s (353.4×) | 0.02s (273.7×) | **0.01s (509.4×)** |
 
-This table is a single run per cell. hotcoco's evaluation phase is 214–421×
-faster than pycocotools'; the end-to-end headline is lower because loading,
-which no library can speed up by much more than 15×, is a large share of
-hotcoco's total. vernier loads the bbox-only ground truth faster than hotcoco
-does.
+This table is a single run per cell. vernier takes the files as bytes and parses
+them during the evaluation, so its load column is only the file read: compare its
+two phases together. hotcoco's evaluation phase is 243–523× faster than
+pycocotools'; the end-to-end headline is lower because loading, where hotcoco is
+12–17× faster, is a large share of its total. ultrafast-pycocotools loads faster
+than hotcoco on every row.
 
 The *bbox-only GT* row strips the polygon segmentation the official instances
 files carry on every annotation — about two-thirds of the file bytes, which bbox
@@ -237,11 +268,11 @@ rasterization, where the reference's C compiler contracts `s*t+ys` into a single
 fused multiply-add on arm64 but not on x86-64, whose PyPI wheels target a baseline
 without the instruction. hotcoco mirrors that choice per architecture, so the
 comparison is exact on either kind of machine. Masks can differ by a boundary pixel
-between the two architectures — as pycocotools' own do. The other two Rust
-evaluators do not mirror the contraction: on Apple Silicon, ultrafast-pycocotools
-0.1.11 and vernier 0.5.4 differ from the arm64 pycocotools wheel in 283 cells of the
-segm precision tensor on these detections, by up to 0.72 per cell and 1e-5 in AP
-(measured 2026-09-25); on x86-64 all three agree.
+between the two architectures — as pycocotools' own do. On Apple Silicon,
+ultrafast-pycocotools 0.1.20 also matches the arm64 pycocotools wheel in every cell of
+the segm precision tensor on these detections, where 0.1.11 differed in 283. vernier
+0.6.2 still differs there, by 1e-5 in AP (both measured 2026-12-20). On x86-64, all
+three agreed when last compared (2026-09-25).
 
 ### Keypoints
 
@@ -444,7 +475,7 @@ against pycocotools at a 1e-10 tolerance.
   single-threaded. Speedups therefore scale with the cores available, and the numbers
   here come from an 8-core machine — a 4-core laptop sees less, a 32-core server
   more. Run the suite on your own hardware for a figure that describes it.
-- **Detections are synthetic** — generated from GT annotations with a fixed seed (`seed=42`), so AP scores are meaningless but detection count and format are representative of real model output. Fixed seed means results are identical across runs.
+- **Detections are synthetic** — generated from GT annotations with a fixed seed (`seed=42`), so AP scores are meaningless. The boxes are random and the masks are rectangles; [Detections shaped like a model's](#results-detections-shaped-like-a-models) covers output closer to a real model. Fixed seed means results are identical across runs.
 - **Only detections are scaled** for the 10x benchmark — ground truth annotations are unchanged.
 
 ## Reproducing the benchmarks
@@ -475,6 +506,7 @@ With that in place:
 just bench                                  # speed benchmark (1x)
 uv run python scripts/bench.py --phases     # load/eval phase breakdown
 uv run python scripts/bench.py --scale 10   # 10x stress test
+just bench-model                            # detections shaped like a model's
 just parity                                 # metric parity vs pycocotools
 just parity-tide                            # TIDE vs tidecv
 just parity-frameworks                      # Detectron2 and MMDetection evaluators, hotcoco vs pycocotools and lvis-api

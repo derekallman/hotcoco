@@ -5,7 +5,7 @@ build-backend = "maturin"
 [project]
 name = "hotcoco"
 version = "1.6.2"
-description = "Perception evaluation in pure Rust — pycocotools-compatible detection metrics up to 133× faster, plus panoptic, semantic segmentation, and tracking metrics"
+description = "Perception evaluation in pure Rust — pycocotools-compatible detection metrics up to 160× faster, plus panoptic, semantic segmentation, and tracking metrics"
 requires-python = ">=3.10"
 license = "MIT"
 authors = [{ name = "Derek Allman", email = "derek.allman@yahoo.com" }]

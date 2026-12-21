@@ -67,7 +67,7 @@ use rayon::iter::MinLen;
 use rayon::prelude::*;
 
 use crate::geometry::{obb_intersection_area, obb_to_corners};
-use crate::mask::{MaskStats, columns_overlap, intersection_area, intersection_within, mask_stats};
+use crate::mask::{RleRef, area, intersection_area};
 use crate::types::Rle;
 
 /// Minimum work before a fan-out switches from sequential to parallel (rayon):
@@ -315,7 +315,16 @@ pub fn mask_iou(dt: &[Rle], gt: &[Rle], iscrowd: &[bool]) -> Vec<Vec<f64>> {
 /// [`mask_iou`] as one row-major `D×G` buffer, empty when either side is:
 /// the shape a dense array wants, with no vector per detection.
 pub fn mask_iou_flat(dt: &[Rle], gt: &[Rle], iscrowd: &[bool]) -> Vec<f64> {
-    mask_iou_flat_of(dt, gt, iscrowd)
+    if dt.is_empty() || gt.is_empty() {
+        return Vec::new();
+    }
+    let mut batch = MaskBatch::default();
+    let alike = (dt.iter().chain(gt)).all(|rle| batch.push(rle.into()) == Pushed::Added);
+    if alike {
+        batch.iou(dt.len(), iscrowd)
+    } else {
+        mask_iou_unlike(dt, gt, iscrowd)
+    }
 }
 
 /// The IoU pycocotools' `rleIou` gives two masks of different sizes: `-1`
@@ -329,47 +338,299 @@ fn size_mismatch_iou(dt: &Rle, gt: &Rle) -> f64 {
     if w > 0.0 && h > 0.0 { -1.0 } else { 0.0 }
 }
 
-/// [`mask_iou_flat`] over masks held any way that lends an [`Rle`]: the
-/// evaluator's, borrowed from its cache of converted masks rather than copied
-/// out of it for every cell.
-pub(crate) fn mask_iou_flat_of<R: std::borrow::Borrow<Rle> + Sync>(
-    dt: &[R],
-    gt: &[R],
-    iscrowd: &[bool],
-) -> Vec<f64> {
-    let d = dt.len();
-    let g = gt.len();
-    if d == 0 || g == 0 {
-        return Vec::new();
-    }
-
-    // Each mask's area, and from the same walk the columns it spans and
-    // whether its runs stay within the mask. A pair whose spans are apart
-    // intersects in no pixel, so its intersection is 0 without a walk; any
-    // other pair of in-bounds masks takes the foreground-interval merge, and
-    // the IoU comes out of the same formula either way.
-    let dt_meta: Vec<MaskStats> = dt.iter().map(|r| mask_stats(r.borrow())).collect();
-    let gt_meta: Vec<MaskStats> = gt.iter().map(|r| mask_stats(r.borrow())).collect();
-
-    rows(d, g, |i, row| {
-        let (a, dt) = (&dt_meta[i], dt[i].borrow());
+/// [`mask_iou_flat`] for masks a [`MaskBatch`] does not take: of different
+/// sizes, too large, or with runs past their own `h * w`. Each pair is walked
+/// run by run.
+fn mask_iou_unlike(dt: &[Rle], gt: &[Rle], iscrowd: &[bool]) -> Vec<f64> {
+    let dt_areas: Vec<u64> = dt.iter().map(area).collect();
+    let gt_areas: Vec<u64> = gt.iter().map(area).collect();
+    rows(dt.len(), gt.len(), |i, row| {
         for (j, out) in row.iter_mut().enumerate() {
-            let gt = gt[j].borrow();
-            *out = if dt.h != gt.h || dt.w != gt.w {
-                size_mismatch_iou(dt, gt)
+            *out = if (dt[i].h, dt[i].w) != (gt[j].h, gt[j].w) {
+                size_mismatch_iou(&dt[i], &gt[j])
             } else {
-                let b = &gt_meta[j];
-                let inter = if !columns_overlap(a.columns, b.columns) {
-                    0.0
-                } else if a.within && b.within {
-                    intersection_within(dt, gt) as f64
-                } else {
-                    intersection_area(dt, gt) as f64
-                };
-                iou_from_areas(inter, a.area as f64, b.area as f64, iscrowd[j])
+                let inter = intersection_area(&dt[i], &gt[j]) as f64;
+                iou_from_areas(inter, dt_areas[i] as f64, gt_areas[j] as f64, iscrowd[j])
             };
         }
     })
+}
+
+/// The masks of one IoU matrix, decoded side by side into one buffer: the
+/// detections, then the ground truths.
+///
+/// Every mask has the same size, and its runs stay within it. Then a mask is
+/// its foreground runs as pixel ranges, two masks intersect where their ranges
+/// do, and masks whose pixels or rows are apart need no walk. [`push`] refuses
+/// any other mask, and the caller takes [`mask_iou_flat`]'s slower way.
+///
+/// A batch is meant to be used again ([`clear`]): once its buffers have grown,
+/// reading a matrix's masks allocates nothing.
+///
+/// [`push`]: Self::push
+/// [`clear`]: Self::clear
+#[derive(Default)]
+pub(crate) struct MaskBatch {
+    size: Option<(u32, u32)>,
+    /// Every mask's foreground runs, back to back.
+    runs: Vec<[u32; 2]>,
+    masks: Vec<BatchMask>,
+    /// The ground truths' pixel counts, back to back: see [`PixelCounts`].
+    counts: Vec<CountedWord>,
+}
+
+/// One mask of a [`MaskBatch`].
+struct BatchMask {
+    /// Where its runs end in the batch; they start where the last mask's end.
+    end: usize,
+    area: u64,
+    /// The half-open range of rows its foreground spans, `(0, 0)` for none.
+    rows: (u32, u32),
+}
+
+/// What [`MaskBatch::push`] did with a mask.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Pushed {
+    Added,
+    /// The RLE does not decode, or overruns its size. Nothing was added.
+    Invalid,
+    /// Its size is not the batch's, or is more pixels than a `u32` counts.
+    /// Nothing was added.
+    Unlike,
+}
+
+impl MaskBatch {
+    /// Empties the batch, keeping its buffers up to [`KEPT_RUNS`] and
+    /// [`CELL_WORDS`]: a batch is kept for a thread's life, and one cell of
+    /// huge masks must not hold its memory for every cell after.
+    pub(crate) fn clear(&mut self) {
+        self.size = None;
+        self.runs.clear();
+        self.runs.shrink_to(KEPT_RUNS);
+        self.masks.clear();
+        self.counts.clear();
+        self.counts.shrink_to(CELL_WORDS);
+    }
+
+    /// Adds a mask.
+    pub(crate) fn push(&mut self, mask: RleRef<'_>) -> Pushed {
+        let (h, w) = mask.size();
+        if h.checked_mul(w).is_none() || self.size.is_some_and(|size| size != (h, w)) {
+            return Pushed::Unlike;
+        }
+        let start = self.runs.len();
+        if mask.push_foreground(&mut self.runs).is_err() {
+            self.runs.truncate(start);
+            return Pushed::Invalid;
+        }
+        self.size = Some((h, w));
+        let (mut area, mut top, mut bottom) = (0, u32::MAX, 0);
+        for &[start, end] in &self.runs[start..] {
+            let len = end - start;
+            area += u64::from(len);
+            // A run stays in one column, or reaches a column's last row and
+            // the next one's first.
+            let row = start % h;
+            if len > h - row {
+                (top, bottom) = (0, h);
+            } else {
+                (top, bottom) = (top.min(row), bottom.max(row + len));
+            }
+        }
+        self.masks.push(BatchMask {
+            end: self.runs.len(),
+            area,
+            rows: (top.min(bottom), bottom),
+        });
+        Pushed::Added
+    }
+
+    /// Adds a mask with no pixels, which has an IoU of 0 with every other:
+    /// what stands in for an annotation that has no mask.
+    pub(crate) fn push_empty(&mut self) {
+        self.masks.push(BatchMask {
+            end: self.runs.len(),
+            area: 0,
+            rows: (0, 0),
+        });
+    }
+
+    /// Mask `i`'s foreground runs.
+    fn runs(&self, i: usize) -> &[[u32; 2]] {
+        let start = if i == 0 { 0 } else { self.masks[i - 1].end };
+        &self.runs[start..self.masks[i].end]
+    }
+
+    /// The IoU of the first `d` masks with the rest, as [`mask_iou_flat`]
+    /// gives it. `iscrowd` has an entry per mask past the first `d`.
+    pub(crate) fn iou(&mut self, d: usize, iscrowd: &[bool]) -> Vec<f64> {
+        // Each ground truth is met by every detection, so one that covers few
+        // enough pixels for it to pay has them counted first.
+        let dt_runs = d.checked_sub(1).map_or(0, |last| self.masks[last].end);
+        let mut counts = std::mem::take(&mut self.counts);
+        counts.clear();
+        let counted: Vec<Option<std::ops::Range<usize>>> = (d..self.masks.len())
+            .map(|i| {
+                let runs = self.runs(i);
+                let words = PixelCounts::words(runs);
+                // The words are built once and read at two places a run of
+                // each detection, against a walk of both masks' runs for
+                // each detection. That holds while the words stay in cache:
+                // past `MASK_WORDS` each read is a miss, and past
+                // `CELL_WORDS` in all they are the cell's memory.
+                let pays = words <= 4 * (dt_runs + d * runs.len())
+                    && words <= MASK_WORDS
+                    && counts.len() + words <= CELL_WORDS;
+                pays.then(|| {
+                    let start = counts.len();
+                    PixelCounts::push(runs, &mut counts);
+                    start..counts.len()
+                })
+            })
+            .collect();
+        self.counts = counts;
+
+        rows(d, self.masks.len() - d, |i, row| {
+            let (dt, dt_runs) = (&self.masks[i], self.runs(i));
+            for (j, out) in row.iter_mut().enumerate() {
+                let (gt, gt_runs) = (&self.masks[d + j], self.runs(d + j));
+                let inter = if dt.rows.1 <= gt.rows.0 || gt.rows.1 <= dt.rows.0 {
+                    0
+                } else if let Some(words) = &counted[j] {
+                    PixelCounts::new(gt_runs, &self.counts[words.clone()]).shared(dt_runs)
+                } else {
+                    shared_pixels(dt_runs, gt_runs)
+                };
+                *out = iou_from_areas(inter as f64, dt.area as f64, gt.area as f64, iscrowd[j]);
+            }
+        })
+    }
+}
+
+/// The most [`CountedWord`]s one mask is given: a span of about a million
+/// pixels, 256 KB of words, which a core's own cache holds. A mask of a larger
+/// image has its runs walked instead.
+const MASK_WORDS: usize = 1 << 14;
+
+/// The most [`CountedWord`]s the masks of one matrix are given together, 8 MB.
+const CELL_WORDS: usize = 1 << 19;
+
+/// The most runs a cleared [`MaskBatch`] keeps room for, 8 MB.
+const KEPT_RUNS: usize = 1 << 20;
+
+/// 64 pixels of a mask, and how many foreground pixels come before them.
+#[derive(Clone, Copy, Default)]
+struct CountedWord {
+    /// Bit `k` is pixel `k` of the word.
+    pixels: u64,
+    before: u64,
+}
+
+/// A mask that answers how many of its foreground pixels come before a given
+/// one without a search, so that the pixels it shares with another mask are a
+/// sum over the other's runs alone.
+///
+/// Walking both masks' runs together takes a step per run of either, each one
+/// waiting on the last. Here no run waits on another.
+struct PixelCounts<'a> {
+    /// The pixels from the first foreground one to past the last.
+    span: (u32, u32),
+    /// The words of 64 pixels that cover `span`.
+    words: &'a [CountedWord],
+}
+
+impl<'a> PixelCounts<'a> {
+    fn new(runs: &[[u32; 2]], words: &'a [CountedWord]) -> Self {
+        Self {
+            span: Self::span(runs),
+            words,
+        }
+    }
+
+    fn span(runs: &[[u32; 2]]) -> (u32, u32) {
+        match (runs.first(), runs.last()) {
+            (Some(first), Some(last)) => (first[0], last[1]),
+            _ => (0, 0),
+        }
+    }
+
+    /// How many words [`push`](Self::push) appends for a mask.
+    fn words(runs: &[[u32; 2]]) -> usize {
+        let (start, end) = Self::span(runs);
+        // The word of `end` too: it is asked what comes before it.
+        (end / 64 - start / 64 + 1) as usize
+    }
+
+    /// Appends the words of the mask with these foreground runs.
+    fn push(runs: &[[u32; 2]], out: &mut Vec<CountedWord>) {
+        let start = out.len();
+        out.resize(start + Self::words(runs), CountedWord::default());
+        let words = &mut out[start..];
+        let base = Self::span(runs).0 / 64;
+        for &[from, to] in runs {
+            // A run is not empty, so its last pixel is `to - 1`.
+            let (first, last) = ((from / 64 - base) as usize, ((to - 1) / 64 - base) as usize);
+            let (head, tail) = (u64::MAX << (from % 64), u64::MAX >> (63 - (to - 1) % 64));
+            if first == last {
+                words[first].pixels |= head & tail;
+            } else {
+                words[first].pixels |= head;
+                for word in &mut words[first + 1..last] {
+                    word.pixels = u64::MAX;
+                }
+                words[last].pixels |= tail;
+            }
+        }
+        let mut before = 0;
+        for word in words {
+            word.before = before;
+            before += u64::from(word.pixels.count_ones());
+        }
+    }
+
+    /// How many foreground pixels come before `pixel`, which is within
+    /// `span`, its end included.
+    #[inline]
+    fn before(&self, pixel: u32) -> u64 {
+        let word = self.words[(pixel / 64 - self.span.0 / 64) as usize];
+        word.before + u64::from((word.pixels & !(u64::MAX << (pixel % 64))).count_ones())
+    }
+
+    /// How many pixels the mask shares with one of these foreground runs.
+    fn shared(&self, runs: &[[u32; 2]]) -> u64 {
+        let (start, end) = self.span;
+        let runs = &runs[runs.partition_point(|run| run[1] <= start)..];
+        (runs.iter())
+            .take_while(|run| run[0] < end)
+            .map(|run| self.before(run[1].min(end)) - self.before(run[0].max(start)))
+            .sum()
+    }
+}
+
+/// How many pixels two masks share, from their foreground runs as a
+/// [`MaskBatch`] holds them.
+fn shared_pixels(a: &[[u32; 2]], b: &[[u32; 2]]) -> u64 {
+    let (Some(a_first), Some(b_first)) = (a.first(), b.first()) else {
+        return 0;
+    };
+    // The runs of either that end before the other starts are stepped over.
+    // Those past its end are never reached.
+    let a = &a[a.partition_point(|run| run[1] <= b_first[0])..];
+    let b = &b[b.partition_point(|run| run[1] <= a_first[0])..];
+    let (mut a, mut b) = (a.iter(), b.iter());
+    let (mut x, mut y) = (a.next(), b.next());
+    let mut count = 0u64;
+    // Two overlapping shapes have about a run each per column, so their runs
+    // end in turns, and the branch is predicted well.
+    while let (Some(&[a0, a1]), Some(&[b0, b1])) = (x, y) {
+        count += u64::from(a1.min(b1).saturating_sub(a0.max(b0)));
+        if a1 <= b1 {
+            x = a.next();
+        } else {
+            y = b.next();
+        }
+    }
+    count
 }
 
 /// IoU between two axis-aligned bounding boxes, each `[x, y, w, h]`.
@@ -811,11 +1072,78 @@ mod tests {
     /// for runs that end within the mask — zero-length runs, runs that stop
     /// short, runs that end exactly at `h * w` — and the kernel keeps the
     /// walk for runs that overrun it, whose last step the walk counts whole.
+    /// Masks spread thin over a large image are not given pixel-count words:
+    /// each would take megabytes, read out of cache, where a walk of the runs
+    /// is short. On 4000×4000 images that was 5 times the time of the walk
+    /// and twice the memory. The values are the walk's either way, and a
+    /// cleared batch gives the memory of a large cell back.
+    #[test]
+    fn a_mask_spread_over_a_large_image_has_its_runs_walked() {
+        let (h, w) = (4000u32, 4000u32);
+        let mut rng = StdRng::seed_from_u64(7);
+        let mut scattered = |runs: u32| {
+            let step = h * w / runs;
+            let mut counts = Vec::new();
+            for _ in 0..runs {
+                let gap = rng.random_range(1..step - 3);
+                counts.extend([gap, 3, step - 3 - gap]);
+            }
+            // Runs alternate background and foreground: join each step's tail
+            // to the next step's gap.
+            let mut joined: Vec<u32> = vec![counts[0], counts[1]];
+            for step in counts[2..].chunks(3) {
+                match step {
+                    [tail, gap, run] => joined.extend([tail + gap, *run]),
+                    [tail] => joined.push(*tail),
+                    _ => unreachable!(),
+                }
+            }
+            Rle {
+                h,
+                w,
+                counts: joined,
+            }
+        };
+        let dt: Vec<Rle> = (0..8).map(|_| scattered(4000)).collect();
+        let gt: Vec<Rle> = (0..6).map(|_| scattered(4000)).collect();
+        let iscrowd = [false, true, false, false, true, false];
+        let mut batch = MaskBatch::default();
+        for rle in dt.iter().chain(&gt) {
+            assert_eq!(batch.push(rle.into()), Pushed::Added);
+        }
+        let got = batch.iou(dt.len(), &iscrowd);
+        assert!(batch.counts.is_empty(), "{} words", batch.counts.len());
+        assert_eq!(got, mask_iou_unlike(&dt, &gt, &iscrowd));
+        assert!(got.iter().any(|&v| v > 0.0));
+
+        // The same masks on a small image are counted, as before.
+        let small = |rle: &Rle| Rle {
+            h: 400,
+            w: 400,
+            counts: rle.counts.iter().map(|&c| c.min(30)).take(2000).collect(),
+        };
+        let (dt, gt): (Vec<Rle>, Vec<Rle>) = (
+            dt.iter().map(small).collect(),
+            gt.iter().map(small).collect(),
+        );
+        batch.clear();
+        for rle in dt.iter().chain(&gt) {
+            assert_eq!(batch.push(rle.into()), Pushed::Added);
+        }
+        let got = batch.iou(dt.len(), &iscrowd);
+        assert!(!batch.counts.is_empty());
+        assert_eq!(got, mask_iou_unlike(&dt, &gt, &iscrowd));
+
+        batch.runs.reserve(4 * KEPT_RUNS);
+        batch.counts.reserve(4 * CELL_WORDS);
+        batch.clear();
+        assert!(batch.runs.capacity() <= KEPT_RUNS && batch.counts.capacity() <= CELL_WORDS);
+    }
+
     #[test]
     fn mask_iou_merges_foreground_runs_as_the_run_walk_counts() {
-        use crate::mask::{intersection_within, mask_stats};
         let mut rng = StdRng::seed_from_u64(0x1_0E7);
-        let (h, w) = (9u32, 7u32);
+        let (h, w) = (29u32, 23u32);
         let n = (h * w) as u64;
         let runs = |rng: &mut StdRng, overrun: bool| -> crate::types::Rle {
             let mut counts = Vec::new();
@@ -826,7 +1154,8 @@ mod tests {
                 rng.random_range(0..=n)
             };
             while total < budget {
-                let c = rng.random_range(0..=6u32).min((budget - total) as u32);
+                let longest = if rng.random_bool(0.1) { 300 } else { 6u32 };
+                let c = rng.random_range(0..=longest).min((budget - total) as u32);
                 counts.push(c);
                 total += u64::from(c);
                 if rng.random_bool(0.05) {
@@ -835,17 +1164,29 @@ mod tests {
             }
             crate::types::Rle { h, w, counts }
         };
+        let mut compared = 0;
         for trial in 0..2000 {
             let a = runs(&mut rng, trial % 3 == 0);
             let b = runs(&mut rng, trial % 4 == 0);
-            if mask_stats(&a).within && mask_stats(&b).within {
+            // Both ways a batch counts, whichever it would choose.
+            let foreground = |rle: &Rle| {
+                let mut out = Vec::new();
+                RleRef::from(rle)
+                    .push_foreground(&mut out)
+                    .ok()
+                    .map(|()| out)
+            };
+            if let (Some(x), Some(y)) = (foreground(&a), foreground(&b)) {
+                let want = intersection_area(&a, &b);
+                let mut words = Vec::new();
+                PixelCounts::push(&y, &mut words);
+                assert_eq!(shared_pixels(&x, &y), want, "trial {trial}: {a:?} {b:?}");
                 assert_eq!(
-                    intersection_within(&a, &b),
-                    intersection_area(&a, &b),
-                    "trial {trial}: {:?} vs {:?}",
-                    a.counts,
-                    b.counts
+                    PixelCounts::new(&y, &words).shared(&x),
+                    want,
+                    "trial {trial}: {a:?} {b:?}"
                 );
+                compared += 1;
             }
             let crowd = [trial % 2 == 0];
             let got = mask_iou_flat(std::slice::from_ref(&a), std::slice::from_ref(&b), &crowd);
@@ -857,6 +1198,7 @@ mod tests {
             );
             assert_eq!(got[0].to_bits(), want.to_bits(), "trial {trial}");
         }
+        assert!(compared > 500, "{compared} pairs compared");
     }
 
     /// A box with realistic detection extents: at least one pixel on a side.

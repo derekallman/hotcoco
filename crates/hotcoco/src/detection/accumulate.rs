@@ -737,9 +737,50 @@ pub(super) fn accumulate_impl(
                 flags.resize(n_gathered, 0);
             }
             let run = consecutive(t_rows);
+            // A detection's flags under every evaluate-time area range and
+            // threshold fit two words in every default run: then they are two
+            // reads, each active range's thresholds shifted out of them —
+            // none at all when every range is active at every threshold.
+            let (n_thr, n_areas) = cells.shape();
+            let words = run.clone().filter(|_| n_thr * n_areas <= 64).map(|run| {
+                let whole = run == (0..n_thr)
+                    && active.len() == n_areas
+                    && active.iter().enumerate().all(|(s, &(_, at))| s == at);
+                let shifts: Vec<usize> = active
+                    .iter()
+                    .map(|&(_, at)| at * n_thr + run.start)
+                    .collect();
+                (whole, shifts)
+            });
+            let lane_mask = u64::MAX >> (64 - t);
             let mut blocks = Vec::with_capacity(active.len());
             let mut at = 0;
-            for &pair in pairs {
+            if let Some((whole, shifts)) = &words {
+                for &pair in pairs {
+                    let pair = pair as usize;
+                    for d in 0..cells.scores(pair).len().min(cap) {
+                        let (fm, fi) = cells.all_flags(pair, d);
+                        let (m_word, i_word) = if *whole {
+                            (fm, fi)
+                        } else {
+                            shifts
+                                .iter()
+                                .enumerate()
+                                .fold((0, 0), |(m, i), (s, &shift)| {
+                                    (
+                                        m | ((fm >> shift) & lane_mask) << (s * t),
+                                        i | ((fi >> shift) & lane_mask) << (s * t),
+                                    )
+                                })
+                        };
+                        let rank = shared.rank_of[at] as usize;
+                        matched[rank] = m_word;
+                        ignore[rank] = i_word;
+                        at += 1;
+                    }
+                }
+            }
+            for &pair in pairs.iter().filter(|_| words.is_none()) {
                 let pair = pair as usize;
                 blocks.clear();
                 blocks.extend(

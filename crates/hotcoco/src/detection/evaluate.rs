@@ -102,28 +102,6 @@ impl COCOeval {
         pairs
     }
 
-    /// Every GT/DT annotation id living in a `sparse_pairs` cell where *both*
-    /// sides are non-empty — the only cells that ever reach the segm kernel
-    /// inside [`Self::compute_iou_static`]; a cell with only GT or only DT
-    /// returns early there without reading a mask. `sparse_pairs` itself is
-    /// the union (GT-only ∪ DT-only ∪ both, with the LVIS `neg_cats`
-    /// carve-out for DT-only) — narrower than "every id in scope", but still
-    /// wider than what segm mask conversion needs, so this filters it once
-    /// more down to the both-non-empty subset for [`super::iou::SegmRles::prepare`].
-    fn segm_cell_ann_ids(&self, sparse_pairs: &[(u64, u64)]) -> (Vec<u64>, Vec<u64>) {
-        let mut gt_ids = Vec::new();
-        let mut dt_ids = Vec::new();
-        for &(img_id, cat_id) in sparse_pairs {
-            let gt = Self::get_anns_static(self.gts().index(), &self.params, img_id, cat_id);
-            let dt = Self::get_anns_static(self.dets().index(), &self.params, img_id, cat_id);
-            if !gt.is_empty() && !dt.is_empty() {
-                gt_ids.extend_from_slice(&gt);
-                dt_ids.extend_from_slice(&dt);
-            }
-        }
-        (gt_ids, dt_ids)
-    }
-
     /// Check that the inputs can be evaluated under the current `params`.
     ///
     /// [`evaluate`](Self::evaluate) runs it first, so a caller needs it only
@@ -269,18 +247,7 @@ impl COCOeval {
 
         let sparse_pairs = self.collect_sparse_pairs(&cat_ids, &neg_cats);
 
-        // Segm only: convert every mask that a both-non-empty cell will
-        // actually read, once, up front — pycocotools' `_prepare` step,
-        // narrowed to the cells `evaluate()` itself will touch (see
-        // `segm_cell_ann_ids`). The cross-category matrices in
-        // `confusion_matrix`/`tide` still read through the same cache and
-        // fall back to converting on the spot on a miss — see
-        // `SegmRles::gt_rle_or_convert`/`dt_rle_or_convert`.
         use crate::primitives::sim::SimKind;
-        self.segm_rles = (SimKind::from(self.params.iou_type) == SimKind::Mask).then(|| {
-            let (gt_ids, dt_ids) = self.segm_cell_ann_ids(&sparse_pairs);
-            super::iou::SegmRles::prepare(self.gts(), self.dets(), &gt_ids, &dt_ids)
-        });
 
         // What the IoU kernel reads is made ready before the fan-out. A box
         // run reads the tables' box columns. Every other geometry is read off
@@ -297,16 +264,8 @@ impl COCOeval {
         // Pairs with only GT or only DT produce empty IoU matrices — skip storing them.
         let (gts, dets) = (self.gts(), self.dets());
         let iou_of = |&(img_id, cat_id): &(u64, u64)| {
-            Self::compute_iou_static(
-                gts,
-                dets,
-                &self.params,
-                img_id,
-                cat_id,
-                self.eval_mode,
-                self.segm_rles.as_ref(),
-            )
-            .map(|iou_matrix| ((img_id, cat_id), iou_matrix))
+            Self::compute_iou_static(gts, dets, &self.params, img_id, cat_id, self.eval_mode)
+                .map(|iou_matrix| ((img_id, cat_id), iou_matrix))
         };
         let iou_results: Vec<((u64, u64), IouMatrix)> = if self.parallel_pairs() {
             sparse_pairs

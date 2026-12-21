@@ -62,30 +62,30 @@ DT = VAL2017["bbox"]["dt"]
 BENCH = {
     "bbox": {
         "pycocotools": 4.85,
-        "faster-coco-eval": 0.88,
-        "ultrafast-pycocotools": 0.06,
-        "vernier": 0.07,
-        "hotcoco": 0.04,
+        "faster-coco-eval": 0.89,
+        "ultrafast-pycocotools": 0.03,
+        "vernier": 0.03,
+        "hotcoco": 0.03,
     },
     "segm": {
-        "pycocotools": 5.68,
-        "faster-coco-eval": 2.50,
-        "ultrafast-pycocotools": 0.09,
-        "vernier": 0.13,
-        "hotcoco": 0.05,
-    },
-    "keypoints": {
-        "pycocotools": 2.28,
-        "faster-coco-eval": 0.92,
-        "ultrafast-pycocotools": 0.07,
+        "pycocotools": 5.66,
+        "faster-coco-eval": 2.48,
+        "ultrafast-pycocotools": 0.04,
         "vernier": 0.06,
         "hotcoco": 0.04,
+    },
+    "keypoints": {
+        "pycocotools": 2.26,
+        "faster-coco-eval": 0.92,
+        "ultrafast-pycocotools": 0.03,
+        "vernier": 0.03,
+        "hotcoco": 0.03,
     },
 }
 # hotcoco's speedup vs pycocotools, as the table states it: the median of the
 # per-run ratios, not a ratio of the two-decimal times above, which would round
 # a 0.134s median into a larger multiple than was measured.
-BENCH_SPEEDUP = {"bbox": 133.5, "segm": 113.7, "keypoints": 57.7}
+BENCH_SPEEDUP = {"bbox": 160.2, "segm": 154.2, "keypoints": 65.3}
 
 
 def benchmark_chart(out: Path, theme: str) -> None:

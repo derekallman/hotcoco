@@ -30,6 +30,32 @@ pub(super) struct LabelMap {
     pub labels: Vec<u32>,
 }
 
+/// One row's pixel pairs into `builder`, `CA` and `CB` bytes a pixel.
+///
+/// A segment is a long run of one color on both sides, so most pixels repeat
+/// the one before: eight at a time while both rows do, whole pixels compared
+/// (an equal pixel is an equal id), then one at a time by id.
+#[inline]
+fn count_row<const CA: usize, const CB: usize>(a: &[u8], b: &[u8], builder: &mut OverlapsBuilder) {
+    let w = a.len() / CA;
+    let mut j = 0;
+    while j < w {
+        let (pa, pb) = (&a[j * CA..j * CA + 3], &b[j * CB..j * CB + 3]);
+        let mut k = j + 1;
+        while k + 8 <= w
+            && a[k * CA..(k + 8) * CA] == a[(k - 1) * CA..(k + 7) * CA]
+            && b[k * CB..(k + 8) * CB] == b[(k - 1) * CB..(k + 7) * CB]
+        {
+            k += 8;
+        }
+        while k < w && a[k * CA..k * CA + 3] == *pa && b[k * CB..k * CB + 3] == *pb {
+            k += 1;
+        }
+        builder.push_run(rgb2id(pa), rgb2id(pb), (k - j) as u64);
+        j = k;
+    }
+}
+
 /// A decoded COCO panoptic PNG, as 8-bit RGB or RGBA rows.
 pub(super) struct Png {
     pub h: u32,
@@ -63,11 +89,12 @@ impl Png {
         debug_assert_eq!((self.h, self.w), (other.h, other.w));
         let mut builder = OverlapsBuilder::default();
         for (a, b) in self.rows().zip(other.rows()) {
-            for (pa, pb) in a
-                .chunks_exact(self.channels)
-                .zip(b.chunks_exact(other.channels))
-            {
-                builder.push(rgb2id(pa), rgb2id(pb));
+            // The pixel widths as constants, so the compares below inline.
+            match (self.channels, other.channels) {
+                (3, 3) => count_row::<3, 3>(a, b, &mut builder),
+                (3, _) => count_row::<3, 4>(a, b, &mut builder),
+                (_, 3) => count_row::<4, 3>(a, b, &mut builder),
+                _ => count_row::<4, 4>(a, b, &mut builder),
             }
         }
         builder.finish()
@@ -199,6 +226,55 @@ mod tests {
             }
         }
         writer.write_image_data(&data).expect("write");
+    }
+
+    /// The run-skipping count gives the pixel-by-pixel histogram on maps of
+    /// long runs, short runs, and noise, RGB against RGBA and back, with
+    /// alpha that differs where the ids do not.
+    #[test]
+    fn overlaps_skipping_runs_match_a_pixel_by_pixel_count() {
+        let (h, w) = (7usize, 53usize);
+        let mut state = 12345u64;
+        let mut next = move || {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (state >> 33) as u32
+        };
+        for run in [1usize, 2, 3, 9, 17, 64] {
+            let mut map = |channels: usize| {
+                let mut bytes = Vec::new();
+                let mut id = 0u32;
+                for i in 0..h * w {
+                    if i % run == 0 || next() % 11 == 0 {
+                        id = next() % 5;
+                    }
+                    bytes.extend_from_slice(&id.to_le_bytes()[..3]);
+                    if channels == 4 {
+                        bytes.push(if next() % 7 == 0 { 0 } else { 255 });
+                    }
+                }
+                Png {
+                    h: h as u32,
+                    w: w as u32,
+                    channels,
+                    line_size: w * channels,
+                    bytes,
+                }
+            };
+            for (ca, cb) in [(3, 3), (3, 4), (4, 3), (4, 4)] {
+                let (a, b) = (map(ca), map(cb));
+                let mut want = OverlapsBuilder::default();
+                for (x, y) in a.ids().zip(b.ids()) {
+                    want.push(x, y);
+                }
+                assert_eq!(
+                    a.overlaps(&b),
+                    want.finish(),
+                    "runs of {run}, {ca} and {cb} channels"
+                );
+            }
+        }
     }
 
     #[test]

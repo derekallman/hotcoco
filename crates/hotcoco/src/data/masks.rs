@@ -7,7 +7,10 @@
 //!
 //! A polygon list and a box are kept as they arrived, so the masks of a COCO
 //! file are written back as polygons where they were polygons. An RLE is kept
-//! as its canonical runs. Masks in one batch may have different sizes, as the
+//! as its canonical runs, or, from a file, as the compressed string of those
+//! runs: checked when the batch is made, and decoded each time the runs are
+//! asked for. The string is a quarter of the runs' size, and most masks of a
+//! results file are never compared with anything. Masks in one batch may have different sizes, as the
 //! masks of a whole dataset do.
 //!
 //! # Run lengths
@@ -36,7 +39,7 @@ use rayon::prelude::*;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::error::{Error, Result};
-use crate::mask::{self, Order};
+use crate::mask::{self, MaskView, Order, RleRef};
 use crate::primitives::sim::{ForkSafe, worth_parallel};
 use crate::types::{Rle, Segmentation};
 
@@ -48,6 +51,10 @@ use crate::types::{Rle, Segmentation};
 enum Stored {
     /// Canonical runs, as the module documentation defines them.
     Rle(Rle),
+    /// The string [`mask::rle_to_string`] writes for canonical runs on an
+    /// `h × w` canvas. [`mask::is_canonical_string`] said so, so it decodes,
+    /// and it is the only such string for its mask.
+    Counts { counts: Box<str>, h: u32, w: u32 },
     /// Polygons on an `h × w` canvas, each a flat `[x, y, x, y, ...]` list.
     Polygons {
         polygons: Vec<Vec<f64>>,
@@ -72,14 +79,20 @@ impl Stored {
     fn size(&self) -> (u32, u32) {
         match self {
             Stored::Rle(rle) => (rle.h, rle.w),
-            Stored::Polygons { h, w, .. } | Stored::Rect { h, w, .. } => (*h, *w),
+            Stored::Counts { h, w, .. }
+            | Stored::Polygons { h, w, .. }
+            | Stored::Rect { h, w, .. } => (*h, *w),
         }
     }
 
-    /// The mask as an RLE: the stored one, or the polygons or box rasterized.
+    /// The mask as an RLE: the stored one, the string decoded, or the polygons
+    /// or box rasterized.
     fn rle(&self) -> Result<Cow<'_, Rle>> {
         match self {
             Stored::Rle(rle) => Ok(Cow::Borrowed(rle)),
+            Stored::Counts { counts, h, w } => {
+                mask::rle_from_string(counts, *h, *w).map(Cow::Owned)
+            }
             Stored::Polygons { polygons, h, w } => mask::fr_polys(polygons, *h, *w).map(Cow::Owned),
             Stored::Rect { bbox, h, w } => mask::fr_bbox(bbox, *h, *w).map(Cow::Owned),
         }
@@ -92,16 +105,28 @@ impl Stored {
                 size: [rle.h, rle.w],
                 counts: mask::rle_to_string(rle),
             },
+            Stored::Counts { counts, h, w } => Segmentation::CompressedRle {
+                size: [*h, *w],
+                counts: counts.to_string(),
+            },
             Stored::Polygons { polygons, .. } => Segmentation::Polygon(polygons.clone()),
             Stored::Rect { bbox, .. } => Segmentation::Rect(*bbox),
         }
     }
 
-    /// Whether `self` and `other` were drawn from the same polygons or the
-    /// same box on the same canvas, which makes them the same mask without
-    /// rasterizing either.
+    /// Whether `self` and `other` hold the same string, or were drawn from the
+    /// same polygons or the same box, on the same canvas, which makes them the
+    /// same mask without decoding or rasterizing either.
     fn same_source(&self, other: &Self) -> bool {
         match (self, other) {
+            (
+                Stored::Counts { counts, h, w },
+                Stored::Counts {
+                    counts: other_counts,
+                    h: other_h,
+                    w: other_w,
+                },
+            ) => (h, w) == (other_h, other_w) && counts == other_counts,
             (
                 Stored::Polygons { polygons, h, w },
                 Stored::Polygons {
@@ -122,11 +147,12 @@ impl Stored {
         }
     }
 
-    /// The mask's canonical runs: the stored ones, or the polygons or box
-    /// rasterized. `None` when the rasterizer refuses.
+    /// The mask's canonical runs: the stored ones, the string decoded, or the
+    /// polygons or box rasterized. `None` when the rasterizer refuses.
     fn canonical_counts(&self) -> Option<Cow<'_, [u32]>> {
         match self {
             Stored::Rle(rle) => Some(Cow::Borrowed(rle.counts.as_slice())),
+            Stored::Counts { .. } => Some(Cow::Owned(self.rle().ok()?.into_owned().counts)),
             drawn => {
                 let mut counts = drawn.rle().ok()?.into_owned().counts;
                 canonicalize(&mut counts);
@@ -197,19 +223,12 @@ fn pixel_count(h: u32, w: u32) -> Result<u32> {
 /// `h * w`, a final background run added or lengthened when they stop short
 /// of it, and zero-length runs merged away. A mask of no pixels becomes
 /// `[0]`, the run list `mask::encode` gives one.
-fn normalize(rle: Rle) -> Result<Rle> {
-    normalized(rle).map(|(rle, _)| rle)
-}
-
-/// [`normalize`], and whether it changed the runs: they stopped short of
-/// the canvas, were none, or held an empty run after the first.
-fn normalized(mut rle: Rle) -> Result<(Rle, bool)> {
+fn normalize(mut rle: Rle) -> Result<Rle> {
     let hw = u64::from(pixel_count(rle.h, rle.w)?);
     mask::check_counts(&rle.counts, rle.h, rle.w)?;
     let total: u64 = rle.counts.iter().map(|&c| u64::from(c)).sum();
     // `check_counts` passed, so `total <= hw`, and `hw` fits `u32`.
     let short = u32::try_from(hw.saturating_sub(total)).unwrap_or(u32::MAX);
-    let changed = short > 0 || rle.counts.is_empty() || rle.counts[1..].contains(&0);
     if short > 0 || rle.counts.is_empty() {
         // Runs start with background, so an odd number of them ends on one.
         let ends_on_background = rle.counts.len() % 2 == 1;
@@ -219,7 +238,7 @@ fn normalized(mut rle: Rle) -> Result<(Rle, bool)> {
         }
     }
     canonicalize(&mut rle.counts);
-    Ok((rle, changed))
+    Ok(rle)
 }
 
 /// `rle` as an owned value: moved when it was rasterized, copied when it is
@@ -309,6 +328,12 @@ fn read_file_mask(
         other => Err(other),
     };
     match segmentation {
+        // Every number of a polygon text had at most 15 digits, so it is
+        // drawn as a parsed polygon is.
+        Segmentation::PolygonText(_) => {
+            pixel_count(h, w).map_err(|e| at(i, e))?;
+            Ok((stored(segmentation, h, w)?, None, None))
+        }
         Segmentation::Polygon(_) if parsed => {
             pixel_count(h, w).map_err(|e| at(i, e))?;
             Ok((stored(segmentation, h, w)?, None, None))
@@ -323,19 +348,24 @@ fn read_file_mask(
             }
         }
         Segmentation::CompressedRle { size, counts } => {
-            // Kept unless these are the bytes the batch writes: the string
-            // the encoder writes for runs `normalize` leaves as they are.
-            let read = check_size(size, h, w)
-                .and_then(|()| mask::rle_from_string_written(&counts, h, w))
-                .and_then(|(rle, written)| {
-                    let (rle, changed) = normalized(rle)?;
-                    Ok((rle, written && !changed))
-                });
+            // The string is the stored form when it is the one the batch
+            // writes. Any other is kept beside the canonical runs.
+            let read = check_size(size, h, w).and_then(|()| {
+                if mask::is_canonical_string(&counts, h, w)? {
+                    pixel_count(h, w)?;
+                    Ok(None)
+                } else {
+                    normalize(mask::rle_from_string(&counts, h, w)?).map(Some)
+                }
+            });
             match read {
-                Ok((rle, written_back)) => {
-                    let original =
-                        (!written_back).then_some(Segmentation::CompressedRle { size, counts });
-                    Ok((Stored::Rle(rle), None, original))
+                Ok(None) => {
+                    let counts = counts.into_boxed_str();
+                    Ok((Stored::Counts { counts, h, w }, None, None))
+                }
+                Ok(Some(rle)) => {
+                    let original = Segmentation::CompressedRle { size, counts };
+                    Ok((Stored::Rle(rle), None, Some(original)))
                 }
                 Err(e) => failed(e, Segmentation::CompressedRle { size, counts }),
             }
@@ -386,6 +416,7 @@ fn check_drawn(segmentation: &Segmentation, h: u32, w: u32) -> Result<()> {
             pixel_count(h, w)?;
             check_finite(bbox, || "the box".to_string())
         }
+        Segmentation::PolygonText(_) => pixel_count(h, w).map(|_| ()),
         Segmentation::CompressedRle { .. } | Segmentation::UncompressedRle { .. } => Ok(()),
     }
 }
@@ -395,6 +426,11 @@ fn check_drawn(segmentation: &Segmentation, h: u32, w: u32) -> Result<()> {
 fn stored(segmentation: Segmentation, h: u32, w: u32) -> Result<Stored> {
     match segmentation {
         Segmentation::Polygon(polygons) => Ok(Stored::Polygons { polygons, h, w }),
+        Segmentation::PolygonText(text) => Ok(Stored::Polygons {
+            polygons: text.polygons(),
+            h,
+            w,
+        }),
         Segmentation::Rect(bbox) => Ok(Stored::Rect { bbox, h, w }),
         Segmentation::CompressedRle { size, counts } => {
             stored_rle(size, h, w, || mask::rle_from_string(&counts, h, w)).map(Stored::Rle)
@@ -632,8 +668,8 @@ impl Masks {
     }
 
     /// Mask `i` as an RLE whose runs sum to exactly `h * w`: borrowed when
-    /// the mask is stored as an RLE, rasterized from its polygons or box
-    /// otherwise.
+    /// the mask is stored as runs, decoded from its string or rasterized from
+    /// its polygons or box otherwise.
     ///
     /// # Errors
     ///
@@ -643,27 +679,34 @@ impl Masks {
         item.rle().map_err(|e| at(i, e))
     }
 
-    /// Mask `i` as [`COCO::ann_to_rle`](crate::COCO::ann_to_rle) gives it for
+    /// Mask `i` as [`COCO::ann_mask`](crate::COCO::ann_mask) gives it for
     /// a record holding [`Masks::segmentation`]`(i)` on an image of `h × w`:
-    /// a stored RLE borrowed, polygons or a box rasterized on that canvas, and
+    /// a stored RLE lent, polygons or a box rasterized on that canvas, and
     /// `None` for polygons or a box when the image has no size, or when there
     /// is no mask `i`.
-    pub(crate) fn rle_on(&self, i: usize, h: u32, w: u32) -> Option<Cow<'_, Rle>> {
-        match self.items.get(i)? {
-            Stored::Rle(rle) => Some(Cow::Borrowed(rle)),
-            Stored::Polygons { .. } | Stored::Rect { .. } if h == 0 || w == 0 => None,
-            Stored::Polygons { polygons, .. } => {
-                mask::fr_polys(polygons, h, w).ok().map(Cow::Owned)
-            }
-            Stored::Rect { bbox, .. } => mask::fr_bbox(bbox, h, w).ok().map(Cow::Owned),
+    pub(crate) fn view_on(&self, i: usize, h: u32, w: u32) -> Option<MaskView<'_>> {
+        if let Some(rle) = self.stored_rle(i) {
+            return Some(MaskView::Held(rle));
         }
+        let drawn = match self.items.get(i)? {
+            _ if h == 0 || w == 0 => return None,
+            Stored::Polygons { polygons, .. } => mask::fr_polys(polygons, h, w),
+            Stored::Rect { bbox, .. } => mask::fr_bbox(bbox, h, w),
+            Stored::Rle(_) | Stored::Counts { .. } => return None,
+        };
+        drawn.ok().map(MaskView::Drawn)
     }
 
-    /// Mask `i`'s runs when it is stored as an RLE, `None` for polygons, a
-    /// box, or no mask `i`.
-    pub(crate) fn stored_rle(&self, i: usize) -> Option<&Rle> {
+    /// Mask `i` when it is stored as an RLE, as runs or as their string;
+    /// `None` for polygons, a box, or no mask `i`.
+    pub(crate) fn stored_rle(&self, i: usize) -> Option<RleRef<'_>> {
         match self.items.get(i)? {
-            Stored::Rle(rle) => Some(rle),
+            Stored::Rle(rle) => Some(rle.into()),
+            Stored::Counts { counts, h, w } => Some(RleRef::Compressed {
+                counts,
+                h: *h,
+                w: *w,
+            }),
             Stored::Polygons { .. } | Stored::Rect { .. } => None,
         }
     }
@@ -685,7 +728,7 @@ impl Masks {
     /// None for a batch a constructor returned; the `Result` carries the
     /// rasterizer's own.
     pub fn to_rles(&self) -> Result<Vec<Rle>> {
-        // A rasterized mask is moved out; only a stored RLE is copied.
+        // A decoded or rasterized mask is moved out; only stored runs are copied.
         self.each_rle(owned)
     }
 
@@ -832,6 +875,11 @@ impl Serialize for Masks {
                 w: rle.w,
                 counts: mask::rle_to_string(rle),
             },
+            Stored::Counts { counts, h, w } => MaskRepr::Rle {
+                h: *h,
+                w: *w,
+                counts: counts.to_string(),
+            },
             Stored::Polygons { polygons, h, w } => MaskRepr::Polygons {
                 polygons: polygons.clone(),
                 h: *h,
@@ -891,7 +939,11 @@ mod tests {
             counts: counts.to_string(),
         };
         match read_file_mask(0, segmentation, h, w, true).ok()? {
-            (Stored::Rle(rle), None, original) => Some((original.is_some(), rle)),
+            // The string is stored exactly when nothing is kept beside it.
+            (item @ Stored::Counts { .. }, None, None) => {
+                Some((false, item.rle().unwrap().into_owned()))
+            }
+            (Stored::Rle(rle), None, Some(_)) => Some((true, rle)),
             _ => None,
         }
     }

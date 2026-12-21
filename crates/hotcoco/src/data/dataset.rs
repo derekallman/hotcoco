@@ -12,7 +12,6 @@
 //! [`types::Image`] cannot say, so [`Dataset::save`] writes a file back with
 //! the keys it had. [`Image::written`] is that rule.
 
-use std::borrow::Cow;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -28,10 +27,11 @@ use crate::coco::{
     split_image_ids,
 };
 use crate::error::{Error, Result};
+use crate::mask::MaskView;
 use crate::quality::{DatasetStats, HealthReport};
 use crate::table::GroundTruthTable;
 use crate::types::{
-    self, Annotation, Category, Extra, Info, License, Rle, deserialize_opt_uint, deserialize_uint,
+    self, Annotation, Category, Extra, Info, License, deserialize_opt_uint, deserialize_uint,
     deserialize_uint_vec, placeholder_cat_name,
 };
 
@@ -88,6 +88,8 @@ pub struct Image {
 }
 
 /// The same record, written with the same keys.
+impl crate::json::Record for Image {}
+
 impl PartialEq for Image {
     fn eq(&self, other: &Self) -> bool {
         self.record == other.record && self.written() == other.written()
@@ -1442,12 +1444,12 @@ impl GroundTruthSource for Shared {
             .map_or(&[], Vec::as_slice)
     }
 
-    fn mask_rle(&self, row: usize) -> Option<Cow<'_, Rle>> {
+    fn mask_view(&self, row: usize) -> Option<MaskView<'_>> {
         let dataset = &self.0;
         // `ann_to_rle`'s gate: no mask on an image the dataset lacks.
         let image = dataset.get(dataset.image_id_of(row))?;
         let (h, w) = (image.record.height, image.record.width);
-        dataset.annotations.mask_rle_on(row, h, w)
+        dataset.annotations.mask_view_on(row, h, w)
     }
 
     fn check_mask_dims(&self, img_ids: &[u64], cat_ids: Option<&[u64]>) -> Result<()> {

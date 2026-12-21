@@ -39,7 +39,6 @@
 //! was given: the same order, the same fields present or absent on each row,
 //! the same unknown keys, and each segmentation in the form it had.
 
-use std::borrow::Cow;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -50,12 +49,13 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use super::masks::{FileMasks, Masks};
 use crate::coco::{DetectionSource, NAN_SCORE_WHY, nan_score_error};
 use crate::error::{Error, Result};
+use crate::mask::MaskView;
 use crate::params::IouType;
 use crate::predictions::{self as engine, BoxDetections, BoxFormat};
 use crate::primitives::greedy::descending_score_key;
 use crate::primitives::sim::{ForkSafe, worth_parallel};
 use crate::table::{BoxColumn, FlagFields, GtFlags};
-use crate::types::{Annotation, Extra, Rle, Segmentation};
+use crate::types::{Annotation, Extra, Segmentation};
 
 /// Which of the fields every [`Annotation`] record holds a written record
 /// carries.
@@ -545,12 +545,17 @@ impl Columns {
     /// segmentations that could not be read, when there are any. `parsed`
     /// says the records were read from JSON, whose reader refuses a number
     /// that is not finite (see `read_file_mask`).
-    fn from_records(
-        records: Vec<Annotation>,
+    fn from_records<R>(
+        records: R,
         size_of: impl Fn(usize, &Annotation) -> (u32, u32),
         keep_zero_ids: bool,
         parsed: bool,
-    ) -> Result<Self> {
+    ) -> Result<Self>
+    where
+        R: IntoIterator<Item = Annotation>,
+        R::IntoIter: ExactSizeIterator,
+    {
+        let records = records.into_iter();
         let n = records.len();
         let mut labels = Vec::with_capacity(n);
         let mut crowd = Vec::with_capacity(n);
@@ -567,7 +572,7 @@ impl Columns {
         let mut segmentations: Vec<(Segmentation, u32, u32)> = Vec::new();
         let mut mask_missing: Vec<bool> = Vec::new();
 
-        for (row, mut record) in records.into_iter().enumerate() {
+        for (row, mut record) in records.enumerate() {
             match record.segmentation.take() {
                 Some(segmentation) => {
                     if segmentations.is_empty() {
@@ -581,7 +586,9 @@ impl Columns {
                         mask_missing.resize(row, true);
                     }
                     let (h, w) = match &segmentation {
-                        Segmentation::Polygon(_) | Segmentation::Rect(_) => size_of(row, &record),
+                        Segmentation::Polygon(_)
+                        | Segmentation::PolygonText(_)
+                        | Segmentation::Rect(_) => size_of(row, &record),
                         Segmentation::CompressedRle { size, .. }
                         | Segmentation::UncompressedRle { size, .. } => (size[0], size[1]),
                     };
@@ -874,17 +881,19 @@ impl Columns {
     /// row holds as its record would is borrowed or rasterized from the
     /// column, and any other row is read as its record is, its kept
     /// segmentation or its box through the same rule
-    /// (`coco::rle_on_canvas`). A box with no segmentation is drawn as the
+    /// (`coco::mask_on_canvas`). A box with no segmentation is drawn as the
     /// box, which is also the mask `load_res` gives a box result without one.
-    fn mask_rle_on(&self, row: usize, h: u32, w: u32) -> Option<Cow<'_, Rle>> {
+    fn mask_view_on(&self, row: usize, h: u32, w: u32) -> Option<MaskView<'_>> {
         if let Some(column) = self
             .masks
             .as_ref()
             .filter(|column| column.holds_stored(row))
         {
-            return column.masks.rle_on(row, h, w);
+            return column.masks.view_on(row, h, w);
         }
-        crate::coco::rle_on_canvas(&self.mask_record(row), h, w).map(Cow::Owned)
+        let record = self.mask_record(row);
+        let mask = crate::coco::mask_on_canvas(&record, h, w)?;
+        mask.into_rle().map(MaskView::Drawn)
     }
 
     /// Whether row `row`'s record has a mask drawn on its image's canvas,
@@ -904,7 +913,7 @@ impl Columns {
     /// `None` for polygons, a box, a mask kept as given, and no mask.
     fn mask_size(&self, row: usize) -> Option<(u32, u32)> {
         let column = (self.masks.as_ref()).filter(|column| column.holds_stored(row))?;
-        column.masks.stored_rle(row).map(|rle| (rle.h, rle.w))
+        (column.masks.size(row)).filter(|_| !column.masks.is_drawn(row))
     }
 
     /// Whether any row's record has a segmentation.
@@ -1058,7 +1067,10 @@ impl Columns {
                     polygons.iter().flatten().find(|v| !v.is_finite())
                 }
                 Segmentation::Rect(bbox) => bbox.iter().find(|v| !v.is_finite()),
-                Segmentation::CompressedRle { .. } | Segmentation::UncompressedRle { .. } => None,
+                // Its every number had at most 15 digits.
+                Segmentation::PolygonText(_)
+                | Segmentation::CompressedRle { .. }
+                | Segmentation::UncompressedRle { .. } => None,
             };
             if let Some(bad) = bad {
                 return Err(format!(
@@ -1644,8 +1656,8 @@ impl Annotations {
 
     /// What [`COCO::ann_to_rle`](crate::COCO::ann_to_rle) gives for row
     /// `row`'s record on an image of `h × w`, without the record.
-    pub(crate) fn mask_rle_on(&self, row: usize, h: u32, w: u32) -> Option<Cow<'_, Rle>> {
-        self.columns.mask_rle_on(row, h, w)
+    pub(crate) fn mask_view_on(&self, row: usize, h: u32, w: u32) -> Option<MaskView<'_>> {
+        self.columns.mask_view_on(row, h, w)
     }
 
     /// Whether row `row`'s record has a mask drawn on its image's canvas.
@@ -1755,12 +1767,16 @@ impl Predictions {
     }
 
     /// `parsed` when the records were read from a JSON file.
-    fn from_records_sized(
-        records: Vec<Annotation>,
+    fn from_records_sized<R>(
+        records: R,
         size_of: impl Fn(usize, &Annotation) -> (u32, u32),
         mut warnings: Vec<String>,
         parsed: bool,
-    ) -> Result<Self> {
+    ) -> Result<Self>
+    where
+        R: IntoIterator<Item = Annotation>,
+        R::IntoIter: ExactSizeIterator,
+    {
         let columns = Columns::from_records(records, size_of, false, parsed)?;
         warnings.extend(columns.unreadable_note());
         if let Some(scores) = &columns.scores {
@@ -1801,6 +1817,27 @@ impl Predictions {
     /// without one. A `NaN` or `Infinity` token elsewhere is read as `null`,
     /// with a load warning.
     pub fn load(path: &Path) -> Result<Self> {
+        // A box-only file as small rows, each a record again only as it
+        // becomes columns: the same predictions, without holding 200-byte
+        // records.
+        use crate::json::{BoxResults, BoxRow};
+        let (results, warning) = engine::read_results_rows_file(path, "")?;
+        let warnings = warning.into_iter().collect();
+        match results {
+            BoxResults::Rows(rows) => {
+                let records = rows.into_iter().map(BoxRow::into_annotation);
+                Self::from_records_sized(records, |_, _| (0, 0), warnings, true)
+            }
+            BoxResults::Records(records) => {
+                Self::from_records_sized(records, |_, _| (0, 0), warnings, true)
+            }
+        }
+    }
+
+    /// [`load`](Self::load) by way of full records, which every file can
+    /// take: what `load` is held to.
+    #[cfg(test)]
+    pub(crate) fn load_records(path: &Path) -> Result<Self> {
         let (records, warning) = engine::read_results_file(path, "")?;
         Self::from_records_sized(records, |_, _| (0, 0), warning.into_iter().collect(), true)
     }
@@ -2042,8 +2079,8 @@ impl DetectionSource for Predictions {
         (self.columns.image_ids.as_ref()).map_or(0, |ids| ids[row])
     }
 
-    fn mask_rle(&self, row: usize, h: u32, w: u32) -> Option<Cow<'_, Rle>> {
-        self.columns.mask_rle_on(row, h, w)
+    fn mask_view(&self, row: usize, h: u32, w: u32) -> Option<MaskView<'_>> {
+        self.columns.mask_view_on(row, h, w)
     }
 
     fn mask_needs_canvas(&self, row: usize) -> bool {
@@ -2067,15 +2104,17 @@ impl DetectionSource for Predictions {
         }
         if let Some(column) = c.masks.as_ref().filter(|column| column.holds_stored(row)) {
             // The record holds what the column does: the string the encoder
-            // writes for these runs, read here off the runs, or polygons or
-            // a box, from which nothing is derived.
+            // writes for these runs, or polygons or a box, from which nothing
+            // is derived. A stored RLE passed its checks, so it reads.
             return match (column.masks.stored_rle(row), bbox) {
-                (Some(rle), None) => {
-                    let (area, bbox) =
-                        crate::mask::area_and_bbox_of_runs(&rle.counts, rle.h, rle.w);
-                    (Some(area as f64), Some(bbox))
-                }
-                (Some(rle), Some(bbox)) => (Some(crate::mask::area(rle) as f64), Some(bbox)),
+                (Some(rle), None) => match rle.area_and_bbox() {
+                    Ok((area, bbox)) => (Some(area as f64), Some(bbox)),
+                    Err(_) => (area, bbox),
+                },
+                (Some(rle), Some(bbox)) => (
+                    rle.area().map_or(area, |area| Some(area as f64)),
+                    Some(bbox),
+                ),
                 (None, bbox) => (area, bbox),
             };
         }
@@ -2132,7 +2171,9 @@ fn canvas_sizes(records: &[Annotation], masks: Option<&Masks>) -> Vec<(usize, u3
         .iter()
         .enumerate()
         .filter_map(|(row, record)| match record.segmentation {
-            Some(Segmentation::Polygon(_) | Segmentation::Rect(_)) => {
+            Some(
+                Segmentation::Polygon(_) | Segmentation::PolygonText(_) | Segmentation::Rect(_),
+            ) => {
                 let (h, w) = masks?.size(row)?;
                 ((h, w) != (0, 0)).then_some((row, h, w))
             }
@@ -2231,5 +2272,208 @@ impl<'de> Deserialize<'de> for Annotations {
         }
         columns.restore_empty_columns(&repr.columns);
         Ok(Annotations { columns })
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::Predictions;
+
+    /// `n` box records, each spelled by `record(i)`, as a results file.
+    fn file(
+        dir: &tempfile::TempDir,
+        name: &str,
+        n: usize,
+        record: impl Fn(usize) -> String,
+    ) -> std::path::PathBuf {
+        let body: Vec<String> = (0..n).map(record).collect();
+        let path = dir.path().join(name);
+        std::fs::write(&path, format!("[{}]", body.join(", "))).unwrap();
+        path
+    }
+
+    fn outcome(p: Result<Predictions, crate::error::Error>) -> String {
+        match p {
+            Ok(p) => format!("{p:?}"),
+            Err(e) => format!("error: {e}"),
+        }
+    }
+
+    /// A file of small rows loads to the predictions its full records give,
+    /// warnings and errors included, whatever else the file holds: the rows
+    /// are a shortcut, never a different reading. 3000 records, so the
+    /// parallel stream cuts the file.
+    #[test]
+    fn rows_load_what_records_load() {
+        let dir = tempfile::tempdir().unwrap();
+        let plain = |i: usize| {
+            format!(
+                r#"{{"image_id": {}, "category_id": {}, "bbox": [{}.25, 2, 3.5, 4], "score": 0.{}}}"#,
+                i % 7 + 1,
+                i % 3 + 1,
+                i,
+                i % 97 + 1
+            )
+        };
+        let seg = r#""segmentation": {"size": [4, 4], "counts": "04"}"#;
+        type Spelling = Box<dyn Fn(usize) -> String>;
+        let cases: Vec<(&str, Spelling)> = vec![
+            ("plain", Box::new(plain)),
+            (
+                "ids",
+                Box::new(move |i| plain(i).replacen('{', &format!(r#"{{"id": {}, "#, i + 1), 1)),
+            ),
+            (
+                "areas and crowd",
+                Box::new(move |i| {
+                    plain(i).replacen(
+                        '{',
+                        &format!(r#"{{"area": {i}.5, "iscrowd": {}, "#, i % 2),
+                        1,
+                    )
+                }),
+            ),
+            (
+                "no scores",
+                Box::new(|i| {
+                    format!(r#"{{"image_id": 1, "category_id": 1, "bbox": [{i}, 2, 3, 4]}}"#)
+                }),
+            ),
+            (
+                "some scores",
+                Box::new(move |i| {
+                    if i == 2000 {
+                        plain(i)
+                            .replace(r#", "score": 0.1"#, "")
+                            .replace(r#", "score": 0.2"#, "")
+                    } else {
+                        plain(i)
+                    }
+                }),
+            ),
+            (
+                "null box",
+                Box::new(move |i| {
+                    if i % 5 == 0 {
+                        plain(i).replace(&format!("[{i}.25, 2, 3.5, 4]"), "null")
+                    } else {
+                        plain(i)
+                    }
+                }),
+            ),
+            (
+                "NaN box",
+                Box::new(move |i| {
+                    if i == 1500 {
+                        plain(i).replace("3.5", "NaN")
+                    } else {
+                        plain(i)
+                    }
+                }),
+            ),
+            (
+                "NaN score",
+                Box::new(move |i| {
+                    if i == 2500 {
+                        r#"{"image_id": 1, "category_id": 1, "bbox": [1, 2, 3, 4], "score": NaN}"#
+                            .to_string()
+                    } else {
+                        plain(i)
+                    }
+                }),
+            ),
+            (
+                "mask later",
+                Box::new(move |i| {
+                    if i == 2900 {
+                        plain(i).replacen('{', &format!("{{{seg}, "), 1)
+                    } else {
+                        plain(i)
+                    }
+                }),
+            ),
+            (
+                "mask first",
+                Box::new(move |i| {
+                    if i == 0 {
+                        plain(i).replacen('{', &format!("{{{seg}, "), 1)
+                    } else {
+                        plain(i)
+                    }
+                }),
+            ),
+            (
+                "extra key later",
+                Box::new(move |i| {
+                    if i == 1700 {
+                        plain(i).replacen('{', r#"{"note": "x", "#, 1)
+                    } else {
+                        plain(i)
+                    }
+                }),
+            ),
+            (
+                "keypoints later",
+                Box::new(move |i| {
+                    if i == 1800 {
+                        plain(i).replacen('{', r#"{"keypoints": [1, 2, 2], "#, 1)
+                    } else {
+                        plain(i)
+                    }
+                }),
+            ),
+            (
+                "bad record later",
+                Box::new(move |i| {
+                    if i == 2200 {
+                        plain(i).replace("0.", "0..")
+                    } else {
+                        plain(i)
+                    }
+                }),
+            ),
+            (
+                "unknown image id kind",
+                Box::new(move |i| {
+                    if i == 2300 {
+                        plain(i).replace("\"image_id\": ", "\"image_id\": -")
+                    } else {
+                        plain(i)
+                    }
+                }),
+            ),
+        ];
+        let mut rows_taken = 0;
+        for (name, record) in &cases {
+            let path = file(&dir, name, 3000, record);
+            let rows = crate::predictions::read_results_rows_file(&path, "")
+                .map_or(true, |(r, _)| matches!(r, crate::json::BoxResults::Rows(_)));
+            rows_taken += usize::from(rows);
+            assert_eq!(
+                outcome(Predictions::load(&path)),
+                outcome(Predictions::load_records(&path)),
+                "{name}"
+            );
+        }
+        // The shortcut ran, and was turned down, or the test proves nothing.
+        assert!(rows_taken >= 6 && rows_taken < cases.len(), "{rows_taken}");
+        for text in [
+            "[]",
+            "  [ ]  ",
+            "[{}]",
+            "{\"annotations\": []}",
+            "[1]",
+            "",
+            "[{\"image_id\": 1",
+        ] {
+            let path = dir.path().join("small.json");
+            std::fs::write(&path, text).unwrap();
+            assert_eq!(
+                outcome(Predictions::load(&path)),
+                outcome(Predictions::load_records(&path)),
+                "{text}"
+            );
+        }
     }
 }

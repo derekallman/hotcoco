@@ -734,13 +734,67 @@ pub enum Segmentation {
     /// either variant. Storing the box keeps a box result off the heap.
     #[serde(serialize_with = "serialize_rect")]
     Rect([f64; 4]),
+    /// A polygon list as a JSON file spelled it, read into numbers when it is
+    /// used.
+    ///
+    /// What the JSON loaders give a polygon list, so a file loads without
+    /// converting coordinates no evaluation reads, as for a box evaluation.
+    /// [`Segmentation::polygons`] and [`Segmentation::to_rle`] read it as they
+    /// read [`Segmentation::Polygon`], and so does everything that serializes
+    /// it. The loader checks the text when it reads it, so a bad polygon is
+    /// still an error at load.
+    #[serde(serialize_with = "serialize_polygon_text")]
+    PolygonText(PolygonText),
     /// Compressed RLE format (as stored in COCO JSON results).
     CompressedRle { size: [u32; 2], counts: String },
     /// Uncompressed RLE format.
     UncompressedRle { size: [u32; 2], counts: Vec<u32> },
 }
 
+/// The text of a [`Segmentation::PolygonText`]: a JSON polygon list whose
+/// every number the loader checked. Only the loader builds one.
+#[derive(Debug, Clone)]
+pub struct PolygonText(Box<[u8]>);
+
+impl PolygonText {
+    /// `text`, a JSON polygon list each of whose numbers has at most 15
+    /// digits and no exponent, which [`PolygonText::polygons`] reads without
+    /// a failure.
+    pub(crate) fn new(text: Box<[u8]>) -> Self {
+        PolygonText(text)
+    }
+
+    /// The polygons, each a flat `[x, y, x, y, ...]` list.
+    pub fn polygons(&self) -> Vec<Vec<f64>> {
+        crate::json::polygons_of_text(&self.0)
+    }
+
+    /// The JSON text, as the file spelled it.
+    pub fn as_str(&self) -> &str {
+        // The loader admitted only ASCII digits, signs, points, commas,
+        // brackets, and whitespace.
+        std::str::from_utf8(&self.0).expect("a PolygonText is ASCII")
+    }
+}
+
+fn serialize_polygon_text<S: Serializer>(
+    text: &PolygonText,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    text.polygons().serialize(serializer)
+}
+
 impl Segmentation {
+    /// This segmentation with a [`Segmentation::PolygonText`] read into a
+    /// [`Segmentation::Polygon`]; any other variant as it is.
+    #[must_use]
+    pub fn parsed(self) -> Segmentation {
+        match self {
+            Segmentation::PolygonText(text) => Segmentation::Polygon(text.polygons()),
+            other => other,
+        }
+    }
+
     /// Either RLE spelling as a [`RleRef`](crate::mask::RleRef); `None` for a
     /// polygon or a box.
     pub fn rle_ref(&self) -> Option<crate::mask::RleRef<'_>> {
@@ -755,7 +809,7 @@ impl Segmentation {
                 h: size[0],
                 w: size[1],
             }),
-            Segmentation::Polygon(_) | Segmentation::Rect(_) => None,
+            Segmentation::Polygon(_) | Segmentation::PolygonText(_) | Segmentation::Rect(_) => None,
         }
     }
 
@@ -768,6 +822,7 @@ impl Segmentation {
     pub fn to_rle(&self, h: u32, w: u32) -> crate::error::Result<Rle> {
         match self {
             Segmentation::Polygon(polys) => crate::mask::fr_polys(polys, h, w),
+            Segmentation::PolygonText(text) => crate::mask::fr_polys(&text.polygons(), h, w),
             Segmentation::Rect(bbox) => crate::mask::fr_bbox(bbox, h, w),
             Segmentation::CompressedRle { .. } | Segmentation::UncompressedRle { .. } => self
                 .rle_ref()
@@ -776,10 +831,12 @@ impl Segmentation {
         }
     }
 
-    /// The polygon list of a `Polygon` or `Rect` segmentation; `None` for an RLE.
+    /// The polygon list of a `Polygon`, `PolygonText` or `Rect` segmentation;
+    /// `None` for an RLE.
     pub fn polygons(&self) -> Option<Cow<'_, [Vec<f64>]>> {
         match self {
             Segmentation::Polygon(polys) => Some(Cow::Borrowed(polys)),
+            Segmentation::PolygonText(text) => Some(Cow::Owned(text.polygons())),
             Segmentation::Rect(bbox) => Some(Cow::Owned(vec![Self::rect_corners(bbox).to_vec()])),
             Segmentation::CompressedRle { .. } | Segmentation::UncompressedRle { .. } => None,
         }

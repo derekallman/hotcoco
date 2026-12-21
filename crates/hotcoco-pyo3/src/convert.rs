@@ -588,6 +588,7 @@ pub(crate) fn record_to_py(
 pub fn segmentation_to_py(py: Python<'_>, seg: &Segmentation) -> PyResult<Py<PyAny>> {
     match seg {
         Segmentation::Polygon(polys) => polygons_to_py(py, polys),
+        Segmentation::PolygonText(text) => polygons_to_py(py, &text.polygons()),
         Segmentation::Rect(bbox) => polygons_to_py(py, &[Segmentation::rect_corners(bbox)]),
         Segmentation::CompressedRle { size, counts } => {
             let dict = PyDict::new(py);

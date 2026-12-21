@@ -4,7 +4,8 @@
 //! or a parse tree.** A tape-building parser turns every number and bracket
 //! into a node before serde sees any of it, and on COCO files — which are
 //! almost entirely numbers — that tape dwarfs the records it produces.
-//! serde_json streams straight into the structs. And the file is read a
+//! serde_json streams straight into the structs, and an annotation of the common
+//! shape skips serde too (the `scan` module). And the file is read a
 //! block at a time, so a results file that outweighs its own records never
 //! sits in memory beside them.
 //!
@@ -31,6 +32,9 @@
 //! Floats are read with serde_json's `float_roundtrip` feature. Its default
 //! parser is best-effort and can land one ULP off, and an `area` one ULP from
 //! 32² changes an annotation's size bucket.
+
+mod scan;
+pub(crate) use scan::polygons_of_text;
 
 use std::borrow::Cow;
 use std::fs::File;
@@ -99,7 +103,7 @@ pub(crate) fn read_dataset(path: &Path) -> crate::error::Result<(Dataset, NonFin
 }
 
 /// [`read_dataset`] with each image record read as `I`.
-pub(crate) fn read_dataset_of<I: DeserializeOwned + Send>(
+pub(crate) fn read_dataset_of<I: Record + Send>(
     path: &Path,
 ) -> crate::error::Result<(DatasetOf<I>, NonFinite)> {
     read(path, stream_dataset_of::<I>, dataset_of_whole::<I>)
@@ -109,6 +113,167 @@ pub(crate) fn read_dataset_of<I: DeserializeOwned + Send>(
 /// object whose `annotations` are the results.
 pub(crate) fn read_results(path: &Path) -> crate::error::Result<(Vec<Annotation>, NonFinite)> {
     read(path, stream_results, results_whole)
+}
+
+/// A results record with a box and nothing a box evaluation does not read:
+/// what a detector writes, in 88 bytes rather than an [`Annotation`]'s 200.
+/// Loading a file of them as these skips the record churn that dominates a
+/// box file's load; [`BoxRow::into_annotation`] gives back the record the
+/// full reader would have read.
+///
+/// A record that holds more than that is carried whole, in `full`, so one
+/// odd record late in a file does not send the file to be read again.
+#[derive(Debug, Default)]
+pub(crate) struct BoxRow {
+    id: u64,
+    image_id: u64,
+    category_id: u64,
+    bbox: [f64; 4],
+    score: f64,
+    area: f64,
+    /// Which of `bbox`, `score`, `area` the record had, and `iscrowd`.
+    flags: u8,
+    /// The record itself, when it holds what the fields above cannot: they
+    /// are then unset. Boxed, since nearly no record of a box file has one.
+    full: Option<Box<Annotation>>,
+}
+
+const HAS_BBOX: u8 = 1;
+const HAS_SCORE: u8 = 2;
+const HAS_AREA: u8 = 4;
+const CROWD: u8 = 8;
+
+impl BoxRow {
+    /// `ann` as a row: its fields when it holds nothing a row cannot, and
+    /// the record carried whole when it does.
+    fn of(ann: Annotation) -> Self {
+        Self::fields_of(&ann).unwrap_or_else(|| BoxRow {
+            full: Some(Box::new(ann)),
+            ..BoxRow::default()
+        })
+    }
+
+    /// `ann` as a row's fields, when it holds nothing a row cannot.
+    fn fields_of(ann: &Annotation) -> Option<Self> {
+        let Annotation {
+            id,
+            image_id,
+            category_id,
+            bbox,
+            area,
+            segmentation: None,
+            iscrowd,
+            keypoints: None,
+            num_keypoints: None,
+            obb: None,
+            score,
+            is_group_of: None,
+            extra,
+        } = ann
+        else {
+            return None;
+        };
+        if !extra.is_empty() {
+            return None;
+        }
+        let flag = |on: bool, bit: u8| if on { bit } else { 0 };
+        Some(BoxRow {
+            id: *id,
+            image_id: *image_id,
+            category_id: *category_id,
+            bbox: bbox.unwrap_or_default(),
+            score: score.unwrap_or_default(),
+            area: area.unwrap_or_default(),
+            flags: flag(bbox.is_some(), HAS_BBOX)
+                | flag(score.is_some(), HAS_SCORE)
+                | flag(area.is_some(), HAS_AREA)
+                | flag(*iscrowd, CROWD),
+            full: None,
+        })
+    }
+
+    /// The row's id, image, and category, as the record has them: of a row
+    /// [`box_and_score`](Self::box_and_score) answers for.
+    pub(crate) fn keys(&self) -> (u64, u64, u64) {
+        (self.id, self.image_id, self.category_id)
+    }
+
+    /// The row's box and score, when the record has both and nothing a row
+    /// cannot hold.
+    pub(crate) fn box_and_score(&self) -> Option<([f64; 4], f64)> {
+        (self.flags & (HAS_BBOX | HAS_SCORE) == HAS_BBOX | HAS_SCORE)
+            .then_some((self.bbox, self.score))
+    }
+
+    /// The record this row was read from.
+    pub(crate) fn into_annotation(self) -> Annotation {
+        if let Some(full) = self.full {
+            return *full;
+        }
+        let has = |bit: u8| self.flags & bit != 0;
+        Annotation {
+            id: self.id,
+            image_id: self.image_id,
+            category_id: self.category_id,
+            bbox: has(HAS_BBOX).then_some(self.bbox),
+            score: has(HAS_SCORE).then_some(self.score),
+            area: has(HAS_AREA).then_some(self.area),
+            iscrowd: has(CROWD),
+            ..Annotation::default()
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for BoxRow {
+    /// Serde's reading of the record, as an [`Annotation`]: serde stays the
+    /// definition of what a record means.
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Annotation::deserialize(deserializer).map(BoxRow::of)
+    }
+}
+
+impl Record for BoxRow {
+    fn scan(bytes: &[u8], pos: usize) -> Option<(Self, usize)> {
+        scan::annotation(bytes, pos).map(|(ann, end)| (BoxRow::of(ann), end))
+    }
+}
+
+/// What [`read_results_rows`] read.
+pub(crate) enum BoxResults {
+    /// A bare array whose first record holds nothing a [`BoxRow`] cannot: a
+    /// later record that does is carried whole in its row.
+    Rows(Vec<BoxRow>),
+    /// Any other file: the records [`read_results`] reads.
+    Records(Vec<Annotation>),
+}
+
+/// [`read_results`], with a file of box results read as [`BoxRow`]s. The
+/// file is opened and read once, as `read_results` reads it, so a file that
+/// can be read only once, a pipe, loads either way.
+pub(crate) fn read_results_rows(path: &Path) -> crate::error::Result<(BoxResults, NonFinite)> {
+    read(path, stream_results_rows, |bytes| {
+        results_whole(bytes).map(BoxResults::Records)
+    })
+}
+
+fn stream_results_rows(src: &mut Source) -> io::Result<Option<BoxResults>> {
+    // The first record decides, so a mask file is not read as boxed records.
+    // Reading it moves nothing: the stream that follows starts over.
+    let open = src.skip_ws(0)?;
+    let rows = src.byte(open)? == Some(b'[') && {
+        let first = src.skip_ws(open + 1)?;
+        src.byte(first)? == Some(b'{')
+            && (src.value::<Annotation>(first)?)
+                .is_some_and(|(ann, _)| BoxRow::fields_of(&ann).is_some())
+    };
+    if !rows {
+        return Ok(stream_results(src)?.map(BoxResults::Records));
+    }
+    let Some((rows, end)) = stream_array(src, open, true)? else {
+        return Ok(None);
+    };
+    let end = src.skip_ws(end)?;
+    Ok((end == src.buf.len()).then_some(BoxResults::Rows(rows)))
 }
 
 /// Stream the file in blocks, and only when that declines read it whole: a
@@ -335,9 +500,7 @@ fn stream_dataset(src: &mut Source) -> io::Result<Option<Dataset>> {
 }
 
 /// [`stream_dataset`] with each image record read as `I`.
-fn stream_dataset_of<I: DeserializeOwned + Send>(
-    src: &mut Source,
-) -> io::Result<Option<DatasetOf<I>>> {
+fn stream_dataset_of<I: Record + Send>(src: &mut Source) -> io::Result<Option<DatasetOf<I>>> {
     let (mut info, mut licenses) = (InfoBlock::default(), LicensesBlock::default());
     let (mut images, mut annotations, mut categories) = (Vec::new(), Vec::new(), Vec::new());
     let mut pos = src.skip_ws(0)?;
@@ -400,7 +563,7 @@ fn take<T: DeserializeOwned>(
 /// otherwise. `bulk` says the array is the rest of the file, near enough:
 /// its record density projects over what remains, and it is worth parsing
 /// in parallel runs.
-fn take_array<T: DeserializeOwned + Send>(
+fn take_array<T: Record + Send>(
     src: &mut Source,
     pos: usize,
     slot: &mut Vec<T>,
@@ -419,7 +582,7 @@ fn take_array<T: DeserializeOwned + Send>(
 /// offset just past its `]` in the buffer as it then stands. `None` when the
 /// array is not one of objects or the bytes are malformed: the source may
 /// then be part way through the input, and the caller starts over.
-fn stream_array<T: DeserializeOwned + Send>(
+fn stream_array<T: Record + Send>(
     src: &mut Source,
     open: usize,
     bulk: bool,
@@ -568,7 +731,7 @@ const MIN_CHUNK_BYTES: usize = 64 * 1024;
 /// follow it), so the first run to reach a `]` ends the span, every run
 /// before it must hand over exactly at the next run's start, and the runs
 /// that start past the array's end are discarded.
-fn parse_span<T: DeserializeOwned + Send>(
+fn parse_span<T: Record + Send>(
     bytes: &[u8],
     start: usize,
     stop: Option<usize>,
@@ -614,7 +777,7 @@ enum RunEnd {
 /// the array's `]`, whichever comes first. `None` for anything else: not
 /// records, or records that overran the next run's start — a boundary guess
 /// inside a record, a run that began past the array, or a malformed file.
-fn parse_run<T: DeserializeOwned>(
+fn parse_run<T: Record>(
     bytes: &[u8],
     start: usize,
     end: Option<usize>,
@@ -622,7 +785,7 @@ fn parse_run<T: DeserializeOwned>(
     let mut out = Vec::new();
     let mut pos = start;
     let stop = loop {
-        let (record, next) = value_at::<T>(bytes, pos)?.ok()?;
+        let (record, next) = record_at::<T>(bytes, pos)?.ok()?;
         out.push(record);
         pos = skip_ws(bytes, next);
         match bytes.get(pos) {
@@ -646,15 +809,11 @@ fn parse_run<T: DeserializeOwned>(
 /// unless `done` says the bytes are all there is, to the record the bytes
 /// cut off, which is where the next block's parse starts. `None` for bytes
 /// that are not records.
-fn parse_prefix<T: DeserializeOwned>(
-    bytes: &[u8],
-    start: usize,
-    done: bool,
-) -> Option<(Vec<T>, RunEnd)> {
+fn parse_prefix<T: Record>(bytes: &[u8], start: usize, done: bool) -> Option<(Vec<T>, RunEnd)> {
     let mut out = Vec::new();
     let mut pos = start;
     loop {
-        let (record, next) = match value_at::<T>(bytes, pos) {
+        let (record, next) = match record_at::<T>(bytes, pos) {
             Some(Ok(parsed)) => parsed,
             Some(Err(err)) if !err.is_eof() => return None,
             _ if done => return None,
@@ -714,6 +873,31 @@ fn last_non_ws(bytes: &[u8], pos: usize) -> Option<usize> {
     bytes[..pos].iter().rposition(|&b| !is_ws(b))
 }
 
+/// A record of one of a COCO file's arrays.
+pub(crate) trait Record: DeserializeOwned {
+    /// The record whose `{` is at `pos`, and the offset just past it, when a
+    /// direct scanner reads this one. `None` leaves it to serde, which is the
+    /// definition of what any record means.
+    fn scan(_bytes: &[u8], _pos: usize) -> Option<(Self, usize)> {
+        None
+    }
+}
+
+impl Record for Annotation {
+    fn scan(bytes: &[u8], pos: usize) -> Option<(Self, usize)> {
+        scan::annotation(bytes, pos)
+    }
+}
+impl Record for Image {}
+impl Record for Category {}
+
+/// [`value_at`] for a record: scanned directly when it can be.
+fn record_at<T: Record>(bytes: &[u8], pos: usize) -> Option<serde_json::Result<(T, usize)>> {
+    T::scan(bytes, pos)
+        .map(Ok)
+        .or_else(|| value_at::<T>(bytes, pos))
+}
+
 /// One JSON value starting at `pos`, and the offset just past it; `None`
 /// past the end of `bytes`, or when only whitespace follows.
 fn value_at<'de, T: serde::Deserialize<'de>>(
@@ -725,6 +909,7 @@ fn value_at<'de, T: serde::Deserialize<'de>>(
     Some(next.map(|value| (value, pos + stream.byte_offset())))
 }
 
+#[inline]
 fn skip_ws(bytes: &[u8], mut pos: usize) -> usize {
     while bytes.get(pos).is_some_and(|&b| is_ws(b)) {
         pos += 1;
@@ -953,6 +1138,49 @@ mod sanitize_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A box file with a record that is not a row is read once: the odd
+    /// record is carried whole, and the rows give the records the full
+    /// reader reads. 3000 records, so the parallel stream cuts the file.
+    #[test]
+    fn a_late_odd_record_keeps_the_rows_already_read() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let file = |name: &str, odd: Option<u64>| {
+            let tail = |i| {
+                if odd == Some(i) {
+                    r#", "file_name": "a.jpg""#
+                } else {
+                    ""
+                }
+            };
+            let body: Vec<String> = (0..3000).map(|i| record(i, tail(i))).collect();
+            let path = dir.path().join(name);
+            std::fs::write(&path, format!("[{}]", body.join(", "))).expect("written");
+            path
+        };
+        let full = |path: &Path| format!("{:?}", read_results(path).expect("read").0);
+        for (name, odd) in [
+            ("plain.json", None),
+            ("second.json", Some(1)),
+            ("middle.json", Some(1500)),
+            ("last.json", Some(2999)),
+        ] {
+            let path = file(name, odd);
+            let Ok((BoxResults::Rows(rows), _)) = read_results_rows(&path) else {
+                panic!("{name}: not read as rows");
+            };
+            let columns = rows.iter().filter_map(BoxRow::box_and_score).count();
+            assert_eq!(columns, 3000 - usize::from(odd.is_some()), "{name}");
+            let anns: Vec<Annotation> = rows.into_iter().map(BoxRow::into_annotation).collect();
+            assert_eq!(format!("{anns:?}"), full(&path), "{name}");
+        }
+        // The first record decides: this file is read as records.
+        let path = file("first.json", Some(0));
+        let Ok((BoxResults::Records(anns), _)) = read_results_rows(&path) else {
+            panic!("a file whose first record is not a row is read as records");
+        };
+        assert_eq!(format!("{anns:?}"), full(&path));
+    }
 
     fn record(i: u64, tail: &str) -> String {
         format!(

@@ -31,6 +31,7 @@ just build
 uv run python scripts/bench.py --impls ultrafast vernier hotcoco              # ~6 s
 uv run python scripts/bench.py --impls ultrafast vernier hotcoco --scale 10   # ~25 s
 just bench-arrays                                                             # ~10 s
+just bench-model                                                              # ~1 min
 ```
 
 - `just bench-arrays` (`--workload arrays --impls vernier hotcoco`) times boxes passed
@@ -41,6 +42,12 @@ just bench-arrays                                                             # 
   covers boxes. pycocotools takes about a minute per rep there, so add it with
   `--impls` only when you want the ratio. vernier does its conversion work lazily,
   so compare the `total` row, not `load` against `load`.
+- `just bench-model` (`--workload model`) reads files of detections shaped like a
+  model's: 100 an image, ragged masks. The default rows' masks are all rectangles, so
+  run this for any change to masks or loading. Its files are built once (about 90 s) and
+  cached in `data/bench_model/`.
+- For any change that must not move a number, `just results-dump before.npz` on the old
+  build, `just results-dump after.npz` on the new, then `just results-compare` the two.
 - Add `--types bbox` (or `segm`, `keypoints`) when the change touches one IoU type.
 - Compare hotcoco against vernier and ultrafast-pycocotools **in the same run**, not
   against the table in `docs/benchmarks.md`. Absolute times from different captures
