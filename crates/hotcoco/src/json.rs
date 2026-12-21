@@ -115,6 +115,135 @@ pub(crate) fn read_results(path: &Path) -> crate::error::Result<(Vec<Annotation>
     read(path, stream_results, results_whole)
 }
 
+/// A results record with a box and nothing a box evaluation does not read:
+/// what a detector writes, in 80 bytes rather than an [`Annotation`]'s 200.
+/// Loading a file of them as these skips the record churn that dominates a
+/// box file's load; [`BoxRow::into_annotation`] gives back the record the
+/// full reader would have read.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct BoxRow {
+    id: u64,
+    image_id: u64,
+    category_id: u64,
+    bbox: [f64; 4],
+    score: f64,
+    area: f64,
+    /// Which of `bbox`, `score`, `area` the record had, and `iscrowd`.
+    flags: u8,
+}
+
+const HAS_BBOX: u8 = 1;
+const HAS_SCORE: u8 = 2;
+const HAS_AREA: u8 = 4;
+const CROWD: u8 = 8;
+
+impl BoxRow {
+    /// `ann` as a row, when it holds nothing a row cannot.
+    fn of(ann: Annotation) -> Option<Self> {
+        let Annotation {
+            id,
+            image_id,
+            category_id,
+            bbox,
+            area,
+            segmentation: None,
+            iscrowd,
+            keypoints: None,
+            num_keypoints: None,
+            obb: None,
+            score,
+            is_group_of: None,
+            extra,
+        } = ann
+        else {
+            return None;
+        };
+        if !extra.is_empty() {
+            return None;
+        }
+        let flag = |on: bool, bit: u8| if on { bit } else { 0 };
+        Some(BoxRow {
+            id,
+            image_id,
+            category_id,
+            bbox: bbox.unwrap_or_default(),
+            score: score.unwrap_or_default(),
+            area: area.unwrap_or_default(),
+            flags: flag(bbox.is_some(), HAS_BBOX)
+                | flag(score.is_some(), HAS_SCORE)
+                | flag(area.is_some(), HAS_AREA)
+                | flag(iscrowd, CROWD),
+        })
+    }
+
+    /// The record this row was read from.
+    pub(crate) fn into_annotation(self) -> Annotation {
+        let has = |bit: u8| self.flags & bit != 0;
+        Annotation {
+            id: self.id,
+            image_id: self.image_id,
+            category_id: self.category_id,
+            bbox: has(HAS_BBOX).then_some(self.bbox),
+            score: has(HAS_SCORE).then_some(self.score),
+            area: has(HAS_AREA).then_some(self.area),
+            iscrowd: has(CROWD),
+            ..Annotation::default()
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for BoxRow {
+    /// Serde's reading of the record, as an [`Annotation`], refused unless
+    /// it is a row: serde stays the definition of what a record means.
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        BoxRow::of(Annotation::deserialize(deserializer)?)
+            .ok_or_else(|| serde::de::Error::custom("not a box-only result record"))
+    }
+}
+
+impl Record for BoxRow {
+    fn scan(bytes: &[u8], pos: usize) -> Option<(Self, usize)> {
+        scan::annotation(bytes, pos).and_then(|(ann, end)| Some((BoxRow::of(ann)?, end)))
+    }
+}
+
+/// A results file read as [`BoxRow`]s, when it is a bare array whose first
+/// record is one and every record is: `None` for any other file, valid or
+/// not, which [`read_results`] then reads and judges.
+pub(crate) fn read_box_results(path: &Path) -> Option<(Vec<BoxRow>, NonFinite)> {
+    // The first record decides, so a mask file is not read twice.
+    let mut head = Vec::new();
+    File::open(path)
+        .ok()?
+        .take(64 * 1024)
+        .read_to_end(&mut head)
+        .ok()?;
+    let at = skip_ws(&head, 0);
+    if head.get(at) != Some(&b'[') {
+        return None;
+    }
+    let at = skip_ws(&head, at + 1);
+    if head.get(at) != Some(&b'{') || <BoxRow as Record>::scan(&head, at).is_none() {
+        return None;
+    }
+    read(path, stream_box_results, |bytes| {
+        serde_json::from_slice(bytes)
+    })
+    .ok()
+}
+
+fn stream_box_results(src: &mut Source) -> io::Result<Option<Vec<BoxRow>>> {
+    let pos = src.skip_ws(0)?;
+    if src.byte(pos)? != Some(b'[') {
+        return Ok(None);
+    }
+    let Some((rows, end)) = stream_array(src, pos, true)? else {
+        return Ok(None);
+    };
+    let end = src.skip_ws(end)?;
+    Ok((end == src.buf.len()).then_some(rows))
+}
+
 /// Stream the file in blocks, and only when that declines read it whole: a
 /// clean file of the expected shape, which is nearly every file, is never in
 /// memory at once, and a dirty one is sanitized only after a parse fails.

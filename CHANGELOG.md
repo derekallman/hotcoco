@@ -26,6 +26,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   text until they are used, so a box evaluation never reads them. A bad polygon is
   still an error at load. In Rust, these load as the new `Segmentation::PolygonText`;
   `Segmentation::polygons` and `to_rle` read it as they read `Polygon`.
+- **Box results files load faster**: `hotcoco.Predictions.load` reads 500,000 boxes in
+  about 25% less time, and `loadRes` in about 15% less, both at one thread. A file of
+  box-only records is read as compact rows rather than full records.
 - **Panoptic evaluation is about 20% faster** at one thread on val2017: `PanopticEval`
   counts overlapping pixels a run of identical pixels at a time.
 

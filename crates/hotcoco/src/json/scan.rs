@@ -172,17 +172,20 @@ struct Scanner<'a> {
 }
 
 impl<'a> Scanner<'a> {
+    #[inline]
     fn peek(&self) -> Option<u8> {
         self.bytes.get(self.pos).copied()
     }
 
     /// Step past `want`, and the whitespace before it.
+    #[inline]
     fn eat(&mut self, want: u8) -> Option<()> {
         self.pos = skip_ws(self.bytes, self.pos);
         (self.peek()? == want).then(|| self.pos += 1)
     }
 
     /// After an element: `true` past a `,`, `false` past `close`.
+    #[inline]
     fn more(&mut self, close: u8) -> Option<bool> {
         self.pos = skip_ws(self.bytes, self.pos);
         let b = self.peek()?;
@@ -195,6 +198,7 @@ impl<'a> Scanner<'a> {
     }
 
     /// An object key and its `:`, leaving `pos` at the value.
+    #[inline]
     fn key(&mut self) -> Option<&'a [u8]> {
         self.eat(b'"')?;
         let start = self.pos;
@@ -211,6 +215,7 @@ impl<'a> Scanner<'a> {
 
     /// A run of digits appended to `value`, and how many there were. Past 19 in
     /// all, the most that always fit, the value has wrapped.
+    #[inline]
     fn digits(&mut self, mut value: u64) -> (u64, usize) {
         let start = self.pos;
         while let Some(d) = self
@@ -225,6 +230,7 @@ impl<'a> Scanner<'a> {
     }
 
     /// A non-negative integer written as one.
+    #[inline]
     fn uint(&mut self) -> Option<u64> {
         let start = self.pos;
         let (value, n) = self.digits(0);
@@ -233,6 +239,7 @@ impl<'a> Scanner<'a> {
     }
 
     /// A number as the nearest `f64`.
+    #[inline]
     fn number(&mut self) -> Option<f64> {
         let start = self.pos;
         let negative = self.peek()? == b'-';
@@ -279,6 +286,7 @@ impl<'a> Scanner<'a> {
     }
 
     /// `[x, y, w, h]`.
+    #[inline]
     fn four(&mut self) -> Option<[f64; 4]> {
         let mut out = [0.0; 4];
         self.eat(b'[')?;

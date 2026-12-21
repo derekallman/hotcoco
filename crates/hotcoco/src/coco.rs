@@ -994,7 +994,24 @@ impl COCO {
     /// with an `annotations` field. The result COCO object shares the images
     /// and categories from self.
     pub fn load_res(&self, res_file: &Path) -> crate::error::Result<COCO> {
-        let (anns, warning) = crate::predictions::read_results_file(res_file, "load_res(): ")?;
+        let context = "load_res(): ";
+        // A box-only file as small rows, made records once, in place.
+        let (anns, warning) = match crate::predictions::read_box_results_file(res_file, context)? {
+            Some((rows, warning)) => {
+                let anns = if worth_parallel(rows.len()) {
+                    rows.into_par_iter()
+                        .fork_safe()
+                        .map(crate::json::BoxRow::into_annotation)
+                        .collect()
+                } else {
+                    rows.into_iter()
+                        .map(crate::json::BoxRow::into_annotation)
+                        .collect()
+                };
+                (anns, warning)
+            }
+            None => crate::predictions::read_results_file(res_file, context)?,
+        };
         let mut res = self.load_res_anns(anns)?;
         res.warnings.extend(warning);
         Ok(res)
