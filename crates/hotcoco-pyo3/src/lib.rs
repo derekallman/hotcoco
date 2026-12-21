@@ -494,11 +494,19 @@ impl PyCOCO {
         // So does a results file of boxes alone.
         if segmentation.is_none() {
             let columns = match res.extract::<String>() {
-                Ok(path) => hotcoco_core::DetectionColumns::from_results_file(
+                // The file is read once, whichever way it loads.
+                Ok(path) => match hotcoco_core::DetectionColumns::from_results_file(
                     Arc::clone(&inner),
                     Path::new(&path),
                 )
-                .map_err(to_pyerr)?,
+                .map_err(to_pyerr)?
+                {
+                    hotcoco_core::ResultsFile::Columns(columns) => Some(columns),
+                    hotcoco_core::ResultsFile::Records(coco) => {
+                        warn_on_load(py, coco.load_warnings())?;
+                        return Ok(self.derived(coco));
+                    }
+                },
                 Err(_) => columns_from_array(&inner, res, "load_res")?,
             };
             if let Some(columns) = columns {

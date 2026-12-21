@@ -411,8 +411,9 @@ pub(crate) fn read_results_file(
     Ok((anns, results_note(path, context, non_finite)?))
 }
 
-/// [`read_results_file`] for a file of box-only records, read as
-/// [`BoxRow`](crate::json::BoxRow)s; `None` for any other file, which
+/// [`read_results_file`] for a file whose first record is box-only, read
+/// once as [`BoxRow`](crate::json::BoxRow)s, a later record that is not
+/// box-only carried whole; `None` for any other file, which
 /// `read_results_file` then reads and judges.
 pub(crate) fn read_box_results_file(
     path: &Path,

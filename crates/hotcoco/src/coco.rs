@@ -997,21 +997,19 @@ impl COCO {
         let context = "load_res(): ";
         // A box-only file as small rows, made records once, in place.
         let (anns, warning) = match crate::predictions::read_box_results_file(res_file, context)? {
-            Some((rows, warning)) => {
-                let anns = if worth_parallel(rows.len()) {
-                    rows.into_par_iter()
-                        .fork_safe()
-                        .map(crate::json::BoxRow::into_annotation)
-                        .collect()
-                } else {
-                    rows.into_iter()
-                        .map(crate::json::BoxRow::into_annotation)
-                        .collect()
-                };
-                (anns, warning)
-            }
+            Some((rows, warning)) => (annotations_of_rows(rows), warning),
             None => crate::predictions::read_results_file(res_file, context)?,
         };
+        self.load_res_noted(anns, warning)
+    }
+
+    /// [`load_res_anns`](Self::load_res_anns) for a file's records, with the
+    /// warning reading the file gave.
+    fn load_res_noted(
+        &self,
+        anns: Vec<Annotation>,
+        warning: Option<String>,
+    ) -> crate::error::Result<COCO> {
         let mut res = self.load_res_anns(anns)?;
         res.warnings.extend(warning);
         Ok(res)
@@ -1894,6 +1892,20 @@ impl COCO {
 /// has: from a compressed RLE, the area, and the box unless one is given,
 /// as pycocotools does. Anything else is left as it is. The one rule, for
 /// results held as records or as columns.
+/// The records the full reader would have read for `rows`.
+fn annotations_of_rows(rows: Vec<crate::json::BoxRow>) -> Vec<Annotation> {
+    if worth_parallel(rows.len()) {
+        rows.into_par_iter()
+            .fork_safe()
+            .map(crate::json::BoxRow::into_annotation)
+            .collect()
+    } else {
+        rows.into_iter()
+            .map(crate::json::BoxRow::into_annotation)
+            .collect()
+    }
+}
+
 pub(crate) fn derive_mask_result(ann: &mut Annotation) {
     let Some(rle @ mask::RleRef::Compressed { .. }) =
         ann.segmentation.as_ref().and_then(Segmentation::rle_ref)
@@ -2451,6 +2463,14 @@ pub(crate) trait DetectionSource:
     fn mask_result(&self, row: usize, known: bool) -> (Option<f64>, Option<[f64; 4]>);
 }
 
+/// What [`DetectionColumns::from_results_file`] made of a results file.
+pub enum ResultsFile {
+    /// A file of box results alone, kept as columns.
+    Columns(DetectionColumns),
+    /// Any other file: what [`COCO::load_res`] returns for it.
+    Records(COCO),
+}
+
 /// Box detections held as rows: what [`COCO::load_res_anns`] makes of a
 /// detection array, without building its record per detection.
 ///
@@ -2536,21 +2556,23 @@ impl DetectionColumns {
         Self::from_parts(GtSource::Records(gt), n, (|_| 0, keys), boxes, scores, None)
     }
 
-    /// The detections of a results file, as
-    /// [`gt.load_res(path)`](COCO::load_res) would load them, when the file
-    /// is a list of box results each with a box and a score and nothing a
-    /// box result does not hold: `load_res` gives each its id, its box's
-    /// area, and no crowd flag whatever the file says, so the columns keep
-    /// none of those. `None` for any other file, which `load_res` reads as
-    /// records.
+    /// The detections of a results file, read once, as
+    /// [`gt.load_res(path)`](COCO::load_res) would load them. They are
+    /// [`ResultsFile::Columns`] when the file is a list of box results each
+    /// with a box and a score and nothing a box result does not hold:
+    /// `load_res` gives each its id, its box's area, and no crowd flag
+    /// whatever the file says, so the columns keep none of those. Any other
+    /// file is [`ResultsFile::Records`], what `load_res(path)` returns.
     ///
     /// # Errors
     ///
     /// What `load_res(path)` raises for the file.
-    pub fn from_results_file(gt: Arc<COCO>, path: &Path) -> crate::error::Result<Option<Self>> {
+    pub fn from_results_file(gt: Arc<COCO>, path: &Path) -> crate::error::Result<ResultsFile> {
         let context = "load_res(): ";
+        let records = |anns, note| gt.load_res_noted(anns, note).map(ResultsFile::Records);
         let Some((rows, note)) = crate::predictions::read_box_results_file(path, context)? else {
-            return Ok(None);
+            let (anns, note) = crate::predictions::read_results_file(path, context)?;
+            return records(anns, note);
         };
         let fields: Option<(Vec<[f64; 4]>, Vec<f64>)> = if worth_parallel(rows.len()) {
             rows.par_iter()
@@ -2562,8 +2584,10 @@ impl DetectionColumns {
                 .map(crate::json::BoxRow::box_and_score)
                 .collect()
         };
+        // A record without a box or a score, or with more than a row holds:
+        // the records, from the rows already read.
         let Some((boxes, scores)) = fields else {
-            return Ok(None);
+            return records(annotations_of_rows(rows), note);
         };
         let keys = |i: usize| {
             let (_, image_id, category_id) = rows[i].keys();
@@ -2578,7 +2602,7 @@ impl DetectionColumns {
             None,
         )?;
         columns.warnings.extend(note);
-        Ok(Some(columns))
+        Ok(ResultsFile::Columns(columns))
     }
 
     /// The columns of box detections loaded as [`Predictions`](crate::Predictions),

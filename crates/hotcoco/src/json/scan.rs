@@ -27,8 +27,6 @@ thread_local! {
     static TEXT: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
 }
 
-/// The annotation record whose `{` is at `pos`, and the offset just past its
-/// `}`; `None` when the record is not one this scanner reads.
 /// The polygons of a [`PolygonText`]'s text, which [`skim_polygons`] passed.
 pub(crate) fn polygons_of_text(text: &[u8]) -> Vec<Vec<f64>> {
     let mut s = Scanner {
@@ -103,6 +101,8 @@ fn skim_number(bytes: &[u8], mut i: usize) -> Option<usize> {
     Some(i)
 }
 
+/// The annotation record whose `{` is at `pos`, and the offset just past its
+/// `}`; `None` when the record is not one this scanner reads.
 pub(super) fn annotation(bytes: &[u8], pos: usize) -> Option<(Annotation, usize)> {
     let mut s = Scanner { bytes, pos };
     let mut ann = Annotation::default();
