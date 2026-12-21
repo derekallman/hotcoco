@@ -697,7 +697,11 @@ fn keep_rasterized_masks_of_arealess(gt: &mut COCO) {
             ann.area.is_none()
                 && matches!(
                     ann.segmentation,
-                    Some(Segmentation::Polygon(_) | Segmentation::Rect(_))
+                    Some(
+                        Segmentation::Polygon(_)
+                            | Segmentation::PolygonText(_)
+                            | Segmentation::Rect(_)
+                    )
                 )
         })
         .filter_map(|(i, ann)| Some((i, gt.ann_to_rle(ann)?)))

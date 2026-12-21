@@ -22,6 +22,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   counted faster. `tide_errors` and `confusion_matrix` read their masks the same way.
 - **Matching is faster** when most detections overlap no ground truth enough to match,
   as in an uncut detector output: `evaluate()` on 500,000 boxes takes 30% less time.
+- **Ground truth with polygons loads about 30% faster**: a JSON file's polygons wait as
+  text until they are used, so a box evaluation never reads them. A bad polygon is
+  still an error at load. In Rust, these load as the new `Segmentation::PolygonText`;
+  `Segmentation::polygons` and `to_rle` read it as they read `Polygon`.
 - **Panoptic evaluation is about 20% faster** at one thread on val2017: `PanopticEval`
   counts overlapping pixels a run of identical pixels at a time.
 

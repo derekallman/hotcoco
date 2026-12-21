@@ -126,4 +126,4 @@ pub use quality::{
 pub use report::{EvalReport, Provenance};
 pub use semantic::{SemanticEval, SemanticResults};
 pub use tracking::{Benchmark, TrackingEval, TrackingResult};
-pub use types::{Annotation, Category, Dataset, Extra, Image, Rle, Segmentation};
+pub use types::{Annotation, Category, Dataset, Extra, Image, PolygonText, Rle, Segmentation};

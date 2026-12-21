@@ -1343,7 +1343,9 @@ impl COCO {
     /// the image; either RLE form carries its own `size`.
     pub(crate) fn needs_image_dims(ann: &Annotation) -> bool {
         match &ann.segmentation {
-            Some(Segmentation::Polygon(_) | Segmentation::Rect(_)) => true,
+            Some(
+                Segmentation::Polygon(_) | Segmentation::PolygonText(_) | Segmentation::Rect(_),
+            ) => true,
             Some(Segmentation::CompressedRle { .. } | Segmentation::UncompressedRle { .. }) => {
                 false
             }

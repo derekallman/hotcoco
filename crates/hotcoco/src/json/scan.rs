@@ -16,17 +16,93 @@
 use std::cell::RefCell;
 
 use super::skip_ws;
-use crate::types::{Annotation, Segmentation};
+use crate::types::{Annotation, PolygonText, Segmentation};
 
 thread_local! {
     /// Numbers of the list being read, copied out at exact size.
     static NUMBERS: RefCell<Vec<f64>> = const { RefCell::new(Vec::new()) };
+    /// Run lengths of the RLE being read, copied out at exact size.
+    static RUNS: RefCell<Vec<u32>> = const { RefCell::new(Vec::new()) };
     /// A string being unescaped, copied out at exact size.
     static TEXT: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
 }
 
 /// The annotation record whose `{` is at `pos`, and the offset just past its
 /// `}`; `None` when the record is not one this scanner reads.
+/// The polygons of a [`PolygonText`]'s text, which [`skim_polygons`] passed.
+pub(crate) fn polygons_of_text(text: &[u8]) -> Vec<Vec<f64>> {
+    let mut s = Scanner {
+        bytes: text,
+        pos: 1,
+    };
+    s.polygon_list()
+        .expect("a PolygonText holds a polygon list skim_polygons passed")
+}
+
+/// The end of a non-empty polygon list from `i`, just past its opening `[`,
+/// when every number in it is one [`Scanner::number`] reads by its exact
+/// path: at most 15 digits, so below 2⁵³, and no exponent. `None` for any
+/// other list, valid or not.
+fn skim_polygons(bytes: &[u8], mut i: usize) -> Option<usize> {
+    loop {
+        i = skip_ws(bytes, i);
+        if *bytes.get(i)? != b'[' {
+            return None;
+        }
+        i += 1;
+        loop {
+            i = skim_number(bytes, skip_ws(bytes, i))?;
+            // A comma right after a number is the common spelling.
+            if bytes.get(i) == Some(&b',') {
+                i += 1;
+                continue;
+            }
+            i = skip_ws(bytes, i);
+            match *bytes.get(i)? {
+                b',' => i += 1,
+                b']' => break,
+                _ => return None,
+            }
+        }
+        i = skip_ws(bytes, i + 1);
+        match *bytes.get(i)? {
+            b',' => i += 1,
+            b']' => return Some(i + 1),
+            _ => return None,
+        }
+    }
+}
+
+/// The end of a number at `i` of at most 15 digits and no exponent.
+#[inline]
+fn skim_number(bytes: &[u8], mut i: usize) -> Option<usize> {
+    let digits = |bytes: &[u8], mut i: usize| {
+        let start = i;
+        while bytes.get(i).is_some_and(u8::is_ascii_digit) {
+            i += 1;
+        }
+        (i, i - start)
+    };
+    i += usize::from(*bytes.get(i)? == b'-');
+    let first = *bytes.get(i)?;
+    let (end, int_digits) = digits(bytes, i);
+    if int_digits == 0 || (int_digits > 1 && first == b'0') {
+        return None;
+    }
+    i = end;
+    let mut frac_digits = 0;
+    if bytes.get(i) == Some(&b'.') {
+        (i, frac_digits) = digits(bytes, i + 1);
+        if frac_digits == 0 {
+            return None;
+        }
+    }
+    if int_digits + frac_digits > 15 || matches!(bytes.get(i), Some(b'e' | b'E')) {
+        return None;
+    }
+    Some(i)
+}
+
 pub(super) fn annotation(bytes: &[u8], pos: usize) -> Option<(Annotation, usize)> {
     let mut s = Scanner { bytes, pos };
     let mut ann = Annotation::default();
@@ -243,6 +319,40 @@ impl<'a> Scanner<'a> {
         })
     }
 
+    /// An uncompressed RLE's run lengths, each a `u32` written as an
+    /// integer, in a vector of exactly their count.
+    fn runs(&mut self) -> Option<Vec<u32>> {
+        self.eat(b'[')?;
+        if self.empty()? {
+            return Some(Vec::new());
+        }
+        RUNS.with(|buf| {
+            let mut buf = buf.borrow_mut();
+            buf.clear();
+            loop {
+                self.pos = skip_ws(self.bytes, self.pos);
+                buf.push(u32::try_from(self.uint()?).ok()?);
+                if !self.more(b']')? {
+                    return Some(buf.to_vec());
+                }
+            }
+        })
+    }
+
+    /// The polygons of a list whose opening `[` is read and that is not
+    /// empty.
+    fn polygon_list(&mut self) -> Option<Vec<Vec<f64>>> {
+        // Nearly every segmentation is one polygon.
+        let mut polygons = Vec::with_capacity(1);
+        loop {
+            polygons.push(self.numbers()?);
+            if !self.more(b']')? {
+                polygons.shrink_to_fit();
+                return Some(polygons);
+            }
+        }
+    }
+
     /// A polygon list, or an RLE object of exactly `size` and a compressed
     /// `counts`.
     fn segmentation(&mut self) -> Option<Segmentation> {
@@ -251,15 +361,16 @@ impl<'a> Scanner<'a> {
             if self.empty()? {
                 return Some(Segmentation::Polygon(Vec::new()));
             }
-            // Nearly every segmentation is one polygon.
-            let mut polygons = Vec::with_capacity(1);
-            loop {
-                polygons.push(self.numbers()?);
-                if !self.more(b']')? {
-                    polygons.shrink_to_fit();
-                    return Some(Segmentation::Polygon(polygons));
-                }
+            // The numbers wait for their first use when every one of them
+            // is in the form `polygon_list` reads without a failure;
+            // anything else is read now, so an error stays a load error.
+            let start = self.pos - 1;
+            if let Some(end) = skim_polygons(self.bytes, self.pos) {
+                let text = self.bytes[start..end].into();
+                self.pos = end;
+                return Some(Segmentation::PolygonText(PolygonText::new(text)));
             }
+            return self.polygon_list().map(Segmentation::Polygon);
         }
         self.eat(b'{')?;
         let (mut size, mut counts) = (None, None);
@@ -275,13 +386,20 @@ impl<'a> Scanner<'a> {
                     self.eat(b']')?;
                     size = Some([h, w]);
                 }
-                b"counts" if counts.is_none() => counts = Some(self.string()?),
+                b"counts" if counts.is_none() => {
+                    counts = Some(if self.peek()? == b'[' {
+                        Err(self.runs()?)
+                    } else {
+                        Ok(self.string()?)
+                    });
+                }
                 _ => return None,
             }
             if !self.more(b'}')? {
-                return Some(Segmentation::CompressedRle {
-                    size: size?,
-                    counts: counts?,
+                let size = size?;
+                return Some(match counts? {
+                    Ok(counts) => Segmentation::CompressedRle { size, counts },
+                    Err(counts) => Segmentation::UncompressedRle { size, counts },
                 });
             }
         }
@@ -352,8 +470,10 @@ mod tests {
     fn scan(text: &str) -> Option<String> {
         // A byte after the record, as there always is in an array.
         let padded = format!("{text},");
-        annotation(padded.as_bytes(), 0).map(|(a, end)| {
+        annotation(padded.as_bytes(), 0).map(|(mut a, end)| {
             assert_eq!(end, text.len(), "{text}");
+            // A deferred polygon list is held to the numbers serde reads.
+            a.segmentation = a.segmentation.map(Segmentation::parsed);
             format!("{a:?}")
         })
     }
@@ -371,6 +491,37 @@ mod tests {
         ] {
             assert!(scan(text).is_some(), "not scanned: {text}");
             assert_eq!(scan(text), serde(text), "{text}");
+        }
+    }
+
+    /// A polygon list waits as text only when each of its numbers is one the
+    /// exact path reads; the rest are read at load, as before.
+    #[test]
+    fn only_numbers_the_exact_path_reads_wait() {
+        let seg = |value: &str| {
+            let text = format!(r#"{{"image_id": 1, "category_id": 2, "segmentation": {value}}},"#);
+            annotation(text.as_bytes(), 0).and_then(|(a, _)| a.segmentation)
+        };
+        for value in [
+            "[[1,2,3,4,5,6]]",
+            "[[-0.5, 2.25],[3,4]]",
+            "[[123456789012345,1]]",
+        ] {
+            let Some(Segmentation::PolygonText(text)) = seg(value) else {
+                panic!("not deferred: {value}");
+            };
+            assert_eq!(text.as_str(), value);
+        }
+        for value in [
+            "[[1e2,3]]",
+            "[[1234567890123456,1]]",
+            "[[0.1234567890123456]]",
+            "[[]]",
+        ] {
+            assert!(
+                matches!(seg(value), Some(Segmentation::Polygon(_))),
+                "deferred: {value}"
+            );
         }
     }
 
@@ -442,6 +593,22 @@ mod tests {
             "[[1,2],[3]]",
             "[[1,2] [3]]",
             "[[1,2],3]",
+            "[[1,,2]]",
+            "[[-]]",
+            "[[-1.5,2]]",
+            "[[1.]]",
+            "[[.5]]",
+            "[[01]]",
+            "[[1e2,3]]",
+            "[[123456789012345,1]]",
+            "[[1234567890123456,1]]",
+            "[[0.123456789012345678]]",
+            "[[1,2],]",
+            "[[1,2]",
+            "[[]]",
+            "[[1],[]]",
+            "[ [ 1 , 2 ] , [ 3 , 4 ] ]",
+            "[[1,2]]]",
             r#"{"size":[2,3],"counts":"06"}"#,
             r#"{"counts":"06","size":[2,3]}"#,
             r#"{ "size" : [ 2 , 3 ] , "counts" : "a\\\\b\\" }"#,
@@ -453,6 +620,17 @@ mod tests {
             "{\"size\":[2,3],\"counts\":\"a\tb\"}",
             "{\"size\":[2,3],\"counts\":\"a\u{7f}b\"}",
             r#"{"size":[2,3],"counts":[1,2,3]}"#,
+            r#"{"size":[2,3],"counts":[]}"#,
+            r#"{"counts":[ 0 , 6 ],"size":[2,3]}"#,
+            r#"{"size":[2,3],"counts":[1,-2]}"#,
+            r#"{"size":[2,3],"counts":[-0]}"#,
+            r#"{"size":[2,3],"counts":[1.0]}"#,
+            r#"{"size":[2,3],"counts":[1e2]}"#,
+            r#"{"size":[2,3],"counts":[01]}"#,
+            r#"{"size":[2,3],"counts":[4294967295]}"#,
+            r#"{"size":[2,3],"counts":[4294967296]}"#,
+            r#"{"size":[2,3],"counts":[1,]}"#,
+            r#"{"size":[2,3],"counts":["1"]}"#,
             r#"{"size":[2.0,3],"counts":"06"}"#,
             r#"{"size":[2],"counts":"06"}"#,
             r#"{"size":[2,3,4],"counts":"06"}"#,

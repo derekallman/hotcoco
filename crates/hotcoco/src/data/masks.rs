@@ -328,6 +328,12 @@ fn read_file_mask(
         other => Err(other),
     };
     match segmentation {
+        // Every number of a polygon text had at most 15 digits, so it is
+        // drawn as a parsed polygon is.
+        Segmentation::PolygonText(_) => {
+            pixel_count(h, w).map_err(|e| at(i, e))?;
+            Ok((stored(segmentation, h, w)?, None, None))
+        }
         Segmentation::Polygon(_) if parsed => {
             pixel_count(h, w).map_err(|e| at(i, e))?;
             Ok((stored(segmentation, h, w)?, None, None))
@@ -410,6 +416,7 @@ fn check_drawn(segmentation: &Segmentation, h: u32, w: u32) -> Result<()> {
             pixel_count(h, w)?;
             check_finite(bbox, || "the box".to_string())
         }
+        Segmentation::PolygonText(_) => pixel_count(h, w).map(|_| ()),
         Segmentation::CompressedRle { .. } | Segmentation::UncompressedRle { .. } => Ok(()),
     }
 }
@@ -419,6 +426,11 @@ fn check_drawn(segmentation: &Segmentation, h: u32, w: u32) -> Result<()> {
 fn stored(segmentation: Segmentation, h: u32, w: u32) -> Result<Stored> {
     match segmentation {
         Segmentation::Polygon(polygons) => Ok(Stored::Polygons { polygons, h, w }),
+        Segmentation::PolygonText(text) => Ok(Stored::Polygons {
+            polygons: text.polygons(),
+            h,
+            w,
+        }),
         Segmentation::Rect(bbox) => Ok(Stored::Rect { bbox, h, w }),
         Segmentation::CompressedRle { size, counts } => {
             stored_rle(size, h, w, || mask::rle_from_string(&counts, h, w)).map(Stored::Rle)

@@ -581,7 +581,9 @@ impl Columns {
                         mask_missing.resize(row, true);
                     }
                     let (h, w) = match &segmentation {
-                        Segmentation::Polygon(_) | Segmentation::Rect(_) => size_of(row, &record),
+                        Segmentation::Polygon(_)
+                        | Segmentation::PolygonText(_)
+                        | Segmentation::Rect(_) => size_of(row, &record),
                         Segmentation::CompressedRle { size, .. }
                         | Segmentation::UncompressedRle { size, .. } => (size[0], size[1]),
                     };
@@ -1060,7 +1062,10 @@ impl Columns {
                     polygons.iter().flatten().find(|v| !v.is_finite())
                 }
                 Segmentation::Rect(bbox) => bbox.iter().find(|v| !v.is_finite()),
-                Segmentation::CompressedRle { .. } | Segmentation::UncompressedRle { .. } => None,
+                // Its every number had at most 15 digits.
+                Segmentation::PolygonText(_)
+                | Segmentation::CompressedRle { .. }
+                | Segmentation::UncompressedRle { .. } => None,
             };
             if let Some(bad) = bad {
                 return Err(format!(
@@ -2136,7 +2141,9 @@ fn canvas_sizes(records: &[Annotation], masks: Option<&Masks>) -> Vec<(usize, u3
         .iter()
         .enumerate()
         .filter_map(|(row, record)| match record.segmentation {
-            Some(Segmentation::Polygon(_) | Segmentation::Rect(_)) => {
+            Some(
+                Segmentation::Polygon(_) | Segmentation::PolygonText(_) | Segmentation::Rect(_),
+            ) => {
                 let (h, w) = masks?.size(row)?;
                 ((h, w) != (0, 0)).then_some((row, h, w))
             }

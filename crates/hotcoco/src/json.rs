@@ -34,6 +34,7 @@
 //! 32² changes an annotation's size bucket.
 
 mod scan;
+pub(crate) use scan::polygons_of_text;
 
 use std::borrow::Cow;
 use std::fs::File;
@@ -747,6 +748,7 @@ fn value_at<'de, T: serde::Deserialize<'de>>(
     Some(next.map(|value| (value, pos + stream.byte_offset())))
 }
 
+#[inline]
 fn skip_ws(bytes: &[u8], mut pos: usize) -> usize {
     while bytes.get(pos).is_some_and(|&b| is_ws(b)) {
         pos += 1;
