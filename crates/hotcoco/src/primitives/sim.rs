@@ -400,11 +400,16 @@ pub(crate) enum Pushed {
 }
 
 impl MaskBatch {
-    /// Empties the batch, keeping its buffers.
+    /// Empties the batch, keeping its buffers up to [`KEPT_RUNS`] and
+    /// [`CELL_WORDS`]: a batch is kept for a thread's life, and one cell of
+    /// huge masks must not hold its memory for every cell after.
     pub(crate) fn clear(&mut self) {
         self.size = None;
         self.runs.clear();
+        self.runs.shrink_to(KEPT_RUNS);
         self.masks.clear();
+        self.counts.clear();
+        self.counts.shrink_to(CELL_WORDS);
     }
 
     /// Adds a mask.
@@ -467,7 +472,15 @@ impl MaskBatch {
         let counted: Vec<Option<std::ops::Range<usize>>> = (d..self.masks.len())
             .map(|i| {
                 let runs = self.runs(i);
-                let pays = PixelCounts::words(runs) <= 4 * (dt_runs + d * runs.len());
+                let words = PixelCounts::words(runs);
+                // The words are built once and read at two places a run of
+                // each detection, against a walk of both masks' runs for
+                // each detection. That holds while the words stay in cache:
+                // past `MASK_WORDS` each read is a miss, and past
+                // `CELL_WORDS` in all they are the cell's memory.
+                let pays = words <= 4 * (dt_runs + d * runs.len())
+                    && words <= MASK_WORDS
+                    && counts.len() + words <= CELL_WORDS;
                 pays.then(|| {
                     let start = counts.len();
                     PixelCounts::push(runs, &mut counts);
@@ -493,6 +506,17 @@ impl MaskBatch {
         })
     }
 }
+
+/// The most [`CountedWord`]s one mask is given: a span of about a million
+/// pixels, 256 KB of words, which a core's own cache holds. A mask of a larger
+/// image has its runs walked instead.
+const MASK_WORDS: usize = 1 << 14;
+
+/// The most [`CountedWord`]s the masks of one matrix are given together, 8 MB.
+const CELL_WORDS: usize = 1 << 19;
+
+/// The most runs a cleared [`MaskBatch`] keeps room for, 8 MB.
+const KEPT_RUNS: usize = 1 << 20;
 
 /// 64 pixels of a mask, and how many foreground pixels come before them.
 #[derive(Clone, Copy, Default)]
@@ -1048,6 +1072,74 @@ mod tests {
     /// for runs that end within the mask — zero-length runs, runs that stop
     /// short, runs that end exactly at `h * w` — and the kernel keeps the
     /// walk for runs that overrun it, whose last step the walk counts whole.
+    /// Masks spread thin over a large image are not given pixel-count words:
+    /// each would take megabytes, read out of cache, where a walk of the runs
+    /// is short. On 4000×4000 images that was 5 times the time of the walk
+    /// and twice the memory. The values are the walk's either way, and a
+    /// cleared batch gives the memory of a large cell back.
+    #[test]
+    fn a_mask_spread_over_a_large_image_has_its_runs_walked() {
+        let (h, w) = (4000u32, 4000u32);
+        let mut rng = StdRng::seed_from_u64(7);
+        let mut scattered = |runs: u32| {
+            let step = h * w / runs;
+            let mut counts = Vec::new();
+            for _ in 0..runs {
+                let gap = rng.random_range(1..step - 3);
+                counts.extend([gap, 3, step - 3 - gap]);
+            }
+            // Runs alternate background and foreground: join each step's tail
+            // to the next step's gap.
+            let mut joined: Vec<u32> = vec![counts[0], counts[1]];
+            for step in counts[2..].chunks(3) {
+                match step {
+                    [tail, gap, run] => joined.extend([tail + gap, *run]),
+                    [tail] => joined.push(*tail),
+                    _ => unreachable!(),
+                }
+            }
+            Rle {
+                h,
+                w,
+                counts: joined,
+            }
+        };
+        let dt: Vec<Rle> = (0..8).map(|_| scattered(4000)).collect();
+        let gt: Vec<Rle> = (0..6).map(|_| scattered(4000)).collect();
+        let iscrowd = [false, true, false, false, true, false];
+        let mut batch = MaskBatch::default();
+        for rle in dt.iter().chain(&gt) {
+            assert_eq!(batch.push(rle.into()), Pushed::Added);
+        }
+        let got = batch.iou(dt.len(), &iscrowd);
+        assert!(batch.counts.is_empty(), "{} words", batch.counts.len());
+        assert_eq!(got, mask_iou_unlike(&dt, &gt, &iscrowd));
+        assert!(got.iter().any(|&v| v > 0.0));
+
+        // The same masks on a small image are counted, as before.
+        let small = |rle: &Rle| Rle {
+            h: 400,
+            w: 400,
+            counts: rle.counts.iter().map(|&c| c.min(30)).take(2000).collect(),
+        };
+        let (dt, gt): (Vec<Rle>, Vec<Rle>) = (
+            dt.iter().map(small).collect(),
+            gt.iter().map(small).collect(),
+        );
+        batch.clear();
+        for rle in dt.iter().chain(&gt) {
+            assert_eq!(batch.push(rle.into()), Pushed::Added);
+        }
+        let got = batch.iou(dt.len(), &iscrowd);
+        assert!(!batch.counts.is_empty());
+        assert_eq!(got, mask_iou_unlike(&dt, &gt, &iscrowd));
+
+        batch.runs.reserve(4 * KEPT_RUNS);
+        batch.counts.reserve(4 * CELL_WORDS);
+        batch.clear();
+        assert!(batch.runs.capacity() <= KEPT_RUNS && batch.counts.capacity() <= CELL_WORDS);
+    }
+
     #[test]
     fn mask_iou_merges_foreground_runs_as_the_run_walk_counts() {
         let mut rng = StdRng::seed_from_u64(0x1_0E7);

@@ -238,41 +238,42 @@ impl Record for BoxRow {
     }
 }
 
-/// A results file read as [`BoxRow`]s, once, when it is a bare array whose
-/// first record holds nothing a row cannot: a later record that does is
-/// carried whole. `None` for any other file, and for one that does not parse,
-/// which [`read_results`] then reads and judges.
-pub(crate) fn read_box_results(path: &Path) -> Option<(Vec<BoxRow>, NonFinite)> {
-    // The first record decides, so a mask file is not read as boxed records.
-    let mut head = Vec::new();
-    File::open(path)
-        .ok()?
-        .take(64 * 1024)
-        .read_to_end(&mut head)
-        .ok()?;
-    let at = skip_ws(&head, 0);
-    if head.get(at) != Some(&b'[') {
-        return None;
-    }
-    let at = skip_ws(&head, at + 1);
-    let (first, _) = scan::annotation(&head, at)?;
-    BoxRow::fields_of(&first)?;
-    read(path, stream_box_results, |bytes| {
-        serde_json::from_slice(bytes)
-    })
-    .ok()
+/// What [`read_results_rows`] read.
+pub(crate) enum BoxResults {
+    /// A bare array whose first record holds nothing a [`BoxRow`] cannot: a
+    /// later record that does is carried whole in its row.
+    Rows(Vec<BoxRow>),
+    /// Any other file: the records [`read_results`] reads.
+    Records(Vec<Annotation>),
 }
 
-fn stream_box_results(src: &mut Source) -> io::Result<Option<Vec<BoxRow>>> {
-    let pos = src.skip_ws(0)?;
-    if src.byte(pos)? != Some(b'[') {
-        return Ok(None);
+/// [`read_results`], with a file of box results read as [`BoxRow`]s. The
+/// file is opened and read once, as `read_results` reads it, so a file that
+/// can be read only once, a pipe, loads either way.
+pub(crate) fn read_results_rows(path: &Path) -> crate::error::Result<(BoxResults, NonFinite)> {
+    read(path, stream_results_rows, |bytes| {
+        results_whole(bytes).map(BoxResults::Records)
+    })
+}
+
+fn stream_results_rows(src: &mut Source) -> io::Result<Option<BoxResults>> {
+    // The first record decides, so a mask file is not read as boxed records.
+    // Reading it moves nothing: the stream that follows starts over.
+    let open = src.skip_ws(0)?;
+    let rows = src.byte(open)? == Some(b'[') && {
+        let first = src.skip_ws(open + 1)?;
+        src.byte(first)? == Some(b'{')
+            && (src.value::<Annotation>(first)?)
+                .is_some_and(|(ann, _)| BoxRow::fields_of(&ann).is_some())
+    };
+    if !rows {
+        return Ok(stream_results(src)?.map(BoxResults::Records));
     }
-    let Some((rows, end)) = stream_array(src, pos, true)? else {
+    let Some((rows, end)) = stream_array(src, open, true)? else {
         return Ok(None);
     };
     let end = src.skip_ws(end)?;
-    Ok((end == src.buf.len()).then_some(rows))
+    Ok((end == src.buf.len()).then_some(BoxResults::Rows(rows)))
 }
 
 /// Stream the file in blocks, and only when that declines read it whole: a
@@ -1140,8 +1141,7 @@ mod tests {
 
     /// A box file with a record that is not a row is read once: the odd
     /// record is carried whole, and the rows give the records the full
-    /// reader reads, rather than nothing, which sent the caller to read the
-    /// file again. 3000 records, so the parallel stream cuts the file.
+    /// reader reads. 3000 records, so the parallel stream cuts the file.
     #[test]
     fn a_late_odd_record_keeps_the_rows_already_read() {
         let dir = tempfile::tempdir().expect("temp dir");
@@ -1158,6 +1158,7 @@ mod tests {
             std::fs::write(&path, format!("[{}]", body.join(", "))).expect("written");
             path
         };
+        let full = |path: &Path| format!("{:?}", read_results(path).expect("read").0);
         for (name, odd) in [
             ("plain.json", None),
             ("second.json", Some(1)),
@@ -1165,15 +1166,20 @@ mod tests {
             ("last.json", Some(2999)),
         ] {
             let path = file(name, odd);
-            let (rows, _) = read_box_results(&path).expect("read as rows, once");
+            let Ok((BoxResults::Rows(rows), _)) = read_results_rows(&path) else {
+                panic!("{name}: not read as rows");
+            };
             let columns = rows.iter().filter_map(BoxRow::box_and_score).count();
             assert_eq!(columns, 3000 - usize::from(odd.is_some()), "{name}");
             let anns: Vec<Annotation> = rows.into_iter().map(BoxRow::into_annotation).collect();
-            let full = read_results(&path).expect("read").0;
-            assert_eq!(format!("{anns:?}"), format!("{full:?}"), "{name}");
+            assert_eq!(format!("{anns:?}"), full(&path), "{name}");
         }
-        // The first record decides: this file is left to the full reader.
-        assert!(read_box_results(&file("first.json", Some(0))).is_none());
+        // The first record decides: this file is read as records.
+        let path = file("first.json", Some(0));
+        let Ok((BoxResults::Records(anns), _)) = read_results_rows(&path) else {
+            panic!("a file whose first record is not a row is read as records");
+        };
+        assert_eq!(format!("{anns:?}"), full(&path));
     }
 
     fn record(i: u64, tail: &str) -> String {

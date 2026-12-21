@@ -7,6 +7,8 @@ needed.
 
 import inspect
 import json
+import subprocess
+import sys
 
 import hotcoco
 import numpy as np
@@ -524,3 +526,30 @@ class TestFileResultsKeptAsColumns:
             gt.load_res(str(path))
         with pytest.raises(FileNotFoundError, match="missing.json"):
             gt.load_res(str(tmp_path / "missing.json"))
+
+    @pytest.mark.skipif(sys.platform == "win32", reason="no /dev/stdin")
+    @pytest.mark.parametrize("kind", ["boxes", "masks", "odd record"])
+    def test_a_file_that_can_be_read_once_loads(self, kind):
+        """A results file through a pipe: it is opened and read once, so deciding
+        how to read it must not take a second look at the path."""
+        records = [{"image_id": 1, "category_id": 1, "bbox": [1, 2, 3, 4], "score": 0.5} for _ in range(50)]
+        if kind == "masks":
+            records = [r | {"segmentation": {"size": [100, 100], "counts": [10000]}} for r in records]
+        elif kind == "odd record":
+            records[-1]["file_name"] = "a.jpg"
+        code = (
+            "import hotcoco, sys\n"
+            f"gt = hotcoco.COCO({dict_dataset()!r})\n"
+            "load = gt.loadRes if sys.argv[1] == 'loadRes' else hotcoco.Predictions.load\n"
+            "loaded = load('/dev/stdin')\n"
+            "print(len(loaded.dataset['annotations']) if sys.argv[1] == 'loadRes' else len(loaded))\n"
+        )
+        for reader in ("loadRes", "Predictions.load"):
+            done = subprocess.run(
+                [sys.executable, "-c", code, reader],
+                input=json.dumps(records).encode(),
+                capture_output=True,
+                timeout=60,
+                check=False,
+            )
+            assert done.stdout.decode().strip() == "50", (reader, done.stderr.decode()[-300:])

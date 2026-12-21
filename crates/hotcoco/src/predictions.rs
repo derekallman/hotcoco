@@ -411,18 +411,15 @@ pub(crate) fn read_results_file(
     Ok((anns, results_note(path, context, non_finite)?))
 }
 
-/// [`read_results_file`] for a file whose first record is box-only, read
-/// once as [`BoxRow`](crate::json::BoxRow)s, a later record that is not
-/// box-only carried whole; `None` for any other file, which
-/// `read_results_file` then reads and judges.
-pub(crate) fn read_box_results_file(
+/// [`read_results_file`], with a file of box results read as
+/// [`BoxRow`](crate::json::BoxRow)s: the same file, read once, with the same
+/// errors and warning.
+pub(crate) fn read_results_rows_file(
     path: &Path,
     context: &str,
-) -> Result<Option<(Vec<crate::json::BoxRow>, Option<String>)>> {
-    let Some((rows, non_finite)) = crate::json::read_box_results(path) else {
-        return Ok(None);
-    };
-    Ok(Some((rows, results_note(path, context, non_finite)?)))
+) -> Result<(crate::json::BoxResults, Option<String>)> {
+    let (results, non_finite) = crate::json::read_results_rows(path)?;
+    Ok((results, results_note(path, context, non_finite)?))
 }
 
 /// The error for a NaN score in a results file, or the warning for the

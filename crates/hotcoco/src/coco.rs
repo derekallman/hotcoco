@@ -13,6 +13,7 @@ use rustc_hash::{FxBuildHasher, FxHashMap};
 
 use crate::ann_index::{AnnIndex, Duplicates, IdIndex};
 use crate::error::Error;
+use crate::json::BoxResults;
 use crate::mask::{self, MaskView, RleRef};
 use crate::predictions::BoxDetections;
 use crate::primitives::greedy::descending_score_key;
@@ -996,9 +997,9 @@ impl COCO {
     pub fn load_res(&self, res_file: &Path) -> crate::error::Result<COCO> {
         let context = "load_res(): ";
         // A box-only file as small rows, made records once, in place.
-        let (anns, warning) = match crate::predictions::read_box_results_file(res_file, context)? {
-            Some((rows, warning)) => (annotations_of_rows(rows), warning),
-            None => crate::predictions::read_results_file(res_file, context)?,
+        let (anns, warning) = match crate::predictions::read_results_rows_file(res_file, context)? {
+            (BoxResults::Rows(rows), warning) => (annotations_of_rows(rows), warning),
+            (BoxResults::Records(anns), warning) => (anns, warning),
         };
         self.load_res_noted(anns, warning)
     }
@@ -2570,9 +2571,9 @@ impl DetectionColumns {
     pub fn from_results_file(gt: Arc<COCO>, path: &Path) -> crate::error::Result<ResultsFile> {
         let context = "load_res(): ";
         let records = |anns, note| gt.load_res_noted(anns, note).map(ResultsFile::Records);
-        let Some((rows, note)) = crate::predictions::read_box_results_file(path, context)? else {
-            let (anns, note) = crate::predictions::read_results_file(path, context)?;
-            return records(anns, note);
+        let (rows, note) = match crate::predictions::read_results_rows_file(path, context)? {
+            (BoxResults::Rows(rows), note) => (rows, note),
+            (BoxResults::Records(anns), note) => return records(anns, note),
         };
         let fields: Option<(Vec<[f64; 4]>, Vec<f64>)> = if worth_parallel(rows.len()) {
             rows.par_iter()

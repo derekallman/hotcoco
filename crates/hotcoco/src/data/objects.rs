@@ -1820,20 +1820,23 @@ impl Predictions {
         // A box-only file as small rows, each a record again only as it
         // becomes columns: the same predictions, without holding 200-byte
         // records.
-        if let Some((rows, warning)) = engine::read_box_results_file(path, "")? {
-            let records = rows.into_iter().map(crate::json::BoxRow::into_annotation);
-            return Self::from_records_sized(
-                records,
-                |_, _| (0, 0),
-                warning.into_iter().collect(),
-                true,
-            );
+        use crate::json::{BoxResults, BoxRow};
+        let (results, warning) = engine::read_results_rows_file(path, "")?;
+        let warnings = warning.into_iter().collect();
+        match results {
+            BoxResults::Rows(rows) => {
+                let records = rows.into_iter().map(BoxRow::into_annotation);
+                Self::from_records_sized(records, |_, _| (0, 0), warnings, true)
+            }
+            BoxResults::Records(records) => {
+                Self::from_records_sized(records, |_, _| (0, 0), warnings, true)
+            }
         }
-        Self::load_records(path)
     }
 
     /// [`load`](Self::load) by way of full records, which every file can
-    /// take.
+    /// take: what `load` is held to.
+    #[cfg(test)]
     pub(crate) fn load_records(path: &Path) -> Result<Self> {
         let (records, warning) = engine::read_results_file(path, "")?;
         Self::from_records_sized(records, |_, _| (0, 0), warning.into_iter().collect(), true)
@@ -2444,8 +2447,8 @@ mod tests {
         let mut rows_taken = 0;
         for (name, record) in &cases {
             let path = file(&dir, name, 3000, record);
-            let rows =
-                crate::predictions::read_box_results_file(&path, "").map_or(true, |r| r.is_some());
+            let rows = crate::predictions::read_results_rows_file(&path, "")
+                .map_or(true, |(r, _)| matches!(r, crate::json::BoxResults::Rows(_)));
             rows_taken += usize::from(rows);
             assert_eq!(
                 outcome(Predictions::load(&path)),

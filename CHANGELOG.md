@@ -30,9 +30,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   that an earlier version wrote, through `to_bytes()` or a pickle, is refused with an
   error, as the state format says.
 - **Ground truth with polygons loads about 30% faster**: a JSON file's polygons wait as
-  text until they are used, so a box evaluation never reads them. A bad polygon is
-  still an error at load. In Rust, these load as the new `Segmentation::PolygonText`;
-  `Segmentation::polygons` and `to_rle` read it as they read `Polygon`.
+  text until they are used, so a box evaluation never reads them. An indented file's
+  are read at load, as before. A bad polygon is still an error at load. In Rust, these
+  load as the new `Segmentation::PolygonText`; `Segmentation::polygons` and `to_rle`
+  read it as they read `Polygon`.
 - **Box results files load faster**: `hotcoco.Predictions.load` reads 500,000 boxes in
   about 25% less time, and `loadRes("file.json")` in about 45% less, both at one thread.
   A file of box-only records with COCO's own keys is read as compact rows, and `loadRes`

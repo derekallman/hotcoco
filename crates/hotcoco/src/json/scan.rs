@@ -37,6 +37,13 @@ pub(crate) fn polygons_of_text(text: &[u8]) -> Vec<Vec<f64>> {
         .expect("a PolygonText holds a polygon list skim_polygons passed")
 }
 
+/// The most bytes of text a number of a polygon list may average for the
+/// list to wait as text: half as much again as the 8 bytes it takes read. A
+/// compact file's coordinates take about 7 and `json.dump`'s default about 9;
+/// an indented file's take 20 or more, and would hold the dataset's memory in
+/// whitespace.
+const TEXT_BYTES_A_NUMBER: usize = 12;
+
 /// The end of a non-empty polygon list from `i`, just past its opening `[`,
 /// when every number in it is one [`Scanner::number`] reads by its exact
 /// path: at most 15 digits, so below 2⁵³, and no exponent. `None` for any
@@ -365,18 +372,27 @@ impl<'a> Scanner<'a> {
     /// `counts`.
     fn segmentation(&mut self) -> Option<Segmentation> {
         if self.peek()? == b'[' {
+            let open = self.pos;
             self.pos += 1;
             if self.empty()? {
                 return Some(Segmentation::Polygon(Vec::new()));
             }
             // The numbers wait for their first use when every one of them
-            // is in the form `polygon_list` reads without a failure;
-            // anything else is read now, so an error stays a load error.
-            let start = self.pos - 1;
-            if let Some(end) = skim_polygons(self.bytes, self.pos) {
-                let text = self.bytes[start..end].into();
-                self.pos = end;
-                return Some(Segmentation::PolygonText(PolygonText::new(text)));
+            // is in the form `polygon_list` reads without a failure, and
+            // the text is not much larger than they are; anything else is
+            // read now, so an error stays a load error.
+            // A list that starts on a line of its own is an indented file's,
+            // whose text is never small enough: it is not skimmed first.
+            let indented = self.pos - open > 2;
+            let end = (!indented).then(|| skim_polygons(self.bytes, self.pos));
+            if let Some(end) = end.flatten() {
+                let text = &self.bytes[open..end];
+                // A comma follows every number but each polygon's last.
+                let numbers = memchr::memchr_iter(b',', text).count() + 1;
+                if text.len() <= TEXT_BYTES_A_NUMBER * numbers {
+                    self.pos = end;
+                    return Some(Segmentation::PolygonText(PolygonText::new(text.into())));
+                }
             }
             return self.polygon_list().map(Segmentation::Polygon);
         }
@@ -514,17 +530,25 @@ mod tests {
             "[[1,2,3,4,5,6]]",
             "[[-0.5, 2.25],[3,4]]",
             "[[123456789012345,1]]",
+            "[ [1, 2,\n\t3, 4, 5, 6 ] ]",
         ] {
             let Some(Segmentation::PolygonText(text)) = seg(value) else {
                 panic!("not deferred: {value}");
             };
+            // The text is the list as the file spelled it, from its `[`.
             assert_eq!(text.as_str(), value);
+            let read: Vec<Vec<f64>> = serde_json::from_str(text.as_str()).unwrap();
+            assert_eq!(read, text.polygons());
         }
+        // The last two are an indented file's spelling: more whitespace than
+        // numbers, which as text would take several times their memory.
         for value in [
             "[[1e2,3]]",
             "[[1234567890123456,1]]",
             "[[0.1234567890123456]]",
             "[[]]",
+            "[\n [10.25, 20.5, 30.75, 40.5, 50.25, 60.5]\n]",
+            "[ [\n        1.5,\n        2,\n        3,\n        4\n    ]\n]",
         ] {
             assert!(
                 matches!(seg(value), Some(Segmentation::Polygon(_))),
