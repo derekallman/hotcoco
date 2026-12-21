@@ -180,6 +180,16 @@ pub(super) struct MatchScratch {
 pub(super) struct PairScratch<'a> {
     pair: PairCell<'a>,
     cell: MatchScratch,
+    lean: LeanScratch,
+}
+
+/// What [`push_pair_lean`] keeps across a pair's area ranges: per range, the
+/// ground-truth ignore flags it partitioned on, the range whose match it
+/// reads, and the match of each range that ran the matcher.
+#[derive(Default)]
+struct LeanScratch {
+    ignore_of: Vec<Vec<bool>>,
+    matches_of: Vec<GreedyMatches>,
 }
 
 /// What `accumulate()` reads from every (image, category) pair `evaluate()`
@@ -740,6 +750,51 @@ impl CellWriter<'_> {
         self.areas_done += 1;
     }
 
+    /// [`push_area`](Self::push_area) from the matcher's own result: detection
+    /// `contenders[ci]` is matched at threshold `t` where `dt_gt[(t, ci)]`
+    /// names a ground truth, and ignored there when that ground truth is past
+    /// the `num_not_ignored` the partition keeps; any other detection as in
+    /// `push_area`.
+    pub(super) fn push_area_matches(
+        &mut self,
+        num_gt: u32,
+        contenders: &[usize],
+        ignored_unless_matched: &[bool],
+        dt_gt: &ThreshMatrix<Option<usize>>,
+        num_not_ignored: usize,
+    ) {
+        debug_assert!(self.areas_done < self.n_areas);
+        debug_assert_eq!(
+            (dt_gt.num_rows(), dt_gt.row_len()),
+            (self.n_thr, contenders.len())
+        );
+        debug_assert_eq!(ignored_unless_matched.len(), self.nd);
+        self.num_gt[(self.n_pairs - 1) * self.n_areas + self.areas_done] = num_gt;
+        let mut next = contenders.iter().copied().enumerate().peekable();
+        for (d, &ignored) in ignored_unless_matched.iter().enumerate() {
+            let Some((ci, _)) = next.next_if(|&(_, c)| c == d) else {
+                self.push_unmatched(ignored);
+                continue;
+            };
+            for rows in (0..self.n_thr).step_by(64) {
+                let len = (self.n_thr - rows).min(64);
+                let (mut matched, mut ignore) = (0u64, 0u64);
+                for t in 0..len {
+                    let (m, i) = match dt_gt[(rows + t, ci)] {
+                        Some(gi) => (true, gi >= num_not_ignored),
+                        None => (false, ignored),
+                    };
+                    matched |= u64::from(m) << t;
+                    ignore |= u64::from(i) << t;
+                }
+                write_bits(self.bits, self.bit + rows, len, matched);
+                write_bits(self.bits, self.bit + self.n_thr + rows, len, ignore);
+            }
+            self.bit += 2 * self.n_thr;
+        }
+        self.areas_done += 1;
+    }
+
     /// The current pair's next area range when nothing in it can match: its
     /// denominator, no detection matched, and detection `d` ignored at every
     /// threshold where `ignored(d)`.
@@ -1203,7 +1258,11 @@ pub(super) fn push_pair_lean<'a>(
     scratch: &mut PairScratch<'a>,
     cells: &mut CellWriter<'_>,
 ) {
-    let PairScratch { pair, cell: s } = scratch;
+    let PairScratch {
+        pair,
+        cell: s,
+        lean,
+    } = scratch;
     if !gather_pair(ctx, img_id, cat_id, max_det, pair) {
         return;
     }
@@ -1238,16 +1297,81 @@ pub(super) fn push_pair_lean<'a>(
         }
         return;
     }
-    for ar in &ctx.params.area_ranges {
-        match_area(ctx, pair, ar.range, not_exhaustive_cat, s);
-        cells.push_area(
+    if ctx.is_oid {
+        for ar in &ctx.params.area_ranges {
+            match_area(ctx, pair, ar.range, not_exhaustive_cat, s);
+            cells.push_area(
+                s.gt.num_in_denominator as u32,
+                pair.contenders.iter().copied(),
+                &s.dt_ignore_unless_matched,
+                &s.outcome.dt_matched,
+                &s.outcome.dt_ignore,
+            );
+        }
+        return;
+    }
+    // Outside Open Images, the matcher reads the area range only through the
+    // ground-truth partition — which ground truths it ignores, and so their
+    // order — and never the detections' area flags, which only seed the
+    // ignore flag of a detection nothing matches. So a range that partitions
+    // the pair as an earlier one did reads that range's match: on a pair
+    // whose ground truths share a size bucket, `all` and that bucket do, and
+    // so do the buckets that ignore every ground truth.
+    let n_areas = ctx.params.area_ranges.len();
+    lean.ignore_of.resize_with(n_areas, Vec::new);
+    lean.matches_of.resize_with(n_areas, GreedyMatches::default);
+    for (a, ar) in ctx.params.area_ranges.iter().enumerate() {
+        partition_gt(&mut s.gt, pair, ar.range, ctx.gt_rule);
+        area_filter_dt(
+            &mut s.dt_ignore_unless_matched,
+            pair,
+            ar.range,
+            not_exhaustive_cat,
+        );
+        let ignore = &mut lean.ignore_of[a];
+        ignore.clear();
+        ignore.extend(s.gt.flags.iter().map(|&(ignored, _)| ignored));
+        let source = (0..a)
+            .find(|&b| lean.ignore_of[b] == lean.ignore_of[a])
+            .unwrap_or(a);
+        if source == a {
+            match_lean(ctx, pair, s, &mut lean.matches_of[a]);
+        }
+        cells.push_area_matches(
             s.gt.num_in_denominator as u32,
-            pair.contenders.iter().copied(),
+            &pair.contenders,
             &s.dt_ignore_unless_matched,
-            &s.outcome.dt_matched,
-            &s.outcome.dt_ignore,
+            &lean.matches_of[source].dt_gt,
+            s.gt.num_not_ignored,
         );
     }
+}
+
+/// The matcher over one cell outside Open Images, into `out`: what
+/// [`match_cell`] runs before it translates the result.
+fn match_lean(
+    ctx: &EvalImgContext<'_>,
+    pair: &PairCell<'_>,
+    s: &mut MatchScratch,
+    out: &mut GreedyMatches,
+) {
+    debug_assert!(!ctx.is_oid);
+    let iou_mat = pair
+        .iou_matrix
+        .expect("a pair with a contender has an IoU matrix");
+    reordered_iou(&mut s.iou_flat, iou_mat, pair, &s.gt);
+    crate::primitives::greedy::greedy_match_into(
+        (&s.iou_flat, pair.contenders.len(), s.gt.len()),
+        s.gt.num_not_ignored,
+        GtMasks {
+            rematchable: (ctx.gt_rule.mode == EvalMode::Coco)
+                .then_some(s.gt.iscrowd_sorted.as_slice()),
+            phase2_eligible: None,
+        },
+        ctx.match_floors,
+        &mut s.candidates,
+        out,
+    );
 }
 
 /// One pair under the area ranges at `area_idxs` (indices into
@@ -1263,7 +1387,7 @@ pub(super) fn evaluate_pair_full<'a>(
     scratch: &mut PairScratch<'a>,
     out: &mut [Option<EvalImg>],
 ) {
-    let PairScratch { pair, cell: s } = scratch;
+    let PairScratch { pair, cell: s, .. } = scratch;
     if !gather_pair(ctx, img_id, cat_id, max_det, pair) {
         return;
     }
@@ -1415,4 +1539,179 @@ pub(super) struct EvalImgContext<'a> {
     /// it at the call site would allocate a short `Vec` hundreds of thousands of
     /// times per evaluation.
     pub(super) match_floors: &'a [f64],
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::COCO;
+    use crate::detection::COCOeval;
+    use crate::params::{AreaRange, IouType};
+    use crate::types::{Annotation, Category, Dataset, Image};
+    use rand::rngs::StdRng;
+    use rand::{Rng, SeedableRng};
+
+    /// Ground truth of every size, some of it crowd or LVIS-ignored, with
+    /// detections jittered off it and noise: area ranges then split, and
+    /// often repeat, a pair's partition.
+    fn datasets(rng: &mut StdRng) -> (COCO, COCO) {
+        let images: Vec<Image> = (1..=24)
+            .map(|id| Image {
+                id,
+                width: 640,
+                height: 480,
+                neg_category_ids: if id % 5 == 0 { vec![2] } else { vec![] },
+                not_exhaustive_category_ids: if id % 4 == 0 { vec![3] } else { vec![] },
+                ..Default::default()
+            })
+            .collect();
+        let categories: Vec<Category> = (1..=4)
+            .map(|id| Category {
+                id,
+                name: format!("c{id}"),
+                ..Default::default()
+            })
+            .collect();
+        let (mut gts, mut dts) = (Vec::new(), Vec::new());
+        for img in 1..=23u64 {
+            for _ in 0..rng.random_range(0..9) {
+                let side = [8.0, 40.0, 70.0, 200.0][rng.random_range(0..4)];
+                let (w, h) = (side * rng.random_range(0.8..1.2), side);
+                let (x, y) = (rng.random_range(0.0..300.0), rng.random_range(0.0..200.0));
+                let mut ann = Annotation {
+                    id: gts.len() as u64 + 1,
+                    image_id: img,
+                    category_id: rng.random_range(1..=4),
+                    bbox: Some([x, y, w, h]),
+                    area: Some(w * h),
+                    iscrowd: rng.random_bool(0.1),
+                    is_group_of: Some(rng.random_bool(0.1)),
+                    ..Default::default()
+                };
+                if rng.random_bool(0.1) {
+                    ann.extra.insert("ignore", serde_json::json!(1));
+                }
+                for _ in 0..rng.random_range(0..4) {
+                    let mut j = |v: f64| v + rng.random_range(-0.3..0.3) * side;
+                    let b = [j(x), j(y), w, h];
+                    dts.push(Annotation {
+                        id: 10_000 + dts.len() as u64,
+                        image_id: img,
+                        category_id: ann.category_id,
+                        bbox: Some(b),
+                        area: Some(b[2] * b[3]),
+                        score: Some((rng.random_range(0..20) as f64) / 20.0),
+                        ..Default::default()
+                    });
+                }
+                gts.push(ann);
+            }
+            for _ in 0..rng.random_range(0..3) {
+                let b = [rng.random_range(0.0..400.0), 10.0, 30.0, 30.0];
+                dts.push(Annotation {
+                    id: 10_000 + dts.len() as u64,
+                    image_id: img,
+                    category_id: rng.random_range(1..=4),
+                    bbox: Some(b),
+                    area: Some(900.0),
+                    score: Some(rng.random_range(0.0..1.0)),
+                    ..Default::default()
+                });
+            }
+        }
+        let dataset = |annotations| Dataset {
+            info: None,
+            images: images.clone(),
+            annotations,
+            categories: categories.clone(),
+            licenses: vec![],
+        };
+        (
+            COCO::from_dataset(dataset(gts)),
+            COCO::from_dataset(dataset(dts)),
+        )
+    }
+
+    fn area(lo: f64, hi: f64) -> AreaRange {
+        AreaRange {
+            label: format!("{lo}-{hi}"),
+            range: [lo, hi],
+        }
+    }
+
+    /// What `accumulate()` reads from the lean cells — each pair's scores,
+    /// denominators and flags — is what the full per-image records hold, under
+    /// every protocol, ranges that repeat or overlap, a detection cap, and
+    /// pooled categories.
+    #[test]
+    fn lean_cells_hold_what_the_full_records_hold() {
+        let mut rng = StdRng::seed_from_u64(0x1EA4);
+        for round in 0..12 {
+            let (gt, dt) = datasets(&mut rng);
+            let mut ev = match round % 3 {
+                0 => COCOeval::new(gt, dt, IouType::Bbox),
+                1 => COCOeval::new_lvis(gt, dt, IouType::Bbox),
+                _ => COCOeval::new_oid(gt, dt, None),
+            };
+            ev.params.iou_thrs = vec![0.1, 0.3, 0.5, 0.75, 0.9];
+            ev.params.area_ranges = match round % 4 {
+                0 => vec![
+                    area(0.0, 1e10),
+                    area(0.0, 1024.0),
+                    area(1024.0, 9216.0),
+                    area(9216.0, 1e10),
+                ],
+                1 => vec![
+                    area(0.0, 1e10),
+                    area(0.0, 1e10),
+                    area(0.0, 3000.0),
+                    area(0.0, 3000.0),
+                ],
+                2 => vec![area(1024.0, 9216.0), area(0.0, 1e10), area(500.0, 40_000.0)],
+                _ => vec![area(0.0, 1e10)],
+            };
+            ev.params.max_dets = if round % 5 == 4 {
+                vec![1, 3]
+            } else {
+                vec![100]
+            };
+            ev.params.use_cats = round % 6 != 5;
+            ev.evaluate().expect("evaluable");
+            let n_areas = ev.params.area_ranges.len();
+            let records: HashMap<(u64, u64, usize), &EvalImg> = ev
+                .eval_imgs()
+                .chunks(n_areas)
+                .flat_map(|chunk| chunk.iter().enumerate())
+                .filter_map(|(a, e)| e.as_ref().map(|e| ((e.image_id, e.category_id, a), e)))
+                .collect();
+            let cells = &ev.cells;
+            let t = ev.params.iou_thrs.len();
+            for pair in 0..cells.len() {
+                let (img, cat) = cells.ids(pair);
+                for a in 0..n_areas {
+                    let label = format!("round {round} pair ({img}, {cat}) area {a}");
+                    let e = records[&(img, cat, a)];
+                    let cell = CellRef::new(pair, a);
+                    assert_eq!(cells.scores(pair), &e.dt_scores[..], "{label}: scores");
+                    let num_gt = e.gt_in_denominator.iter().filter(|&&x| x).count();
+                    assert_eq!(cells.num_gt(cell) as usize, num_gt, "{label}: num_gt");
+                    let block = cells.block(cell);
+                    for d in 0..e.dt_scores.len() {
+                        for ti in 0..t {
+                            assert_eq!(
+                                block.matched(d, ti..ti + 1) == 1,
+                                e.dt_matched[(ti, d)],
+                                "{label}: matched at det {d} threshold {ti}"
+                            );
+                            assert_eq!(
+                                block.ignore(d, ti..ti + 1) == 1,
+                                e.dt_ignore[(ti, d)],
+                                "{label}: ignore at det {d} threshold {ti}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
