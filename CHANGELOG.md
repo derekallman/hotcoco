@@ -11,6 +11,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Changed
 
+### Fixed
+
+## [1.7.0] - 2026-12-21
+
+### Changed
+
 - **Polygon masks are drawn about 3× faster**, with the same pixels. Evaluating val2017's
   instance masks from files takes 45% less time at one thread. `mask.frPyObjects`,
   `COCO.annToRLE`, and every segm evaluation use it.
@@ -41,8 +47,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   list of dicts, and a file with any other key or a mask, loads as before.
 - **Panoptic evaluation is about 20% faster** at one thread on val2017: `PanopticEval`
   counts overlapping pixels a run of identical pixels at a time.
-
-### Fixed
 
 ## [1.6.2] - 2026-12-16
 
