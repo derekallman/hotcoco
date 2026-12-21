@@ -176,6 +176,17 @@ impl BoxRow {
         })
     }
 
+    /// The row's id, image, and category, as the record has them.
+    pub(crate) fn keys(&self) -> (u64, u64, u64) {
+        (self.id, self.image_id, self.category_id)
+    }
+
+    /// The row's box and score, when the record has both.
+    pub(crate) fn box_and_score(&self) -> Option<([f64; 4], f64)> {
+        (self.flags & (HAS_BBOX | HAS_SCORE) == HAS_BBOX | HAS_SCORE)
+            .then_some((self.bbox, self.score))
+    }
+
     /// The record this row was read from.
     pub(crate) fn into_annotation(self) -> Annotation {
         let has = |bit: u8| self.flags & bit != 0;

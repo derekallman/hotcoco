@@ -435,3 +435,92 @@ class TestArrayResultsKeptAsColumns:
         assert str(by_array.value) == str(by_dicts.value)
         with pytest.raises(ValueError, match=r"load_res: row 23 has image_id 1\.5"):
             gt.load_res(bad_id)
+
+
+class TestFileResultsKeptAsColumns:
+    """``load_res(path)`` keeps a file of box results as columns, as it keeps an
+    array, when every record holds a box, a score, and nothing a box result does
+    not. Whatever the file's spelling, every read, evaluation, warning and error
+    must answer as the same records passed as dicts, which never take the columns."""
+
+    rows = TestArrayResultsKeptAsColumns.rows
+    ground_truth = TestArrayResultsKeptAsColumns.ground_truth
+    load = staticmethod(TestArrayResultsKeptAsColumns.load)
+    evaluated = staticmethod(TestArrayResultsKeptAsColumns.evaluated)
+
+    @classmethod
+    def records(cls, gt, spelling):
+        rng = np.random.default_rng(11)
+        out = TestArrayResultsKeptAsColumns.as_dicts(cls.rows(gt, 7))
+        for i, r in enumerate(out):
+            if spelling == "given":  # load_res numbers, measures, and uncrowds every one
+                r.update(id=int(rng.integers(1, 10**6)), area=float(rng.uniform(0, 9)), iscrowd=int(i % 3 == 0))
+                if i == 7:  # read as null, with a warning
+                    r["area"] = float("inf")
+            elif spelling == "int boxes":
+                r["bbox"] = [round(v) for v in r["bbox"]]
+            elif spelling == "no score" and i == 40:
+                del r["score"]
+            elif spelling == "no box" and i == 41:
+                del r["bbox"]
+            elif spelling == "extra key" and i == 42:
+                r["note"] = "kept"
+            elif spelling == "segmentation" and i == 43:
+                r["segmentation"] = [[1.0, 1.0, 5.0, 1.0, 5.0, 5.0]]
+        return out
+
+    @pytest.mark.parametrize(
+        "spelling", ["plain", "given", "int boxes", "no score", "no box", "extra key", "segmentation", "empty"]
+    )
+    def test_reads_and_evaluations_match_the_dicts(self, spelling, tmp_path, capsys):
+        gt = self.ground_truth()
+        records = [] if spelling == "empty" else self.records(gt, spelling)
+        path = tmp_path / "results.json"
+        path.write_text(json.dumps(records))
+        by_file, warned_file = self.load(gt, str(path))
+        # A file's non-finite token reads as null, with a warning a dict has no cause for.
+        as_read = json.loads(path.read_text(), parse_constant=lambda _: None)
+        by_dicts, warned_dicts = self.load(gt, as_read)
+        note = [f"hotcoco: normalized 1 non-finite float value(s) (NaN/Infinity) to null while loading {path}"]
+        extra = note if spelling == "given" else []
+        assert warned_file == warned_dicts + extra
+        assert by_file.imgs == by_dicts.imgs
+        assert by_file.cats == by_dicts.cats
+        assert by_file.load_warnings == by_dicts.load_warnings + [w.removeprefix("hotcoco: ") for w in extra]
+        if spelling not in ("no score", "empty"):
+            for iou_type, retype in [("bbox", None), ("bbox", "segm")]:
+                a = self.evaluated(gt, by_file, iou_type, retype)
+                d = self.evaluated(gt, by_dicts, iou_type, retype)
+                assert a.stats.tolist() == d.stats.tolist(), (iou_type, retype)
+                for key in ("precision", "recall", "scores"):
+                    assert np.array_equal(a.eval[key], d.eval[key]), (iou_type, retype, key)
+                assert a.evalImgs == d.evalImgs, (iou_type, retype)
+            assert a.stats[0] > 0
+        capsys.readouterr()
+        assert by_file.anns == by_dicts.anns
+        assert by_file.dataset == by_dicts.dataset
+        assert by_file.getAnnIds(imgIds=[3], catIds=[1]) == by_dicts.getAnnIds(imgIds=[3], catIds=[1])
+
+    def test_an_edit_after_a_read_is_evaluated(self, tmp_path, capsys):
+        gt = self.ground_truth()
+        path = tmp_path / "results.json"
+        path.write_text(json.dumps(self.records(gt, "plain")))
+        by_file, _ = self.load(gt, str(path))
+        by_dicts, _ = self.load(gt, json.loads(path.read_text()))
+        for dt in (by_file, by_dicts):
+            dt.dataset["annotations"][0]["score"] = 0.0
+            del dt.dataset["annotations"][5:200]
+        a, d = self.evaluated(gt, by_file, "bbox"), self.evaluated(gt, by_dicts, "bbox")
+        capsys.readouterr()
+        assert a.stats.tolist() == d.stats.tolist()
+        assert np.array_equal(a.eval["precision"], d.eval["precision"])
+
+    def test_errors_match_the_records_path(self, tmp_path):
+        gt = self.ground_truth()
+        path = tmp_path / "results.json"
+        text = json.dumps(self.records(gt, "plain"))
+        path.write_text(text.replace('"score": 0.4', '"score": NaN', 1))
+        with pytest.raises(ValueError, match=r"has a NaN score at line 1"):
+            gt.load_res(str(path))
+        with pytest.raises(FileNotFoundError, match="missing.json"):
+            gt.load_res(str(tmp_path / "missing.json"))

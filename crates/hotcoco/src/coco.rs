@@ -2533,7 +2533,52 @@ impl DetectionColumns {
             let row = &rows[i * ncols..(i + 1) * ncols];
             (row[0] as u64, detection_category(row, ncols))
         };
-        Self::from_parts(GtSource::Records(gt), n, keys, boxes, scores, None)
+        Self::from_parts(GtSource::Records(gt), n, (|_| 0, keys), boxes, scores, None)
+    }
+
+    /// The detections of a results file, as
+    /// [`gt.load_res(path)`](COCO::load_res) would load them, when the file
+    /// is a list of box results each with a box and a score and nothing a
+    /// box result does not hold: `load_res` gives each its id, its box's
+    /// area, and no crowd flag whatever the file says, so the columns keep
+    /// none of those. `None` for any other file, which `load_res` reads as
+    /// records.
+    ///
+    /// # Errors
+    ///
+    /// What `load_res(path)` raises for the file.
+    pub fn from_results_file(gt: Arc<COCO>, path: &Path) -> crate::error::Result<Option<Self>> {
+        let context = "load_res(): ";
+        let Some((rows, note)) = crate::predictions::read_box_results_file(path, context)? else {
+            return Ok(None);
+        };
+        let fields: Option<(Vec<[f64; 4]>, Vec<f64>)> = if worth_parallel(rows.len()) {
+            rows.par_iter()
+                .fork_safe()
+                .map(crate::json::BoxRow::box_and_score)
+                .collect()
+        } else {
+            rows.iter()
+                .map(crate::json::BoxRow::box_and_score)
+                .collect()
+        };
+        let Some((boxes, scores)) = fields else {
+            return Ok(None);
+        };
+        let keys = |i: usize| {
+            let (_, image_id, category_id) = rows[i].keys();
+            (image_id, category_id)
+        };
+        let mut columns = Self::from_parts(
+            GtSource::Records(gt),
+            rows.len(),
+            (|i| rows[i].keys().0, keys),
+            boxes,
+            scores,
+            None,
+        )?;
+        columns.warnings.extend(note);
+        Ok(Some(columns))
     }
 
     /// The columns of box detections loaded as [`Predictions`](crate::Predictions),
@@ -2555,31 +2600,34 @@ impl DetectionColumns {
         Self::from_parts(
             gt,
             dets.image_ids.len(),
-            keys,
+            (|_| 0, keys),
             dets.boxes.clone(),
             dets.scores.clone(),
             source,
         )
     }
 
-    /// `n` box detections, `keys(i)` the image and category of the `i`th:
-    /// `load_res`'s checks, then the columns.
+    /// `n` box detections, `keys(i)` the image and category of the `i`th and
+    /// `id(i)` the id its record has before `load_res` numbers it, which an
+    /// error names: `load_res`'s checks, then the columns.
     fn from_parts(
         gt: GtSource,
         n: usize,
-        keys: impl Fn(usize) -> (u64, u64) + Sync,
+        (id, keys): (
+            impl Fn(usize) -> u64 + Sync,
+            impl Fn(usize) -> (u64, u64) + Sync,
+        ),
         boxes: Vec<[f64; 4]>,
         scores: Vec<f64>,
         source: Option<Arc<dyn DetectionSource>>,
     ) -> crate::error::Result<Self> {
-        // The records `detections_from_rows` would write, as the check reads
-        // them: id 0 until `load_res_anns` numbers them, and a box on every
-        // one, which makes the results set's kind `Bbox` and turns the
-        // corner-pair census on.
+        // The records as the check reads them: their ids before
+        // `load_res_anns` numbers them, and a box on every one, which makes
+        // the results set's kind `Bbox` and turns the corner-pair census on.
         let warnings = gt.check_results(n, n > 0, |i| {
             let (image_id, category_id) = keys(i);
             ResultFields {
-                id: 0,
+                id: id(i),
                 image_id,
                 category_id,
                 score: Some(scores[i]),
