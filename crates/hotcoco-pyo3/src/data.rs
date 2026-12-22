@@ -1904,13 +1904,18 @@ impl PyDataset {
     }
 
     /// The images and annotations of every dataset, in order, as one new
-    /// ``Dataset``, by the rules of ``COCO.merge``.
+    /// ``Dataset``.
+    ///
+    /// Every image keeps its id, so a prediction still names its image.
+    /// Annotation ids are offset when two annotations share one.
     ///
     /// Every dataset must have the first one's classes, by name and
-    /// supercategory. Image and annotation ids are offset so that none
-    /// collides. The result has the first dataset's class list.
+    /// supercategory. One that numbers them differently is relabeled to the
+    /// first one's labels, so relabel its predictions too, with
+    /// ``Predictions.map_labels``.
     ///
-    /// Raises ``ValueError`` when the class lists differ.
+    /// Raises ``ValueError`` when the class lists differ, and when two
+    /// datasets have an image with the same id.
     #[staticmethod]
     fn concat(py: Python<'_>, datasets: Vec<Bound<'_, PyDataset>>) -> PyResult<Self> {
         let held: Vec<Arc<Dataset>> = datasets

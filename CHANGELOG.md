@@ -13,6 +13,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- **`Dataset.concat` keeps image ids.** It gave the images of every dataset after the
+  first new ids, so their predictions scored against the wrong image or none: two
+  datasets at AP 1.0 joined into one at 0.42. Two datasets that share an image id are
+  now a `ValueError`. Annotation ids change only when two are the same.
+
 ## [1.7.0] - 2026-12-21
 
 ### Changed
