@@ -377,8 +377,9 @@ emptied images by default. An image left empty still belongs in an evaluation:
 a prediction on it is a false positive.
 
 `split` and `sample` follow the `COCO` methods of the same names and pick the
-same images for the same seed. `concat` joins datasets by the rules of
-`COCO.merge`:
+same images for the same seed. `concat` joins datasets with the same classes.
+Unlike `COCO.merge`, it keeps every image id, so it refuses two datasets that
+share one:
 
 ```python
 train, val = gt.split(val_frac=0.2, seed=42)

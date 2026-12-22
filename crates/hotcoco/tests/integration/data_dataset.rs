@@ -1765,6 +1765,18 @@ fn sample_picks_the_images_coco_does() {
     }
 }
 
+/// The records with every image id, and the image id of every annotation,
+/// raised by `by`.
+fn with_images_from(mut records: Dataset, by: u64) -> Dataset {
+    for image in &mut records.images {
+        image.id += by;
+    }
+    for ann in &mut records.annotations {
+        ann.image_id += by;
+    }
+    records
+}
+
 #[test]
 fn merge_joins_datasets_by_the_rules_of_coco() {
     let (first, first_keys) = keyed_ground_truth(1);
@@ -1778,13 +1790,16 @@ fn merge_joins_datasets_by_the_rules_of_coco() {
     for ann in &mut second.annotations {
         ann.category_id += 10;
     }
+    // `COCO::merge` offsets the ids of images 1 to 40 the same way.
+    let apart = with_images_from(second.clone(), 40);
     let third = ground_truth(3);
+    let third_apart = with_images_from(third.clone(), 80);
     let a = data::Dataset::from_keyed_records(first.clone(), &first_keys).unwrap();
     let a = a
         .with_classes(a.classes().with_parents([("c1", "thing")]))
         .unwrap();
-    let b = data::Dataset::from_keyed_records(second.clone(), &second_keys).unwrap();
-    let c = data::Dataset::from_records(third.clone()).unwrap();
+    let b = data::Dataset::from_keyed_records(apart, &second_keys).unwrap();
+    let c = data::Dataset::from_records(third_apart).unwrap();
 
     let merged = data::Dataset::merge(&[&a, &b, &c]).unwrap();
     let want = COCO::merge(&[&first, &second, &third]).unwrap();
@@ -1801,19 +1816,16 @@ fn merge_joins_datasets_by_the_rules_of_coco() {
 
     let one = data::Dataset::merge(&[&a]).unwrap();
     assert_eq!(held_by_coco(&one), of_coco(COCO::merge(&[&first]).unwrap()));
-    let twice = data::Dataset::merge(&[&a, &a]).unwrap();
-    assert_eq!(
-        held_by_coco(&twice),
-        of_coco(COCO::merge(&[&first, &first]).unwrap())
-    );
     let none = data::Dataset::merge(&[]).unwrap();
     assert_eq!(held_by_coco(&none), of_coco(COCO::merge(&[]).unwrap()));
     assert!(none.is_empty() && none.classes().is_empty());
 
     let mixed = mixed_dataset();
     let d = data::Dataset::from_records(mixed.clone()).unwrap();
+    // Image 30 has the largest id.
+    let e = data::Dataset::from_records(with_images_from(mixed.clone(), 30)).unwrap();
     assert_eq!(
-        held_by_coco(&data::Dataset::merge(&[&d, &d]).unwrap()),
+        held_by_coco(&data::Dataset::merge(&[&d, &e]).unwrap()),
         of_coco(COCO::merge(&[&mixed, &mixed]).unwrap()),
         "an unnamed category matches itself"
     );
@@ -1825,25 +1837,66 @@ fn merge_joins_datasets_by_the_rules_of_coco() {
     renamed.categories[0].name = "other".into();
     let mut regrouped = third.clone();
     regrouped.categories[0].supercategory = Some("group".into());
-    let mut huge = third;
-    huge.images[0].id = u64::MAX;
-    for other in [fewer, renamed, regrouped, huge.clone()] {
-        let pair = if other.images[0].id == u64::MAX {
-            [&other, &first]
-        } else {
-            [&first, &other]
-        };
+    for other in [fewer, renamed, regrouped] {
         let o = data::Dataset::from_records(other.clone()).unwrap();
-        let data_pair = if other.images[0].id == u64::MAX {
-            [&o, &a]
-        } else {
-            [&a, &o]
-        };
         assert_eq!(
-            invalid(data::Dataset::merge(&data_pair)),
-            invalid(COCO::merge(&pair))
+            invalid(data::Dataset::merge(&[&a, &o])),
+            invalid(COCO::merge(&[&first, &other]))
         );
     }
+}
+
+/// A prediction names its image by id, so a merge that changed one would
+/// leave the predictions of that dataset on another image, or on none.
+#[test]
+fn merge_keeps_image_ids_and_refuses_shared_ones() {
+    let records = ground_truth(4);
+    let whole = data::Dataset::from_records(records.clone()).unwrap();
+    let ids = |d: &data::Dataset| -> Vec<u64> { d.images().iter().map(data::Image::id).collect() };
+    let ann_ids = |d: &data::Dataset| -> Vec<u64> {
+        d.to_records().annotations.iter().map(|a| a.id).collect()
+    };
+
+    // The parts of a split share no id, so all of them are kept.
+    let (train, val, _) = whole.split(0.3, None, 1).unwrap();
+    let joined = data::Dataset::merge(&[&val, &train]).unwrap();
+    assert_eq!(ids(&joined), [ids(&val), ids(&train)].concat());
+    assert_eq!(ann_ids(&joined), [ann_ids(&val), ann_ids(&train)].concat());
+
+    // Files number their annotations from 1 each. Those ids are offset, and
+    // the annotations stay on their images, up to the largest id there is.
+    let far = with_images_from(records.clone(), u64::MAX - 40);
+    let other = data::Dataset::from_records(far.clone()).unwrap();
+    for (pair, want) in [
+        ([&other, &whole], [&far, &records]),
+        ([&whole, &other], [&records, &far]),
+    ] {
+        let joined = data::Dataset::merge(&pair).unwrap().to_records();
+        let n = want[0].annotations.len() as u64;
+        assert!(joined.annotations.iter().map(|a| a.id).eq(1..=2 * n));
+        let images = want.iter().flat_map(|d| &d.annotations);
+        assert!(
+            joined
+                .annotations
+                .iter()
+                .map(|a| a.image_id)
+                .eq(images.map(|a| a.image_id))
+        );
+    }
+
+    let two_shared = whole.filter(&data::ObjectFilter::new().image_ids([7, 9]));
+    let message = invalid(data::Dataset::merge(&[&other, &two_shared, &whole]));
+    assert!(
+        message.contains("datasets 1 and 2 both have an image with id 7 ")
+            && message.contains("in more than one dataset: 2)"),
+        "{message}"
+    );
+    assert!(invalid(data::Dataset::merge(&[&whole, &whole])).contains("dataset: 40)"));
+
+    let mut last = records;
+    last.annotations[0].id = u64::MAX;
+    let last = data::Dataset::from_records(with_images_from(last, 40)).unwrap();
+    assert!(invalid(data::Dataset::merge(&[&last, &whole])).contains("overflows u64"));
 }
 
 /// A health report as JSON, with each finding's ids in ascending order:

@@ -23,7 +23,7 @@ use super::classes::Classes;
 use super::objects::{Annotations, ObjectFilter};
 use crate::ann_index::{AnnIndex, IdIndex};
 use crate::coco::{
-    AreaRule, COCO, GroundTruthColumns, GroundTruthSource, GtView, sample_image_ids,
+    AreaRule, COCO, GroundTruthColumns, GroundTruthSource, GtView, OffsetIds, sample_image_ids,
     split_image_ids,
 };
 use crate::error::{Error, Result};
@@ -1113,10 +1113,14 @@ impl Dataset {
         Ok(self.with_image_ids(sample_image_ids(self.image_ids(), n, frac, seed)?))
     }
 
-    /// The datasets joined into one, by the rules of [`COCO::merge`]: every
-    /// dataset has the first one's classes, matched by name and
-    /// supercategory, and image and annotation ids are offset so that none
-    /// collides. No dataset at all gives an empty one.
+    /// The datasets joined into one: every dataset has the first one's
+    /// classes, matched by name and supercategory. No dataset at all gives an
+    /// empty one.
+    ///
+    /// Every image keeps its id, because a prediction names its image by id.
+    /// [`COCO::merge`] gives images new ids instead. Annotation ids are kept
+    /// too, unless two annotations share one. Then each dataset's are offset
+    /// past the previous ones', as `COCO::merge` does.
     ///
     /// The result has the first dataset's class list, with its hierarchy,
     /// and its `info` and `licenses`. Each image keeps its record keys.
@@ -1124,11 +1128,21 @@ impl Dataset {
     /// # Errors
     ///
     /// `Error::InvalidInput` when a dataset's classes are not the first
-    /// one's, and when an offset id overflows.
+    /// one's, when two datasets have an image with the same id, and when an
+    /// offset annotation id overflows.
     pub fn merge(datasets: &[&Dataset]) -> Result<Self> {
         let records: Vec<types::Dataset> = datasets.iter().map(|d| d.to_records()).collect();
-        let merged = COCO::merge(&records.iter().collect::<Vec<_>>())?;
+        let mut ann_ids = FxHashSet::default();
+        let offset = OffsetIds {
+            images: false,
+            annotations: records
+                .iter()
+                .flat_map(|d| &d.annotations)
+                .any(|ann| !ann_ids.insert(ann.id)),
+        };
+        let merged = COCO::merge_with(&records.iter().collect::<Vec<_>>(), offset)?;
         drop(records);
+        Self::refuse_shared_images(datasets)?;
         let given: Vec<ImageKeys> = datasets.iter().flat_map(|d| d.given_keys()).collect();
         let mut out = Self::from_keyed_records(merged, &given)?;
         let Some(first) = datasets.first() else {
@@ -1145,6 +1159,32 @@ impl Dataset {
         // edges its class list holds beside them. This also works out the
         // warnings again, with what the files said.
         out.with_classes(first.classes.clone())
+    }
+
+    /// An error naming the first image id that two of `datasets` have.
+    fn refuse_shared_images(datasets: &[&Dataset]) -> Result<()> {
+        let mut owners: FxHashMap<u64, usize> = FxHashMap::default();
+        let mut first = None;
+        let mut shared = FxHashSet::default();
+        for (i, dataset) in datasets.iter().enumerate() {
+            for id in dataset.image_ids() {
+                let owner = *owners.entry(id).or_insert(i);
+                if owner != i {
+                    first.get_or_insert((id, owner, i));
+                    shared.insert(id);
+                }
+            }
+        }
+        let Some((id, a, b)) = first else {
+            return Ok(());
+        };
+        Err(Error::InvalidInput(format!(
+            "Cannot merge: datasets {a} and {b} both have an image with id {id} \
+             (image ids in more than one dataset: {}). A prediction names its image by \
+             id, so each image needs its own. Renumber the images of one dataset, and \
+             the image_ids of its predictions, first.",
+            shared.len()
+        )))
     }
 
     /// The dataset's statistics: what [`COCO::stats`] gives for

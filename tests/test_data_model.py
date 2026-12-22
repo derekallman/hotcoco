@@ -1483,6 +1483,47 @@ def test_sample_errors_and_n_past_the_end():
         gt.sample(frac=1.5)
 
 
+def with_images_from(data, by):
+    """A copy of `data` with every image id raised by `by`."""
+    data = copy.deepcopy(data)
+    for image in data["images"]:
+        image["id"] += by
+    for ann in data["annotations"]:
+        ann["image_id"] += by
+    return data
+
+
+def test_concat_keeps_the_image_ids_that_predictions_name():
+    data = verb_data(7)
+    gt = Dataset.from_dict(copy.deepcopy(data))
+    train, val = gt.split(0.3, seed=1)
+    joined = Dataset.concat([val, train]).to_dict()
+    for key in ("images", "annotations"):
+        assert joined[key] == val.to_dict()[key] + train.to_dict()[key]
+
+    def perfect(dataset):
+        anns = dataset.to_dict()["annotations"]
+        return Predictions.from_records(
+            [{**{k: a[k] for k in ("image_id", "category_id", "bbox")}, "score": 0.9} for a in anns if not a["iscrowd"]]
+        )
+
+    def ap(gt, pred):
+        evaluator = hotcoco.detection.DetectionEval("box")
+        evaluator.update(gt, pred)
+        return evaluator.compute().metrics["AP"]
+
+    data["annotations"].pop()  # an object on an image the dataset lacks
+    one = Dataset.from_dict(copy.deepcopy(data))
+    two = Dataset.from_dict(with_images_from(data, 1000))
+    alone = ap(one, perfect(one))
+    assert alone > 0.99
+    assert ap(Dataset.concat([one, two]), Predictions.concat([perfect(one), perfect(two)])) == pytest.approx(alone)
+
+    part = one.filter(image_ids=[6, 9])
+    with pytest.raises(ValueError, match=r"datasets 1 and 2 both have an image with id 6 .* dataset: 2\)"):
+        Dataset.concat([two, one, part])
+
+
 def test_merge_joins_datasets_by_the_rules_of_coco(tmp_path):
     first, second, third = verb_data(4), verb_data(5, n_images=11), verb_data(6, n_images=5)
     # The same classes under other ids, which a merge matches by name.
@@ -1492,6 +1533,8 @@ def test_merge_joins_datasets_by_the_rules_of_coco(tmp_path):
         ann["category_id"] += 10
     second["categories"].reverse()
     legacy = [hotcoco.COCO(copy.deepcopy(d)) for d in (first, second, third)]
+    # `COCO.merge` offsets the image ids, which end at 37 * 3 and 11 * 3 more.
+    second, third = with_images_from(second, 111), with_images_from(third, 144)
     native = [Dataset.from_dict(copy.deepcopy(d)) for d in (first, second, third)]
     native[0] = Dataset.from_dict({**copy.deepcopy(first), "info": {"description": "first"}})
     want, merged = hotcoco.COCO.merge(legacy), Dataset.concat(native)
@@ -1500,20 +1543,16 @@ def test_merge_joins_datasets_by_the_rules_of_coco(tmp_path):
     assert [image["id"] for image in out["images"]] == [image["id"] for image in want.dataset["images"]]
     assert out["annotations"] == want.dataset["annotations"]
     assert out["categories"] == want.dataset["categories"] == first["categories"]
-    # Each image is its source dict but for its id.
-    sources = first["images"] + second["images"] + third["images"]
-    assert [{**image, "id": 0} for image in out["images"]] == [{**image, "id": 0} for image in sources]
+    assert out["images"] == first["images"] + second["images"] + third["images"]
     assert merged.to_dict() == Dataset.concat(tuple(native)).to_dict(), "any sequence"
     assert_still_a_dataset(merged, tmp_path)
     assert native[0].to_dict()["images"] == first["images"], "the parts are unchanged"
 
     assert Dataset.concat([native[2]]).to_dict() == native[2].to_dict()
     assert Dataset.concat([]).to_dict() == hotcoco.COCO.merge([]).dataset
-    twice = Dataset.concat([native[2], native[2]])
-    assert twice.to_dict()["annotations"] == hotcoco.COCO.merge([legacy[2], legacy[2]]).dataset["annotations"]
 
     # The first dataset's class list, with the parents it was given.
-    with_parents = Dataset.from_dict(copy.deepcopy(third))
+    with_parents = Dataset.from_dict(with_images_from(third, 144))
     assert Dataset.concat([with_parents, native[2]]).classes[2].parents == ["animal"]
 
     fewer = copy.deepcopy(third)
@@ -1826,7 +1865,7 @@ def test_a_dataset_and_its_images_are_equal_by_value():
 
 def test_combining_datasets_is_concat_as_for_predictions():
     gt = _three_images()
-    assert len(Dataset.concat([gt, gt])) == 2 * len(gt)
+    assert len(Dataset.concat([gt.filter(image_ids=[1]), gt.filter(image_ids=[2, 3])])) == len(gt)
     assert not hasattr(Dataset, "merge")
 
 
