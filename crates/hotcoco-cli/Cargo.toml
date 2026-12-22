@@ -22,7 +22,7 @@ clap = { version = "4", features = ["derive", "color"] }
 clap_complete = "4"
 anstyle = "1"
 anstream = "0.6"
-indicatif = "0.17"
+indicatif = "0.18"
 
 [lints]
 workspace = true
