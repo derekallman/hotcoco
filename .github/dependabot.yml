@@ -1,0 +1,63 @@
+# Dependabot version updates — https://docs.github.com/en/code-security/reference/supply-chain-security/dependabot-options-reference
+#
+# Kept quiet on purpose: one grouped PR per ecosystem for minor/patch bumps,
+# majors as their own PRs, and a 7-day cooldown so a bad release has time to be
+# yanked before we pick it up. Security updates skip the cooldown and schedule.
+# The daily cargo-deny run in audit.yml stays the RUSTSEC net.
+#
+# rust-toolchain.toml is bumped by hand on purpose (see the comment there), so
+# the rust-toolchain ecosystem is not listed.
+
+version: 2
+updates:
+  - package-ecosystem: cargo
+    directory: "/"
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    groups:
+      cargo-minor-patch:
+        update-types: [minor, patch]
+    commit-message:
+      prefix: chore
+      include: scope
+
+  - package-ecosystem: uv
+    directory: "/"
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    groups:
+      python-minor-patch:
+        update-types: [minor, patch]
+    commit-message:
+      prefix: chore
+      include: scope
+
+  # Ruff and typos pins in .pre-commit-config.yaml.
+  - package-ecosystem: pre-commit
+    directory: "/"
+    schedule:
+      interval: monthly
+    cooldown:
+      default-days: 7
+    groups:
+      pre-commit:
+        patterns: ["*"]
+    commit-message:
+      prefix: chore
+      include: scope
+
+  - package-ecosystem: github-actions
+    directory: "/"
+    schedule:
+      interval: monthly
+    cooldown:
+      default-days: 7
+    groups:
+      actions:
+        patterns: ["*"]
+    commit-message:
+      prefix: ci
