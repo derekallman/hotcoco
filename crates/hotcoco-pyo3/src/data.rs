@@ -31,7 +31,7 @@ use crate::convert::{
     py_to_keyed_dataset, py_to_record, py_to_segmentation, record_list, record_to_py, shaped_array,
     type_name, u64_vec, with_context,
 };
-use crate::{serde_to_py, to_pyerr, warn_on_load};
+use crate::{formats, serde_to_py, to_pyerr, warn_on_load};
 
 // ---------------------------------------------------------------------------
 // Shared helpers
@@ -1677,9 +1677,23 @@ impl PyDataset {
         Ok(Self::of(inner))
     }
 
+    /// The dataset of the records a format converter read.
+    fn converted(py: Python<'_>, records: hotcoco_core::types::Dataset) -> PyResult<Self> {
+        let inner = py
+            .detach(|| Dataset::from_records(records))
+            .map_err(to_pyerr)?;
+        Self::loaded(py, inner)
+    }
+
     /// The dataset as an evaluator reads it.
     pub(crate) fn ground_truth(&self) -> Arc<GroundTruthColumns> {
         Arc::clone(&self.ground_truth)
+    }
+
+    /// The records a format converter writes.
+    fn records(&self, py: Python<'_>) -> hotcoco_core::types::Dataset {
+        let inner = &self.inner;
+        py.detach(|| inner.to_records())
     }
 
     fn image(&self, at: usize) -> PyImage {
@@ -1727,6 +1741,97 @@ impl PyDataset {
         Self::loaded(py, inner)
     }
 
+    /// Load a directory of YOLO labels: one ``.txt`` file per image, and a
+    /// ``data.yaml`` with the class names.
+    ///
+    /// YOLO boxes are fractions of the image, so ``images_dir`` is needed to
+    /// turn them into pixels: each image's size is read from its file header.
+    /// Images are numbered from 1 in file-name order, and classes from 1 in
+    /// ``data.yaml``'s order.
+    ///
+    /// Raises ``ValueError`` for a missing ``data.yaml``, a label line that
+    /// cannot be read, and an image of unknown size.
+    #[staticmethod]
+    #[pyo3(signature = (yolo_dir, images_dir=None))]
+    fn from_yolo(py: Python<'_>, yolo_dir: PathBuf, images_dir: Option<PathBuf>) -> PyResult<Self> {
+        Self::converted(
+            py,
+            formats::read_yolo(py, &yolo_dir, images_dir.as_deref())?,
+        )
+    }
+
+    /// Load a directory of Pascal VOC annotations: the ``.xml`` files in
+    /// ``voc_dir/Annotations/``, or in ``voc_dir`` itself.
+    ///
+    /// A ``labels.txt`` in ``voc_dir`` sets the order of the classes.
+    /// Without one they are sorted by name.
+    ///
+    /// Raises ``ValueError`` for a file that cannot be read as VOC XML.
+    #[staticmethod]
+    fn from_voc(py: Python<'_>, voc_dir: PathBuf) -> PyResult<Self> {
+        Self::converted(py, formats::read_voc(py, &voc_dir)?)
+    }
+
+    /// Load a CVAT for Images 1.1 XML file: its boxes and polygons.
+    ///
+    /// A shape of another kind, or a polygon with fewer than three points,
+    /// is skipped, and a ``ConversionWarning`` counts what was.
+    ///
+    /// Raises ``ValueError`` for a file that cannot be read as CVAT XML.
+    #[staticmethod]
+    fn from_cvat(py: Python<'_>, cvat_path: PathBuf) -> PyResult<Self> {
+        Self::converted(py, formats::read_cvat(py, &cvat_path)?)
+    }
+
+    /// Load a directory of DOTA labels: one ``.txt`` file of rotated boxes
+    /// per image.
+    ///
+    /// Each object has its rotated box, for ``DetectionEval("obb")``, and the
+    /// upright box around it. ``images_dir`` only fills in the image sizes.
+    ///
+    /// ``classes`` lists the class names in the order to number them. Without
+    /// it, classes are numbered in the order the label files first use them,
+    /// read in name order, so two splits of one dataset can disagree.
+    ///
+    /// Raises ``ValueError`` for a label line that cannot be read.
+    #[staticmethod]
+    #[pyo3(signature = (label_dir, images_dir=None, classes=None))]
+    fn from_dota(
+        py: Python<'_>,
+        label_dir: PathBuf,
+        images_dir: Option<PathBuf>,
+        classes: Option<Vec<String>>,
+    ) -> PyResult<Self> {
+        Self::converted(
+            py,
+            formats::read_dota(py, &label_dir, images_dir.as_deref(), classes)?,
+        )
+    }
+
+    /// Load an Open Images annotation CSV, in the V6 layout or the
+    /// challenge's.
+    ///
+    /// ``class_descriptions`` is the path of
+    /// ``class-descriptions-boxable.csv``, which turns a label such as
+    /// ``/m/0cmf2`` into a name such as ``Beer``.
+    ///
+    /// Open Images boxes are fractions of the image. ``images_dir`` turns them
+    /// into pixels. Without it they stay between 0 and 1, on an image of 1 by
+    /// 1: AP is the same, but the small, medium, and large sizes mean nothing.
+    ///
+    /// Raises ``ValueError`` for a row that cannot be read.
+    #[staticmethod]
+    #[pyo3(signature = (csv_path, class_descriptions=None, images_dir=None))]
+    fn from_oid(
+        py: Python<'_>,
+        csv_path: PathBuf,
+        class_descriptions: Option<PathBuf>,
+        images_dir: Option<PathBuf>,
+    ) -> PyResult<Self> {
+        let (names, images) = (class_descriptions.as_deref(), images_dir.as_deref());
+        Self::converted(py, formats::read_oid(py, &csv_path, names, images)?)
+    }
+
     /// The dataset as a new COCO-shaped dict: the records it holds, key for
     /// key what ``save`` writes. A record given without a key has none.
     fn to_dict(&self, py: Python<'_>) -> PyResult<Py<PyDict>> {
@@ -1741,6 +1846,58 @@ impl PyDataset {
     fn save(&self, py: Python<'_>, path: PathBuf) -> PyResult<()> {
         let inner = &self.inner;
         py.detach(|| inner.save(&path)).map_err(to_pyerr)
+    }
+
+    /// Write YOLO labels into ``output_dir``: one ``.txt`` file per image, and
+    /// a ``data.yaml`` with the class names.
+    ///
+    /// Returns the counts: ``images``, ``annotations``, ``skipped_crowd``, and
+    /// ``skipped_no_bbox``.
+    ///
+    /// Raises ``ValueError`` for an image of unknown size, and for two images
+    /// whose file names differ only in folder or extension.
+    fn to_yolo<'py>(&self, py: Python<'py>, output_dir: PathBuf) -> PyResult<Bound<'py, PyDict>> {
+        formats::write_yolo(py, &self.records(py), &output_dir)
+    }
+
+    /// Write Pascal VOC XML into ``output_dir/Annotations/``, one file per
+    /// image, and the class names into ``output_dir/labels.txt``. Boxes are
+    /// rounded to whole pixels, and a crowd becomes a ``difficult`` object.
+    ///
+    /// Returns the counts: ``images``, ``annotations``,
+    /// ``crowd_as_difficult``, and ``skipped_no_bbox``.
+    fn to_voc<'py>(&self, py: Python<'py>, output_dir: PathBuf) -> PyResult<Bound<'py, PyDict>> {
+        formats::write_voc(py, &self.records(py), &output_dir)
+    }
+
+    /// Write one CVAT for Images 1.1 XML file. An object with a polygon is
+    /// written as its polygons, and any other as its box.
+    ///
+    /// Returns the counts: ``images``, ``boxes``, ``polygons``,
+    /// ``skipped_no_geometry``, and ``skipped_degenerate``.
+    fn to_cvat<'py>(&self, py: Python<'py>, output_path: PathBuf) -> PyResult<Bound<'py, PyDict>> {
+        formats::write_cvat(py, &self.records(py), &output_path)
+    }
+
+    /// Write DOTA labels into ``output_dir``: one ``.txt`` file per image with
+    /// the corners of its rotated boxes. An object without one is skipped, and
+    /// a crowd is written as difficult.
+    ///
+    /// Returns the counts: ``images``, ``annotations``, and
+    /// ``skipped_no_obb``.
+    fn to_dota<'py>(&self, py: Python<'py>, output_dir: PathBuf) -> PyResult<Bound<'py, PyDict>> {
+        formats::write_dota(py, &self.records(py), &output_dir)
+    }
+
+    /// Write an Open Images CSV in the challenge's layout. The label column
+    /// has the class names.
+    ///
+    /// Returns the counts: ``images``, ``annotations``, ``group_of``, and
+    /// ``skipped_no_bbox``.
+    ///
+    /// Raises ``ValueError`` for an image of unknown size.
+    fn to_oid<'py>(&self, py: Python<'py>, output_csv: PathBuf) -> PyResult<Bound<'py, PyDict>> {
+        formats::write_oid(py, &self.records(py), &output_csv)
     }
 
     /// Whether ``other`` is the same dataset: the same images, classes,

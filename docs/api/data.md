@@ -63,6 +63,8 @@ gt.classes[1].name           # "person"
 | `Dataset.load(path)` | A COCO annotation file. LVIS files are COCO-shaped and load the same way. `FileNotFoundError` for a missing file, `ValueError` for one that is not COCO JSON |
 | `Dataset.from_dict(data)` | A dict with `images`, `annotations`, and `categories` lists, as a COCO file holds them. `ValueError` naming the record and field of a bad value |
 
+For the constructors of the other formats, see [Other formats](#formats).
+
 What loading notices and keeps is a
 [`DatasetWarning`](../guide/results.md#filtering-the-warnings): duplicate
 annotation ids, classes that share a name, a segmentation that cannot be read
@@ -80,6 +82,38 @@ as a mask.
 | `classes` | `Classes` | The class list |
 | `to_dict()` | `dict` | A new COCO-shaped dict, key for key what `save` writes |
 | `save(path)` | `None` | Write COCO JSON. Each record is written with the keys it holds, so a file that was loaded is written back as it was. `ValueError` for a NaN or infinity among the annotations, which JSON cannot hold |
+
+### Other formats {#formats}
+
+A `from_*` constructor loads another annotation format, and a `to_*` method
+writes one.
+
+| Format | Load | Write |
+|---|---|---|
+| YOLO | `Dataset.from_yolo(yolo_dir, images_dir=None)` | `to_yolo(output_dir)` |
+| Pascal VOC | `Dataset.from_voc(voc_dir)` | `to_voc(output_dir)` |
+| CVAT for Images 1.1 | `Dataset.from_cvat(cvat_path)` | `to_cvat(output_path)` |
+| DOTA | `Dataset.from_dota(label_dir, images_dir=None, classes=None)` | `to_dota(output_dir)` |
+| Open Images CSV | `Dataset.from_oid(csv_path, class_descriptions=None, images_dir=None)` | `to_oid(output_csv)` |
+
+```python
+gt = Dataset.from_yolo("labels/val2017/", images_dir="images/val2017/")
+gt.to_voc("voc/")    # {'images': 5000, 'annotations': 36335, ...}
+```
+
+They are the converters of [`COCO`](coco.md#convert), which describes each
+format, and they read and write the same data. The differences:
+
+- **A path is a `str` or an `os.PathLike`.**
+- **`from_dota` takes `classes`**, the class names in the order to number them,
+  where `COCO.from_dota` takes `categories`.
+
+A `to_*` method returns a dict of counts: what it wrote, and what the format
+cannot hold, under `skipped_*` keys.
+
+Images and annotations are numbered from 1, because these formats have no ids
+of their own. Read an image's name from `file_name`. An Open Images CSV has no
+row for an image without objects, so `from_oid` cannot know of one.
 
 ### `filter`
 

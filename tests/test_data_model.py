@@ -1879,3 +1879,130 @@ def test_a_class_list_and_its_classes_are_equal_by_value():
     for value in (one, one[label]):
         with pytest.raises(TypeError, match="unhashable"):
             hash(value)
+
+
+# ---------------------------------------------------------------------------
+# Other formats
+# ---------------------------------------------------------------------------
+
+# Everything a format has a rule for: a crowd, an object with no box, a rotated
+# box, a group-of box, a polygon, an image with no objects, a name that needs
+# quoting, and ids and names in different orders.
+FORMAT_DATA = {
+    "images": [
+        {"id": 7, "file_name": "b.png", "width": 100, "height": 80},
+        {"id": 3, "file_name": "sub/a.png", "width": 50, "height": 60},
+        {"id": 9, "file_name": "empty.png", "width": 10, "height": 12},
+    ],
+    "categories": [{"id": 5, "name": "cat, big"}, {"id": 2, "name": "dog"}],
+    "annotations": [
+        {
+            "id": 1,
+            "image_id": 7,
+            "category_id": 5,
+            "bbox": [10.0, 10.0, 20.0, 30.0],
+            "segmentation": [[10.0, 10.0, 30.0, 10.0, 30.0, 40.0, 10.0, 40.0]],
+        },
+        {"id": 2, "image_id": 7, "category_id": 2, "bbox": [1.0, 2.0, 3.0, 4.0], "iscrowd": 1},
+        {
+            "id": 3,
+            "image_id": 3,
+            "category_id": 2,
+            "bbox": [5.5, 6.25, 10.0, 10.0],
+            "obb": [10.5, 11.25, 10.0, 6.0, 0.3],
+            "is_group_of": True,
+        },
+        {"id": 4, "image_id": 3, "category_id": 2},
+    ],
+}
+# The formats that hold no image size.
+SIZELESS = {"yolo", "dota", "oid"}
+FORMATS = ["yolo", "voc", "cvat", "dota", "oid"]
+
+
+def written(path):
+    """What was written at ``path``: every file of a directory, or the file."""
+    if path.is_file():
+        return path.read_bytes()
+    return {str(f.relative_to(path)): f.read_bytes() for f in path.rglob("*") if f.is_file()}
+
+
+@pytest.fixture
+def images_dir(tmp_path):
+    pil = pytest.importorskip("PIL.Image")
+    images = tmp_path / "images"
+    images.mkdir()
+    for record in FORMAT_DATA["images"]:
+        pil.new("RGB", (record["width"], record["height"])).save(images / record["file_name"].split("/")[-1])
+    return images
+
+
+@pytest.mark.parametrize("fmt", FORMATS)
+def test_a_format_reads_and_writes_as_coco_does(fmt, tmp_path, images_dir):
+    legacy, native = hotcoco.COCO(copy.deepcopy(FORMAT_DATA)), Dataset.from_dict(copy.deepcopy(FORMAT_DATA))
+    want, got = tmp_path / "coco", tmp_path / "native"
+    assert getattr(native, f"to_{fmt}")(got) == getattr(legacy, f"to_{fmt}")(str(want))
+    assert written(got) == written(want)
+
+    sizes = {"images_dir": images_dir} if fmt in SIZELESS else {}
+    read = getattr(Dataset, f"from_{fmt}")(got, **sizes)
+    legacy = getattr(hotcoco.COCO, f"from_{fmt}")(str(got), **{k: str(v) for k, v in sizes.items()})
+    assert len(read.annotations) > 0
+    assert read.to_dict() == legacy.dataset
+    assert_still_a_dataset(read, tmp_path)
+
+
+@pytest.mark.filterwarnings("ignore::hotcoco.ReferenceDeviationWarning")
+def test_from_dota_numbers_classes_as_told_and_feeds_an_obb_run(tmp_path):
+    Dataset.from_dict(FORMAT_DATA).to_dota(tmp_path)
+    assert [c.name for c in Dataset.from_dota(tmp_path).classes.values()] == ["dog"]
+    gt = Dataset.from_dota(tmp_path, classes=["cat", "dog"])
+    assert {label: c.name for label, c in gt.classes.items()} == {1: "cat", 2: "dog"}
+    assert gt[0].width is None, "a size the format does not hold"
+
+    (record,) = gt.to_dict()["annotations"]
+    evaluator = hotcoco.detection.DetectionEval("obb")
+    evaluator.update(gt, Predictions.from_records([{**record, "score": 0.9}]))
+    assert evaluator.compute().per_class == {"dog": {"AP": pytest.approx(1.0), "AR": 1.0}}
+
+
+def test_from_oid_names_its_classes_and_keeps_fractions_without_sizes(tmp_path):
+    csv, names = tmp_path / "boxes.csv", tmp_path / "names.csv"
+    csv.write_text("ImageID,LabelName,XMin,XMax,YMin,YMax,IsGroupOf\nx,/m/01,0.25,0.5,0.125,0.5,1\n")
+    names.write_text("/m/01,Beer\n")
+    assert Dataset.from_oid(csv).classes[1].name == "/m/01"
+    gt = Dataset.from_oid(csv, names)
+    assert gt.classes[1].name == "Beer"
+    assert gt.annotations.xywh.tolist() == [[0.25, 0.125, 0.25, 0.375]]
+    assert gt.to_dict()["annotations"][0]["is_group_of"] is True
+
+
+def test_a_format_that_cannot_be_read_says_why(tmp_path):
+    missing = tmp_path / "missing"
+    for fmt in ("voc", "cvat", "dota", "oid"):
+        with pytest.raises(FileNotFoundError, match="missing"):
+            getattr(Dataset, f"from_{fmt}")(missing)
+    with pytest.raises(ValueError, match=r"data\.yaml"):
+        Dataset.from_yolo(tmp_path)
+    Dataset.from_dict(FORMAT_DATA).to_yolo(tmp_path)
+    with pytest.raises(ValueError, match="width/height"):
+        Dataset.from_yolo(tmp_path)
+    with pytest.raises(FileNotFoundError, match="missing"):
+        Dataset.from_yolo(tmp_path, missing)
+    with pytest.raises(TypeError):
+        Dataset.from_dota(tmp_path, classes="dog")
+    unsized = Dataset.from_dict({"images": [{"id": 1}], "categories": [], "annotations": []})
+    with pytest.raises(ValueError, match="width/height"):
+        unsized.to_yolo(tmp_path / "out")
+
+
+def test_from_cvat_warns_of_what_it_skips(tmp_path):
+    path = tmp_path / "annotations.xml"
+    path.write_text(
+        '<annotations><image id="0" name="a.jpg" width="9" height="9">'
+        '<points label="x" points="1,1"/><box label="x" xtl="1" ytl="1" xbr="3" ybr="4"/>'
+        "</image></annotations>"
+    )
+    with pytest.warns(hotcoco.ConversionWarning, match="skipped 1 unsupported"):
+        gt = Dataset.from_cvat(path)
+    assert gt.annotations.xywh.tolist() == [[1.0, 1.0, 2.0, 3.0]]

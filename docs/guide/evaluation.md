@@ -135,7 +135,7 @@ IoU is computed via polygon intersection of the two rotated rectangles (Sutherla
 - [`load_res`](../api/coco.md#load_res) computes `area` and an axis-aligned `bbox` from the OBB
 - No pycocotools equivalent exists — hotcoco defines the evaluation protocol
 
-Conversion to and from DOTA, the standard aerial-detection label format, is built in — `COCO.from_dota()` / `to_dota()` in Python, `coco convert --from dota` on the CLI, and the `hotcoco::convert` functions in Rust. See [format conversion](datasets.md#dota).
+Conversion to and from DOTA, the standard aerial-detection label format, is built in — `Dataset.from_dota()` / `to_dota()` in Python, and the same on `COCO`, `coco convert --from dota` on the CLI, and the `hotcoco::convert` functions in Rust. See [format conversion](datasets.md#dota).
 
 ## The 12 COCO metrics
 
