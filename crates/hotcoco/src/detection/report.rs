@@ -15,7 +15,7 @@ use crate::report::{EvalReport, Provenance};
 use super::accumulate::AccumulatedEval;
 use super::catalog::{MetricDef, build_metric_defs};
 use super::results::{EvalParams, EvalResults};
-use super::summarize::{per_cat_ap_and_curves, per_cat_ap_static, summarize_impl};
+use super::summarize::{per_cat_ap_and_curves, per_cat_ap_static, per_cat_ar, summarize_impl};
 use super::{COCOeval, EvalMode, Stage};
 
 impl COCOeval {
@@ -351,13 +351,13 @@ impl COCOeval {
         self.named(per_cat_ap_static(eval, self.eval_mode))
     }
 
-    /// `per_cat`, the AP of each category by id, named as
+    /// `per_cat`, one metric of each category by id, named as
     /// [`per_class_ap_named`](Self::per_class_ap_named) names them.
     fn named(&self, per_cat: Vec<(u64, f64)>) -> Vec<(String, f64)> {
         per_cat
             .into_iter()
-            .filter(|&(_, ap)| ap >= 0.0)
-            .filter_map(|(cat_id, ap)| self.coco_gt().get_cat(cat_id).map(|c| (c.name.clone(), ap)))
+            .filter(|&(_, v)| v >= 0.0)
+            .filter_map(|(cat_id, v)| self.coco_gt().get_cat(cat_id).map(|c| (c.name.clone(), v)))
             .collect()
     }
 
@@ -608,6 +608,12 @@ impl COCOeval {
     ///   bounds, `use_cats = false`, or `kpt_oks_sigmas` — parity is a property
     ///   of the *configuration*, not of the `iou_type`
     ///
+    /// # Per class
+    ///
+    /// `AP` and `AR` for each category with ground truth, over every IoU
+    /// threshold at `area="all"` and the largest `max_dets`. Open Images
+    /// reports `AP` alone.
+    ///
     /// # Curves
     ///
     /// The aggregate precision-recall curve per IoU threshold (`pr@0.50` …),
@@ -645,6 +651,12 @@ impl COCOeval {
         let (per_cat, curves) = per_cat_ap_and_curves(eval, self.eval_mode);
         for (name, ap) in self.named(per_cat) {
             report = report.with_class_metric(name, "AP", ap);
+        }
+        // Open Images has no AR: its one metric is AP.
+        if self.eval_mode != EvalMode::OpenImages {
+            for (name, ar) in self.named(per_cat_ar(eval)) {
+                report = report.with_class_metric(name, "AR", ar);
+            }
         }
 
         // LVIS frequency buckets as a structured group axis. Same values as the

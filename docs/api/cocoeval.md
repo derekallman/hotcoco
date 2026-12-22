@@ -543,7 +543,7 @@ This is the shape every hotcoco metric family reports in, so code that renders a
 | `"task"` | `str` | `"detection"`. |
 | `"provenance"` | `str` | `"parity_verified"` or `"extension"` — see [Provenance](#provenance-values). |
 | `"metrics"` | `dict[str, float]` | Summary metrics keyed by name. |
-| `"per_class"` | `dict[str, dict[str, float]]` | `{class_name: {metric: value}}`. |
+| `"per_class"` | `dict[str, dict[str, float]]` | `{class_name: {"AP": ..., "AR": ...}}`, over every IoU threshold at the largest `max_dets`. Open Images has `"AP"` alone. |
 | `"per_group"` | `dict[str, dict[str, float]]` | LVIS frequency buckets in LVIS mode; empty otherwise. |
 | `"curves"` | `dict[str, list[float]]` | One aggregate precision-recall curve per IoU threshold (`"pr@0.50"`, `"pr@0.55"`, ...), averaged over categories at `area="all"` and the largest `max_dets`, plus the shared `"rec_thrs"` x-axis. |
 | `"params"` | `dict` | The evaluation parameters used. |

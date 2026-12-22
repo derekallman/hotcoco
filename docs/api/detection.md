@@ -43,6 +43,7 @@ examples. This page is the signatures and return shapes.
         protocol: str = "coco",
         classes: Classes | list[dict] | None = None,
         iou_thrs: list[float] | None = None,
+        rec_thrs: list[float] | None = None,
         max_dets: Iterable[int] | None = None,
         area_ranges: dict[str, tuple[float, float]] | None = None,
         use_cats: bool = True,
@@ -55,13 +56,15 @@ examples. This page is the signatures and return shapes.
     | `protocol` | `"coco"` or `"lvis"`. Open Images is not supported yet and raises `ValueError`; [`COCOeval`](cocoeval.md) evaluates it |
     | `classes` | A dataset's [`classes`](data.md#classes), or a list of category records. `None` takes them from the data; see [Classes](#classes) |
     | `iou_thrs` | IoU thresholds. Default `0.50:0.05:0.95` |
+    | `rec_thrs` | Recall thresholds AP averages precision over. Default 101 points, `0.00:0.01:1.00` |
     | `max_dets` | Detections kept per image. Default `[1, 10, 100]`, or `[300]` for LVIS |
     | `area_ranges` | Name to `(low, high)`. Default `all`, `small`, `medium`, and `large` |
     | `use_cats` | Match within each category; `False` pools them |
 
-    No IoU threshold, cap, or area range, a threshold outside 0 to 1, a
-    negative or fractional cap, an area range whose low bound is above its
-    high one, or two classes with one id raises `ValueError`.
+    No IoU threshold, recall threshold, cap, or area range, a threshold
+    outside 0 to 1, a negative or fractional cap, an area range whose low
+    bound is above its high one, or two classes with one id raises
+    `ValueError`.
 
 === "Rust"
 
@@ -199,7 +202,7 @@ updates after. Raises `RuntimeError` before the first update.
 | Attribute | Contents |
 |---|---|
 | `metrics` | `COCOeval`'s summary metrics under its names (`AP`, `AP50`, ..., `ARl`; the [LVIS set](../guide/lvis-open-images.md) for `protocol="lvis"`), `None` where nothing was computed |
-| `per_class` | Class name to `{"AP": ...}`; a class with nothing to score is left out |
+| `per_class` | Class name to `{"AP": ..., "AR": ...}`, over every IoU threshold at the largest `max_dets`; a class with nothing to score is left out |
 | `per_group` | LVIS's frequency groups; empty for COCO |
 | `curves` | `pr@<iou>`, the precision at each recall threshold, one per IoU threshold, and `rec_thrs` |
 | `params` | The configuration. In 1.6 its `iou_type` still reads `"bbox"` for a `"box"` run and `"segm"` for a `"mask"` run |

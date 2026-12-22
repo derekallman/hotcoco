@@ -64,7 +64,7 @@ fn reduce<'py, T: pyo3::PyClass, A: IntoPyObject<'py>>(
 /// `COCO.from_arrays` takes its columns: one Rust parameter per keyword
 /// would pass clippy's argument limit, and `text_signature` keeps the names
 /// visible to `help()` and `inspect.signature`. A `None` reads as not given.
-struct Keywords<'py> {
+pub(crate) struct Keywords<'py> {
     call: &'static str,
     given: Vec<(&'static str, Bound<'py, PyAny>)>,
 }
@@ -72,7 +72,7 @@ struct Keywords<'py> {
 impl<'py> Keywords<'py> {
     /// The keywords of `call`, each one of `names`. Any other is the
     /// `TypeError` Python raises for an unexpected keyword.
-    fn read(
+    pub(crate) fn read(
         call: &'static str,
         names: &[&'static str],
         kwargs: Option<&Bound<'py, PyDict>>,
@@ -92,7 +92,7 @@ impl<'py> Keywords<'py> {
         Ok(Keywords { call, given })
     }
 
-    fn get(&self, name: &str) -> Option<&Bound<'py, PyAny>> {
+    pub(crate) fn get(&self, name: &str) -> Option<&Bound<'py, PyAny>> {
         let found = self.given.iter().find(|(given, _)| *given == name);
         found.map(|(_, value)| value)
     }

@@ -255,6 +255,23 @@ pub(super) fn per_cat_ap_and_curves(
     (aps, curves)
 }
 
+/// Per-category mean recall, over every IoU threshold at area `"all"` and the
+/// cap's M slot, paired with its category id: the category's share of the AR
+/// that [`summarize_impl`] averages over categories. `-1.0` for a category
+/// with no ground truth.
+pub(super) fn per_cat_ar(eval: &AccumulatedEval) -> Vec<(u64, f64)> {
+    let a_idx = eval.params.all_area_idx();
+    let m_idx = eval.params.max_det_idx();
+    let mut scratch = Vec::with_capacity(eval.shape.t);
+    (eval.cat_ids.iter().take(eval.shape.k).enumerate())
+        .map(|(k_idx, &cat_id)| {
+            let samples =
+                (0..eval.shape.t).map(|t| eval.recall[eval.recall_idx(t, k_idx, a_idx, m_idx)]);
+            (cat_id, mean_of_valid(samples, &mut scratch))
+        })
+        .collect()
+}
+
 /// Pure computation of summary statistics from accumulated eval data.
 ///
 /// Returns one `f64` per metric in the same order as the MetricDef vec for the
