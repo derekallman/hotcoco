@@ -566,6 +566,24 @@ fn open_images_reads_the_parents_added_to_the_class_list() {
             .update_columns(&Arc::new(dataset.ground_truth()), pred)
             .unwrap();
         assert_same_report(&whole.compute().unwrap(), &want);
+        // The analyses match again, under the same tree.
+        let tide = |ev: &COCOeval| json(ev.tide_errors(0.5, 0.1).unwrap());
+        let batch = |tree: &Hierarchy| {
+            let dt = gt.load_res_anns(dets.clone()).unwrap();
+            let mut ev = COCOeval::new_oid(gt.clone(), dt, Some(tree.clone()));
+            ev.params.expand_dt = expand_dt;
+            ev.evaluate().unwrap();
+            tide(&ev)
+        };
+        let errors = json(whole.tide_errors(0.5, 0.1).unwrap());
+        assert_eq!(errors, batch(&tree));
+        assert_ne!(errors, batch(&bare));
+
+        // The class list comes back as it was given: its groups are no
+        // classes, and the added parents are still there.
+        for ev in [&given, &whole] {
+            assert_eq!(ev.classes().unwrap().as_ref(), Some(&classes));
+        }
 
         let mut looped = DetectionEval::new(params, mode, None).unwrap();
         for (batch, images) in (bare_items(&gt, &dets).chunks(9)).zip(dataset.images().chunks(9)) {
