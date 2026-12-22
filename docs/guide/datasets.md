@@ -405,7 +405,13 @@ gt.healthcheck()["errors"]
 gt.filter(labels=animals).save("animals.json")
 ```
 
-The format converters are on `COCO` only for now.
+The [format converters](#convert) are on `Dataset` too, under the same names:
+
+```python
+gt = Dataset.from_yolo("labels/val2017/", images_dir="images/val2017/")
+gt.to_cvat("annotations.xml")
+```
+
 [Data model](../api/data.md) has every type and signature, and
 [the native API](evaluation.md#the-native-api) evaluates these types.
 

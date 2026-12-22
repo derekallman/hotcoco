@@ -1123,7 +1123,7 @@ Export the dataset to YOLO label format.
     coco = COCO("instances_val2017.json")
     stats = coco.to_yolo("labels/val2017/")
     print(stats)
-    # {'images': 5000, 'annotations': 36781, 'skipped_crowd': 12, 'skipped_no_bbox': 0}
+    # {'images': 5000, 'annotations': 36335, 'skipped_crowd': 446, 'skipped_no_bbox': 0}
     ```
 
     Raises `ValueError` if any image lacks `width`/`height` — see the

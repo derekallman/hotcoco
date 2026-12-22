@@ -40,6 +40,7 @@ from hotcoco import (
 
 PYO3_SRC = WORKSPACE / "crates" / "hotcoco-pyo3" / "src"
 LIB_RS = "crates/hotcoco-pyo3/src/lib.rs"
+FORMATS_RS = "crates/hotcoco-pyo3/src/formats.rs"
 LIVE_RS = "crates/hotcoco-pyo3/src/live.rs"
 PANOPTIC_RS = "crates/hotcoco-pyo3/src/panoptic.rs"
 SEMANTIC_RS = "crates/hotcoco-pyo3/src/semantic.rs"
@@ -161,7 +162,7 @@ SITES = [
     pytest.param(
         _edit_makes_duplicate_ids, DatasetWarning, "duplicate annotation id", LIVE_RS, id="read-back-duplicate-ids"
     ),
-    pytest.param(_cvat_import, ConversionWarning, "skipped 1 unsupported", LIB_RS, id="cvat-skipped-shapes"),
+    pytest.param(_cvat_import, ConversionWarning, "skipped 1 unsupported", FORMATS_RS, id="cvat-skipped-shapes"),
     pytest.param(
         _installed_after_the_real_import("pycocotools.coco", hotcoco.init_as_pycocotools),
         DropInWarning,

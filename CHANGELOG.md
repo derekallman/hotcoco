@@ -15,6 +15,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - **Reports have AR per class.** `report.per_class["person"]` holds `AR` beside `AP`,
   from `DetectionEval.compute()` and `COCOeval.report()`. `results()` and
   `get_results()` are unchanged.
+- **`Dataset` reads and writes YOLO, Pascal VOC, CVAT, DOTA, and Open Images**, with
+  the `from_*` and `to_*` methods `COCO` has: the same data, from a `str` or a `Path`.
+  `Dataset.from_dota` takes `classes=` where `COCO.from_dota` takes `categories=`.
 
 ### Changed
 

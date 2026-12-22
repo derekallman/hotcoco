@@ -10,6 +10,7 @@ use hotcoco_core::Annotation;
 
 mod convert;
 mod data;
+mod formats;
 mod live;
 mod mask;
 mod metrics;
@@ -19,13 +20,6 @@ mod primitives;
 mod report;
 mod semantic;
 mod tracking;
-
-/// `(width, height)` for every image in `dir`, keyed by file stem, read by
-/// core from each file's header without the GIL.
-fn read_image_dims(py: Python<'_>, dir: &str) -> PyResult<HashMap<String, (u32, u32)>> {
-    py.detach(|| hotcoco_core::convert::read_image_dims(Path::new(dir)))
-        .map_err(|e| to_pyerr(e.into()))
-}
 
 /// Convert a hotcoco error to the Python exception its kind names.
 ///
@@ -941,18 +935,10 @@ impl PyCOCO {
     /// >>> coco = COCO("instances_val2017.json")
     /// >>> stats = coco.to_yolo("labels/val2017/")
     /// >>> print(stats)
-    /// {'images': 5000, 'annotations': 36781, 'skipped_crowd': 12, 'skipped_no_bbox': 0}
-    fn to_yolo(slf: &Bound<'_, Self>, output_dir: &str) -> PyResult<Py<PyAny>> {
-        let py = slf.py();
+    /// {'images': 5000, 'annotations': 36335, 'skipped_crowd': 446, 'skipped_no_bbox': 0}
+    fn to_yolo<'py>(slf: &Bound<'py, Self>, output_dir: &str) -> PyResult<Bound<'py, PyDict>> {
         let inner = Self::synced(slf)?;
-        let stats = hotcoco_core::convert::coco_to_yolo(&inner.dataset, Path::new(output_dir))
-            .map_err(|e| to_pyerr(e.into()))?;
-        let dict = PyDict::new(py);
-        dict.set_item("images", stats.images)?;
-        dict.set_item("annotations", stats.annotations)?;
-        dict.set_item("skipped_crowd", stats.skipped_crowd)?;
-        dict.set_item("skipped_no_bbox", stats.skipped_no_bbox)?;
-        Ok(dict.into_any().unbind())
+        formats::write_yolo(slf.py(), &inner.dataset, Path::new(output_dir))
     }
 
     /// Load a YOLO label directory as a COCO dataset.
@@ -995,14 +981,8 @@ impl PyCOCO {
         yolo_dir: &str,
         images_dir: Option<&str>,
     ) -> PyResult<PyCOCO> {
-        let image_dims = match images_dir {
-            Some(dir) => read_image_dims(cls.py(), dir)?,
-            None => HashMap::new(),
-        };
-
-        hotcoco_core::convert::yolo_to_coco(Path::new(yolo_dir), &image_dims)
-            .map_err(|e| to_pyerr(e.into()))
-            .and_then(|d| PyCOCO::without_image_dir(cls.py(), d))
+        let dataset = formats::read_yolo(cls.py(), Path::new(yolo_dir), images_dir.map(Path::new))?;
+        PyCOCO::without_image_dir(cls.py(), dataset)
     }
 
     /// Export the dataset to Pascal VOC annotation format.
@@ -1025,18 +1005,10 @@ impl PyCOCO {
     /// >>> coco = COCO("instances_val2017.json")
     /// >>> stats = coco.to_voc("voc_output/")
     /// >>> print(stats)
-    /// {'images': 5000, 'annotations': 36781, 'crowd_as_difficult': 12, 'skipped_no_bbox': 0}
-    fn to_voc(slf: &Bound<'_, Self>, output_dir: &str) -> PyResult<Py<PyAny>> {
-        let py = slf.py();
+    /// {'images': 5000, 'annotations': 36781, 'crowd_as_difficult': 446, 'skipped_no_bbox': 0}
+    fn to_voc<'py>(slf: &Bound<'py, Self>, output_dir: &str) -> PyResult<Bound<'py, PyDict>> {
         let inner = Self::synced(slf)?;
-        let stats = hotcoco_core::convert::coco_to_voc(&inner.dataset, Path::new(output_dir))
-            .map_err(|e| to_pyerr(e.into()))?;
-        let dict = PyDict::new(py);
-        dict.set_item("images", stats.images)?;
-        dict.set_item("annotations", stats.annotations)?;
-        dict.set_item("crowd_as_difficult", stats.crowd_as_difficult)?;
-        dict.set_item("skipped_no_bbox", stats.skipped_no_bbox)?;
-        Ok(dict.into_any().unbind())
+        formats::write_voc(slf.py(), &inner.dataset, Path::new(output_dir))
     }
 
     /// Load a Pascal VOC annotation directory as a COCO dataset.
@@ -1074,9 +1046,8 @@ impl PyCOCO {
     /// >>> coco.save("voc2012_as_coco.json")
     #[classmethod]
     fn from_voc(cls: &Bound<'_, PyType>, voc_dir: &str) -> PyResult<PyCOCO> {
-        hotcoco_core::convert::voc_to_coco(Path::new(voc_dir))
-            .map_err(|e| to_pyerr(e.into()))
-            .and_then(|d| PyCOCO::without_image_dir(cls.py(), d))
+        let dataset = formats::read_voc(cls.py(), Path::new(voc_dir))?;
+        PyCOCO::without_image_dir(cls.py(), dataset)
     }
 
     /// Export the dataset to CVAT for Images 1.1 XML format.
@@ -1101,19 +1072,10 @@ impl PyCOCO {
     /// >>> coco = COCO("instances_val2017.json")
     /// >>> stats = coco.to_cvat("annotations.xml")
     /// >>> print(stats)
-    /// {'images': 5000, 'boxes': 36781, 'polygons': 0, 'skipped_no_geometry': 0, 'skipped_degenerate': 0}
-    fn to_cvat(slf: &Bound<'_, Self>, output_path: &str) -> PyResult<Py<PyAny>> {
-        let py = slf.py();
+    /// {'images': 5000, 'boxes': 446, 'polygons': 41420, 'skipped_no_geometry': 0, 'skipped_degenerate': 0}
+    fn to_cvat<'py>(slf: &Bound<'py, Self>, output_path: &str) -> PyResult<Bound<'py, PyDict>> {
         let inner = Self::synced(slf)?;
-        let stats = hotcoco_core::convert::coco_to_cvat(&inner.dataset, Path::new(output_path))
-            .map_err(|e| to_pyerr(e.into()))?;
-        let dict = PyDict::new(py);
-        dict.set_item("images", stats.images)?;
-        dict.set_item("boxes", stats.boxes)?;
-        dict.set_item("polygons", stats.polygons)?;
-        dict.set_item("skipped_no_geometry", stats.skipped_no_geometry)?;
-        dict.set_item("skipped_degenerate", stats.skipped_degenerate)?;
-        Ok(dict.into_any().unbind())
+        formats::write_cvat(slf.py(), &inner.dataset, Path::new(output_path))
     }
 
     /// Load a CVAT for Images 1.1 XML file as a COCO dataset.
@@ -1154,18 +1116,7 @@ impl PyCOCO {
     /// >>> coco.save("cvat_as_coco.json")
     #[classmethod]
     fn from_cvat(cls: &Bound<'_, PyType>, cvat_path: &str) -> PyResult<PyCOCO> {
-        let (dataset, stats) = hotcoco_core::convert::cvat_to_coco(Path::new(cvat_path))
-            .map_err(|e| to_pyerr(e.into()))?;
-        if stats.skipped_unsupported > 0 || stats.skipped_degenerate > 0 {
-            warn::<ConversionWarning>(
-                cls.py(),
-                &format!(
-                    "CVAT import of {cvat_path} skipped {} unsupported shape(s) \
-                     and {} degenerate polygon(s)",
-                    stats.skipped_unsupported, stats.skipped_degenerate
-                ),
-            )?;
-        }
+        let dataset = formats::read_cvat(cls.py(), Path::new(cvat_path))?;
         PyCOCO::without_image_dir(cls.py(), dataset)
     }
 
@@ -1194,16 +1145,9 @@ impl PyCOCO {
     /// >>> stats = coco.to_dota("labelTxt/")
     /// >>> print(stats)
     /// {'images': 458, 'annotations': 18211, 'skipped_no_obb': 0}
-    fn to_dota(slf: &Bound<'_, Self>, output_dir: &str) -> PyResult<Py<PyAny>> {
-        let py = slf.py();
+    fn to_dota<'py>(slf: &Bound<'py, Self>, output_dir: &str) -> PyResult<Bound<'py, PyDict>> {
         let inner = Self::synced(slf)?;
-        let stats = hotcoco_core::convert::coco_to_dota(&inner.dataset, Path::new(output_dir))
-            .map_err(|e| to_pyerr(e.into()))?;
-        let dict = PyDict::new(py);
-        dict.set_item("images", stats.images)?;
-        dict.set_item("annotations", stats.annotations)?;
-        dict.set_item("skipped_no_obb", stats.skipped_no_obb)?;
-        Ok(dict.into_any().unbind())
+        formats::write_dota(slf.py(), &inner.dataset, Path::new(output_dir))
     }
 
     /// Load a DOTA label directory as a COCO dataset with oriented boxes.
@@ -1223,9 +1167,9 @@ impl PyCOCO {
     ///     each image's file header; box coordinates are unaffected.
     /// categories : list of str, optional
     ///     Category names in the order they should be numbered. Without this,
-    ///     categories are discovered from the label files and sorted, which means
-    ///     two splits of the same dataset can disagree on IDs if one split is
-    ///     missing a class.
+    ///     categories are numbered in the order the label files first use them,
+    ///     read in name order, so two splits of the same dataset can disagree on
+    ///     IDs.
     ///
     /// Returns
     /// -------
@@ -1244,14 +1188,13 @@ impl PyCOCO {
         images_dir: Option<&str>,
         categories: Option<Vec<String>>,
     ) -> PyResult<PyCOCO> {
-        let image_dims = match images_dir {
-            Some(dir) => read_image_dims(cls.py(), dir)?,
-            None => HashMap::new(),
-        };
-
-        hotcoco_core::convert::dota_to_coco(Path::new(label_dir), categories, &image_dims)
-            .map_err(|e| to_pyerr(e.into()))
-            .and_then(|d| PyCOCO::without_image_dir(cls.py(), d))
+        let dataset = formats::read_dota(
+            cls.py(),
+            Path::new(label_dir),
+            images_dir.map(Path::new),
+            categories,
+        )?;
+        PyCOCO::without_image_dir(cls.py(), dataset)
     }
 
     /// Export the dataset to Open Images challenge CSV format.
@@ -1285,17 +1228,9 @@ impl PyCOCO {
     /// --------
     /// >>> coco = COCO("instances_val2017.json")
     /// >>> stats = coco.to_oid("boxes.csv")
-    fn to_oid(slf: &Bound<'_, Self>, output_csv: &str) -> PyResult<Py<PyAny>> {
-        let py = slf.py();
+    fn to_oid<'py>(slf: &Bound<'py, Self>, output_csv: &str) -> PyResult<Bound<'py, PyDict>> {
         let inner = Self::synced(slf)?;
-        let stats = hotcoco_core::convert::coco_to_oid(&inner.dataset, Path::new(output_csv))
-            .map_err(|e| to_pyerr(e.into()))?;
-        let dict = PyDict::new(py);
-        dict.set_item("images", stats.images)?;
-        dict.set_item("annotations", stats.annotations)?;
-        dict.set_item("group_of", stats.group_of)?;
-        dict.set_item("skipped_no_bbox", stats.skipped_no_bbox)?;
-        Ok(dict.into_any().unbind())
+        formats::write_oid(slf.py(), &inner.dataset, Path::new(output_csv))
     }
 
     /// Load an Open Images annotation CSV as a COCO dataset.
@@ -1348,18 +1283,13 @@ impl PyCOCO {
         class_descriptions: Option<&str>,
         images_dir: Option<&str>,
     ) -> PyResult<PyCOCO> {
-        let image_dims = match images_dir {
-            Some(dir) => read_image_dims(cls.py(), dir)?,
-            None => HashMap::new(),
-        };
-
-        hotcoco_core::convert::oid_to_coco(
+        let dataset = formats::read_oid(
+            cls.py(),
             Path::new(csv_path),
             class_descriptions.map(Path::new),
-            &image_dims,
-        )
-        .map_err(|e| to_pyerr(e.into()))
-        .and_then(|d| PyCOCO::without_image_dir(cls.py(), d))
+            images_dir.map(Path::new),
+        )?;
+        PyCOCO::without_image_dir(cls.py(), dataset)
     }
 
     /// Load Open Images detections as a result ``COCO``, aligned to this dataset.
