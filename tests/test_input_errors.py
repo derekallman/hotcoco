@@ -1208,9 +1208,24 @@ def test_a_converter_names_the_file_it_could_not_read(tmp_path):
     """The message was the bare OS error, and a file that is not CVAT XML —
     a COCO JSON, an empty file — imported as an empty dataset."""
     nope = tmp_path / "nope"
-    for read in (COCO.from_voc, COCO.from_cvat, COCO.from_dota, COCO.from_oid):
+    from_oid = (COCO.from_oid, Dataset.from_oid, Predictions.from_oid)
+    for read in (COCO.from_voc, COCO.from_cvat, COCO.from_dota, *from_oid):
         with pytest.raises(FileNotFoundError, match="nope"):
             read(str(nope))
+    for read in from_oid:
+        with pytest.raises(FileNotFoundError, match="no-images"):
+            (tmp_path / "one.csv").write_text("ImageID,LabelName,XMin,XMax,YMin,YMax\nx,/m/1,0,1,0,1\n")
+            read(str(tmp_path / "one.csv"), images_dir=str(tmp_path / "no-images"))
+        header = "ImageID,LabelName,XMin,XMax,YMin,YMax\n"
+        for content, message in {
+            "": "bad.csv.*empty",
+            "ImageID,LabelName,XMin,XMax,YMin\n": "bad.csv.*`ymax`",
+            header + "x,/m/1,0,1,0,1\ny,/m/1,0,1\n": "bad.csv: line 3: expected at least 6",
+            header + "x,/m/1,0,wide,0,1\n": "bad.csv: line 2: invalid XMax: wide",
+        }.items():
+            (tmp_path / "bad.csv").write_text(content)
+            with pytest.raises(ValueError, match=message):
+                read(str(tmp_path / "bad.csv"))
     not_cvat = tmp_path / "x.xml"
     for content in ("", "hello", '{"images": []}'):
         not_cvat.write_text(content)

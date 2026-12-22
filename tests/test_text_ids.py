@@ -448,7 +448,7 @@ def test_a_health_check_names_what_it_found_by_its_string():
     assert not HASHED.search(json.dumps(found))
 
 
-@pytest.mark.parametrize("to", ["yolo", "voc", "cvat", "dota", "oid"])
+@pytest.mark.parametrize("to", ["yolo", "voc", "cvat", "dota"])
 def test_a_format_whose_ids_are_numbers_gets_the_dataset_s_order(tmp_path, to):
     """The classes of a YOLO file are numbered in the order of the class list, and not
     by the numbers hotcoco keeps for their strings."""
@@ -462,7 +462,7 @@ def test_a_format_whose_ids_are_numbers_gets_the_dataset_s_order(tmp_path, to):
     for name, data in (("text", renamed(gt)), ("numbers", gt)):
         target = tmp_path / name
         target.mkdir()
-        target = target / "out.file" if to in ("cvat", "oid") else target
+        target = target / "out.file" if to == "cvat" else target
         counts = getattr(Dataset.from_dict(data), f"to_{to}")(target)
         files = [target] if target.is_file() else sorted(p for p in target.rglob("*") if p.is_file())
         written[name] = counts, {p.name: p.read_text() for p in files}
@@ -479,6 +479,14 @@ def refused(call, kind, match):
         call()
     assert raised.type is kind
     assert not HASHED.search(str(raised.value)), raised.value
+
+
+def test_an_open_images_file_that_cannot_be_written_names_the_string(tmp_path):
+    box = {"id": 1, "image_id": "one", "category_id": "cat", "bbox": [0, 0, 5, 5]}
+    data = {"images": [{"id": "one"}], "categories": [{"id": "dog", "name": "a dog"}], "annotations": [box]}
+    refused(lambda: Dataset.from_dict(data).to_oid(tmp_path / "out.csv"), ValueError, r'\(id "one"\).*width/height')
+    data["images"][0].update(width=9, height=9)
+    refused(lambda: Dataset.from_dict(data).to_oid(tmp_path / "out.csv"), ValueError, 'category id "cat"')
 
 
 def test_ids_of_two_kinds_do_not_go_together():

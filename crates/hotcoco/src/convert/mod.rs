@@ -47,6 +47,11 @@
 //! vocabulary: `images` and `annotations` count what was written, `skipped_*`
 //! fields count records the format cannot express. Every field is documented
 //! on its struct.
+//!
+//! Open Images is the format with ids of its own, and they are text. The
+//! records here hold numbers, so [`oid_to_dataset`], [`oid_to_predictions`],
+//! and [`dataset_to_oid`] read and write the [`data`](crate::data) types
+//! instead, which keep a text id as it is.
 
 mod cvat;
 mod dota;
@@ -56,7 +61,10 @@ mod yolo;
 
 pub use cvat::{CvatImportStats, CvatStats, coco_to_cvat, cvat_to_coco};
 pub use dota::{DotaStats, coco_to_dota, dota_to_coco};
-pub use oid::{OidStats, coco_to_oid, oid_results_to_anns, oid_to_coco, read_class_descriptions};
+pub use oid::{
+    OidStats, coco_to_oid, dataset_to_oid, oid_results_to_anns, oid_to_coco, oid_to_dataset,
+    oid_to_predictions, read_class_descriptions,
+};
 pub use voc::{VocStats, coco_to_voc, voc_to_coco};
 pub use yolo::{YoloStats, coco_to_yolo, yolo_to_coco};
 

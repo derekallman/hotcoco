@@ -6,7 +6,7 @@
 use std::collections::{HashMap, HashSet};
 
 use hotcoco::convert::{oid_results_to_anns, oid_to_coco};
-use hotcoco::data::Classes;
+use hotcoco::data::{Classes, IdNames};
 use hotcoco::error::Error;
 use hotcoco::types::{Annotation, Category, Dataset, Image, Segmentation};
 use hotcoco::{COCO, COCOeval, Hierarchy};
@@ -387,6 +387,14 @@ fn a_hierarchy_file_that_names_no_class_is_refused() {
         other => panic!("{other:?}"),
     }
     assert!(classes.with_oid_hierarchy("[1]", &HashMap::new()).is_err());
+    // A label finds a class by the text of its id, and a number is no text.
+    let same_number = vec![cat(IdNames::id_of("/m/cup"), "Cup")];
+    let numbered = Classes::from_categories(same_number).unwrap();
+    assert!(
+        numbered
+            .with_oid_hierarchy(TEA_TREE, &HashMap::new())
+            .is_err()
+    );
 }
 
 /// For classes with a supercategory and no added parent, both ways to read

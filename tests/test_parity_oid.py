@@ -30,8 +30,10 @@ check `reference` in the fixture file before assuming.
 
 from __future__ import annotations
 
+import csv
 import json
 
+import numpy as np
 import pytest
 from gen_oid_fixtures import MIN_DISCRIMINATING
 from helpers import FIXTURES_DIR, suppress_output
@@ -176,3 +178,70 @@ def test_a_box_expands_to_the_classes_tf_expands_it_to(case, known, tmp_path):
         records = [{"id": id, "name": name} for name, id in label_to_id.items()]
         classes = Dataset.from_dict({"categories": records}).classes.with_oid_hierarchy(path)
         assert sorted(classes[ids[label]].ancestors) == sorted(above), label
+
+
+def write_csv(path, header, rows):
+    with path.open("w", newline="") as file:
+        csv.writer(file, lineterminator="\n").writerows([header, *rows])
+
+
+@pytest.mark.parametrize("sized", [False, True], ids=["fractions", "pixels"])
+@pytest.mark.parametrize("expand_dt", [False, True])
+def test_the_csv_files_score_the_same_read_apart(tmp_path, sized, expand_dt):
+    """``Predictions.from_oid`` never sees the ground truth, and ``load_res_oid`` reads its
+    ids there: both give one run, also when the tree is found by label alone."""
+    rng = np.random.default_rng(3)
+    images = {f"{i:016x}": (int(rng.integers(30, 90)), int(rng.integers(30, 90))) for i in range(12)}
+    names = {"/m/dog": "Dog", "/m/cat": "Cat, still", "/m/tea": "Tea", "/m/pet": "Pet"}
+    animal = {"LabelName": "/m/pet", "Subcategory": [{"LabelName": "/m/dog"}, {"LabelName": "/m/cat"}]}
+    tree = {"LabelName": "/m/0", "Subcategory": [animal, {"LabelName": "/m/tea"}]}
+    corners = ["XMin", "XMax", "YMin", "YMax"]
+    gt_rows, dt_rows = [], []
+    for _ in range(90):
+        image, label = rng.choice(list(images)), rng.choice(list(names))
+        x, y = rng.uniform(0, 0.6, 2)
+        w, h = rng.uniform(0.1, 0.4, 2)
+        gt_rows.append([image, label, x, x + w, y, y + h, int(rng.random() < 0.2)])
+        if rng.random() < 0.8:
+            x, y = [x, y] + rng.normal(0, 0.03, 2)
+            label = label if rng.random() < 0.8 else rng.choice(list(names))
+            # A repeated score is a tie, which the order of the rows breaks.
+            dt_rows.append([y + h, round(rng.random(), 1), label, x, x + w, y, image])
+    paths = {name: tmp_path / f"{name}.csv" for name in ("gt", "dt", "names")}
+    write_csv(paths["gt"], ["ImageID", "LabelName", *corners, "IsGroupOf"], gt_rows)
+    write_csv(paths["dt"], ["YMax", "Score", "LabelName", "XMin", "XMax", "YMin", "ImageID"], dt_rows)
+    write_csv(paths["names"], ["LabelName", "DisplayName"], names.items())
+    (tmp_path / "tree.json").write_text(json.dumps(tree))
+    folder = None
+    if sized:
+        pillow = pytest.importorskip("PIL.Image")
+        folder = tmp_path / "images"
+        folder.mkdir()
+        for image, size in images.items():
+            pillow.new("RGB", size).save(folder / f"{image}.jpg")
+
+    coco = COCO.from_oid(str(paths["gt"]), str(paths["names"]), images_dir=folder and str(folder))
+    to_id = {
+        label: cat["id"] for label, name in names.items() for cat in coco.dataset["categories"] if cat["name"] == name
+    }
+    ev = COCOeval(
+        coco,
+        coco.load_res_oid(str(paths["dt"]), str(paths["names"])),
+        "bbox",
+        oid_style=True,
+        hierarchy=Hierarchy.from_dict(tree, label_to_id=to_id),
+    )
+    ev.params.expand_dt = expand_dt
+    with suppress_output():
+        ev.run()
+
+    gt = Dataset.from_oid(paths["gt"], paths["names"], images_dir=folder)
+    pred = Predictions.from_oid(paths["dt"], images_dir=folder)
+    classes = gt.classes.with_oid_hierarchy(tmp_path / "tree.json")
+    native = detection.DetectionEval("box", protocol="openimages", classes=classes, expand_dt=expand_dt)
+    native.update(gt, pred)
+    report = native.compute()
+    want = ev.results(per_class=True)
+    assert 0.1 < want["metrics"]["AP"] < 0.9
+    assert report.metrics["AP"] == want["metrics"]["AP"]
+    assert {name: values["AP"] for name, values in report.per_class.items()} == want["per_class"]

@@ -10,7 +10,7 @@ use std::path::Path;
 
 use hotcoco_core::Error;
 use hotcoco_core::convert::{self, ConvertError};
-use hotcoco_core::data::Classes;
+use hotcoco_core::data::{self, Classes};
 use hotcoco_core::types::Dataset;
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
@@ -110,6 +110,26 @@ pub(crate) fn read_oid(
         .map_err(convert_err)
 }
 
+/// As [`read_oid`], under the ids the file has.
+pub(crate) fn read_oid_dataset(
+    py: Python<'_>,
+    csv: &Path,
+    class_descriptions: Option<&Path>,
+    images_dir: Option<&Path>,
+) -> PyResult<data::Dataset> {
+    py.detach(|| convert::oid_to_dataset(csv, class_descriptions, &image_dims(images_dir)?))
+        .map_err(to_pyerr)
+}
+
+pub(crate) fn read_oid_predictions(
+    py: Python<'_>,
+    csv: &Path,
+    images_dir: Option<&Path>,
+) -> PyResult<data::Predictions> {
+    py.detach(|| convert::oid_to_predictions(csv, &image_dims(images_dir)?))
+        .map_err(to_pyerr)
+}
+
 pub(crate) fn write_yolo<'py>(
     py: Python<'py>,
     dataset: &Dataset,
@@ -194,6 +214,22 @@ pub(crate) fn write_oid<'py>(
     let stats = py
         .detach(|| convert::coco_to_oid(dataset, csv))
         .map_err(convert_err)?;
+    oid_counts(py, &stats)
+}
+
+/// As [`write_oid`], with the ids that are text as they are.
+pub(crate) fn write_oid_dataset<'py>(
+    py: Python<'py>,
+    dataset: &data::Dataset,
+    csv: &Path,
+) -> PyResult<Bound<'py, PyDict>> {
+    let stats = py
+        .detach(|| convert::dataset_to_oid(dataset, csv))
+        .map_err(to_pyerr)?;
+    oid_counts(py, &stats)
+}
+
+fn oid_counts<'py>(py: Python<'py>, stats: &convert::OidStats) -> PyResult<Bound<'py, PyDict>> {
     counts(
         py,
         &[

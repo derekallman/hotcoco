@@ -37,6 +37,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   `PanopticEval`. An id comes back as it was passed; a column of strings is an `object`
   array. `1` and `"1"` are two ids, and mixing them raises `ValueError`. `COCO` takes
   numbers only, as before. In Rust, `data::IdNames`.
+- **`Predictions.from_oid` loads an Open Images detection CSV** without the ground truth.
+  It and `Dataset.from_oid` keep the file's ids, such as the label `"/m/0cmf2"`; `to_oid`
+  writes them back, and `Classes.with_oid_hierarchy` finds a class by them. In Rust,
+  `convert::{oid_to_dataset, oid_to_predictions, dataset_to_oid}`.
 
 ### Changed
 

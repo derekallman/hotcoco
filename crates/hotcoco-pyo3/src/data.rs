@@ -881,10 +881,10 @@ impl PyClasses {
     /// such as ``bbox_labels_600_hierarchy.json``. The Open Images protocol
     /// counts a box for every class above its own.
     ///
-    /// The file names a class by its MID, such as ``/m/0jbk``.
-    /// ``class_descriptions`` is the path of
-    /// ``class-descriptions-boxable.csv``, for a list with display names: the
-    /// file ``Dataset.from_oid`` was given. A class listed under several
+    /// The file names a class by its MID, such as ``/m/0jbk``, which is the
+    /// label ``Dataset.from_oid`` gives it. For classes with other labels and
+    /// display names, ``class_descriptions`` is the path of
+    /// ``class-descriptions-boxable.csv``. A class listed under several
     /// parents has all of them. The outermost node, "Entity" in the files Open
     /// Images ships, is a parent only when the list has a class of its name.
     ///
@@ -1479,6 +1479,25 @@ object_methods!(PyPredictions, "Predictions", {
         Self::loaded(py, inner)
     }
 
+    /// Load an Open Images detection CSV: ``ImageID``, ``LabelName``,
+    /// ``Score``, ``XMin``, ``XMax``, ``YMin``, and ``YMax`` columns, in any
+    /// order.
+    ///
+    /// The ids are the file's, as ``Dataset.from_oid`` reads them: an image
+    /// id is an ``ImageID``, and a label is a ``LabelName`` such as
+    /// ``"/m/0cmf2"``. ``scores`` is ``None`` when there is no ``Score``
+    /// column.
+    ///
+    /// Open Images boxes are fractions of the image. Give ``images_dir`` when
+    /// ``Dataset.from_oid`` had it, and only then: it turns them into pixels.
+    ///
+    /// Raises ``ValueError`` for a row that cannot be read.
+    #[staticmethod]
+    #[pyo3(signature = (csv_path, images_dir=None))]
+    fn from_oid(py: Python<'_>, csv_path: PathBuf, images_dir: Option<PathBuf>) -> PyResult<Self> {
+        formats::read_oid_predictions(py, &csv_path, images_dir.as_deref()).map(Self::of)
+    }
+
     /// Write the predictions to ``path`` as a COCO results file: the
     /// records ``to_records()`` gives. A column the predictions do not have
     /// is not written.
@@ -1902,9 +1921,11 @@ impl PyDataset {
     /// Load an Open Images annotation CSV, in the V6 layout or the
     /// challenge's.
     ///
-    /// ``class_descriptions`` is the path of
-    /// ``class-descriptions-boxable.csv``, which turns a label such as
-    /// ``/m/0cmf2`` into a name such as ``Beer``.
+    /// The ids are the file's: an image's id is its ``ImageID``, and a label
+    /// is a ``LabelName`` such as ``"/m/0cmf2"``. ``Predictions.from_oid``
+    /// reads the same ids. ``class_descriptions`` is the path of
+    /// ``class-descriptions-boxable.csv``, which gives that class its name,
+    /// ``Beer``.
     ///
     /// Open Images boxes are fractions of the image. ``images_dir`` turns them
     /// into pixels. Without it they stay between 0 and 1, on an image of 1 by
@@ -1920,7 +1941,7 @@ impl PyDataset {
         images_dir: Option<PathBuf>,
     ) -> PyResult<Self> {
         let (names, images) = (class_descriptions.as_deref(), images_dir.as_deref());
-        Self::converted(py, formats::read_oid(py, &csv_path, names, images)?)
+        Self::loaded(py, formats::read_oid_dataset(py, &csv_path, names, images)?)
     }
 
     /// The dataset as a new COCO-shaped dict: the records it holds, key for
@@ -1980,15 +2001,18 @@ impl PyDataset {
         formats::write_dota(py, &self.records(py), &output_dir)
     }
 
-    /// Write an Open Images CSV in the challenge's layout. The label column
-    /// has the class names.
+    /// Write an Open Images CSV in the challenge's layout.
+    ///
+    /// The image column has the ids that are strings, or the stems of the
+    /// file names. The label column has the labels that are strings, or the
+    /// class names.
     ///
     /// Returns the counts: ``images``, ``annotations``, ``group_of``, and
     /// ``skipped_no_bbox``.
     ///
     /// Raises ``ValueError`` for an image of unknown size.
     fn to_oid<'py>(&self, py: Python<'py>, output_csv: PathBuf) -> PyResult<Bound<'py, PyDict>> {
-        formats::write_oid(py, &self.records(py), &output_csv)
+        formats::write_oid_dataset(py, &self.inner, &output_csv)
     }
 
     /// Whether ``other`` is the same dataset: the same images, classes,

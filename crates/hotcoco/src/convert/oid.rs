@@ -22,7 +22,10 @@ use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::path::Path;
 
+use crate::error;
+use crate::id_names::IdNames;
 use crate::types::{Annotation, Category, Dataset, Image};
+use crate::{BoxFormat, data};
 
 use super::{ConvertError, anns_by_image, file_stem, line_err, parse_err};
 
@@ -152,6 +155,18 @@ struct Row {
     ymax: f64,
     is_group_of: bool,
     score: Option<f64>,
+}
+
+impl Row {
+    /// The box as `[x, y, width, height]`, scaled by `(sx, sy)`.
+    fn xywh(&self, (sx, sy): (f64, f64)) -> [f64; 4] {
+        [
+            self.xmin * sx,
+            self.ymin * sy,
+            (self.xmax - self.xmin) * sx,
+            (self.ymax - self.ymin) * sy,
+        ]
+    }
 }
 
 /// Parse every data row of an Open Images CSV.
@@ -286,48 +301,139 @@ pub fn oid_to_coco(
     image_dims: &HashMap<String, (u32, u32)>,
 ) -> Result<Dataset, ConvertError> {
     let rows = read_rows(csv_path)?;
-    let names = match class_descriptions {
-        Some(p) => read_class_descriptions(p)?,
-        None => HashMap::new(),
-    };
+    let descriptions = read_descriptions(class_descriptions)?;
+    // Numbered in the order of the texts rather than in file order, so two
+    // splits of the same data agree.
+    Ok(records(
+        &rows,
+        &descriptions,
+        image_dims,
+        &numbered(image_texts(&rows)),
+        &numbered(label_texts(&rows)),
+    ))
+}
 
-    // Deterministic IDs: sort the distinct image IDs and labels rather than
-    // numbering them in file order, so two splits of the same data agree.
-    let mut image_ids: Vec<&str> = rows
-        .iter()
-        .map(|r| r.image_id.as_str())
-        .collect::<HashSet<_>>()
-        .into_iter()
-        .collect();
-    image_ids.sort_unstable();
+/// Reads an Open Images annotation CSV as a dataset whose ids are the file's
+/// own: an image's id is its `ImageID`, and a class's is its `LabelName`.
+///
+/// [`oid_to_predictions`] gives a detection CSV the same ids, so the two go
+/// together without a lookup. `class_descriptions` names the classes, which
+/// are otherwise named by their labels; `image_dims` is as in
+/// [`oid_to_coco`]. Images and classes are in the order of their ids, and
+/// annotations are numbered from 1 in file order.
+///
+/// # Errors
+///
+/// [`Error::Convert`](crate::Error::Convert) for a file or a row that cannot
+/// be read.
+pub fn oid_to_dataset(
+    csv_path: &Path,
+    class_descriptions: Option<&Path>,
+    image_dims: &HashMap<String, (u32, u32)>,
+) -> error::Result<data::Dataset> {
+    let rows = read_rows(csv_path)?;
+    let descriptions = read_descriptions(class_descriptions)?;
+    let mut names = IdNames::new();
+    let images = named(&mut names, image_texts(&rows))?;
+    let labels = named(&mut names, label_texts(&rows))?;
+    let records = records(&rows, &descriptions, image_dims, &images, &labels);
+    let given = vec![data::ImageKeys::default(); records.images.len()];
+    data::Dataset::from_named_records(records, &given, names)
+}
 
-    let mut labels: Vec<&str> = rows
-        .iter()
-        .map(|r| r.label.as_str())
-        .collect::<HashSet<_>>()
-        .into_iter()
-        .collect();
-    labels.sort_unstable();
+/// Reads an Open Images detection CSV as predictions whose ids are the file's
+/// own, as [`oid_to_dataset`] reads the ground truth. Neither needs the other.
+///
+/// The scores are the `Score` column; a file without one gives predictions
+/// without scores. Give `image_dims` when the ground truth had them: a box
+/// here is in pixels exactly when its image's size is known.
+///
+/// # Errors
+///
+/// [`Error::Convert`](crate::Error::Convert) for a file or a row that cannot
+/// be read, and [`Error::InvalidInput`](crate::Error::InvalidInput) for a NaN
+/// score.
+pub fn oid_to_predictions(
+    csv_path: &Path,
+    image_dims: &HashMap<String, (u32, u32)>,
+) -> error::Result<data::Predictions> {
+    let rows = read_rows(csv_path)?;
+    let mut names = IdNames::new();
+    let mut scales: HashMap<u64, (f64, f64)> = HashMap::new();
+    let mut labels = Vec::with_capacity(rows.len());
+    let mut image_ids = Vec::with_capacity(rows.len());
+    let mut boxes = Vec::with_capacity(rows.len());
+    for row in &rows {
+        let image_id = names.add(&row.image_id)?;
+        let scale = *scales.entry(image_id).or_insert_with(|| {
+            let (sx, sy, ..) = image_scale(image_dims, &row.image_id);
+            (sx, sy)
+        });
+        labels.push(names.add(&row.label)?);
+        image_ids.push(image_id);
+        boxes.push(row.xywh(scale));
+    }
+    let mut columns = data::ObjectColumns::new(labels)
+        .id_names(names)
+        .image_ids(image_ids)
+        .boxes(boxes, BoxFormat::Xywh);
+    // One header, so a score on every row or on none.
+    if let Some(scores) = rows.iter().map(|row| row.score).collect() {
+        columns = columns.scores(scores);
+    }
+    data::Predictions::from_columns(columns)
+}
 
-    let img_index: HashMap<&str, u64> = image_ids
-        .iter()
-        .enumerate()
-        .map(|(i, id)| (*id, (i + 1) as u64))
-        .collect();
-    let cat_index: HashMap<&str, u64> = labels
-        .iter()
-        .enumerate()
-        .map(|(i, l)| (*l, (i + 1) as u64))
-        .collect();
+/// Each of `texts` with its id, which `names` keeps.
+fn named<'a>(names: &mut IdNames, texts: Vec<&'a str>) -> error::Result<Vec<(&'a str, u64)>> {
+    let id = |text| Ok((text, names.add(text)?));
+    texts.into_iter().map(id).collect()
+}
+
+/// The distinct texts, sorted.
+fn distinct<'a>(texts: impl Iterator<Item = &'a str>) -> Vec<&'a str> {
+    let mut texts: Vec<&str> = texts.collect::<HashSet<_>>().into_iter().collect();
+    texts.sort_unstable();
+    texts
+}
+
+/// Each of `texts` with its number, from 1.
+fn numbered(texts: Vec<&str>) -> Vec<(&str, u64)> {
+    texts.into_iter().zip(1..).collect()
+}
+
+fn image_texts(rows: &[Row]) -> Vec<&str> {
+    distinct(rows.iter().map(|row| row.image_id.as_str()))
+}
+
+fn label_texts(rows: &[Row]) -> Vec<&str> {
+    distinct(rows.iter().map(|row| row.label.as_str()))
+}
+
+fn read_descriptions(path: Option<&Path>) -> Result<HashMap<String, String>, ConvertError> {
+    path.map_or_else(|| Ok(HashMap::new()), read_class_descriptions)
+}
+
+/// The rows as COCO records. `images` and `labels` give every `ImageID` and
+/// `LabelName` its id, in the order the images and categories are to have.
+fn records(
+    rows: &[Row],
+    descriptions: &HashMap<String, String>,
+    image_dims: &HashMap<String, (u32, u32)>,
+    images: &[(&str, u64)],
+    labels: &[(&str, u64)],
+) -> Dataset {
+    let img_index: HashMap<&str, u64> = images.iter().copied().collect();
+    let cat_index: HashMap<&str, u64> = labels.iter().copied().collect();
 
     let categories: Vec<Category> = labels
         .iter()
-        .map(|label| Category {
-            id: cat_index[label],
-            name: names
-                .get(*label)
+        .map(|&(label, id)| Category {
+            id,
+            name: descriptions
+                .get(label)
                 .cloned()
-                .unwrap_or_else(|| (*label).into()),
+                .unwrap_or_else(|| label.into()),
             ..Default::default()
         })
         .collect();
@@ -335,18 +441,17 @@ pub fn oid_to_coco(
     // Resolved once per unique image here, and reused below for every
     // annotation on that image — `image_scale`'s miss path allocates a
     // `format!`-ed extension string per call, so it must not run per row.
-    let mut scale_by_img: HashMap<u64, (f64, f64)> = HashMap::with_capacity(image_ids.len());
-    let images: Vec<Image> = image_ids
+    let mut scale_by_img: HashMap<u64, (f64, f64)> = HashMap::with_capacity(images.len());
+    let images: Vec<Image> = images
         .iter()
-        .map(|id| {
-            let (sx, sy, w, h) = image_scale(image_dims, id);
-            let img_id = img_index[id];
-            scale_by_img.insert(img_id, (sx, sy));
+        .map(|&(name, id)| {
+            let (sx, sy, w, h) = image_scale(image_dims, name);
+            scale_by_img.insert(id, (sx, sy));
             Image {
-                id: img_id,
+                id,
                 // The CSV records only the image ID; per the module policy the
                 // ID becomes `file_name` verbatim, with no invented extension.
-                file_name: (*id).to_string(),
+                file_name: name.to_string(),
                 width: w,
                 height: h,
                 ..Default::default()
@@ -354,33 +459,31 @@ pub fn oid_to_coco(
         })
         .collect();
 
-    let mut annotations = Vec::with_capacity(rows.len());
-    for (i, row) in rows.iter().enumerate() {
-        let image_id = img_index[row.image_id.as_str()];
-        let (sx, sy) = scale_by_img[&image_id];
-        let x = row.xmin * sx;
-        let y = row.ymin * sy;
-        let w = (row.xmax - row.xmin) * sx;
-        let h = (row.ymax - row.ymin) * sy;
+    let annotations = rows
+        .iter()
+        .zip(1..)
+        .map(|(row, id)| {
+            let image_id = img_index[row.image_id.as_str()];
+            let bbox = row.xywh(scale_by_img[&image_id]);
+            Annotation {
+                id,
+                image_id,
+                category_id: cat_index[row.label.as_str()],
+                bbox: Some(bbox),
+                area: Some(bbox[2] * bbox[3]),
+                score: row.score,
+                is_group_of: Some(row.is_group_of),
+                ..Default::default()
+            }
+        })
+        .collect();
 
-        annotations.push(Annotation {
-            id: (i + 1) as u64,
-            image_id,
-            category_id: cat_index[row.label.as_str()],
-            bbox: Some([x, y, w, h]),
-            area: Some(w * h),
-            score: row.score,
-            is_group_of: Some(row.is_group_of),
-            ..Default::default()
-        });
-    }
-
-    Ok(Dataset {
+    Dataset {
         images,
         annotations,
         categories,
         ..Default::default()
-    })
+    }
 }
 
 /// Parse an Open Images detection CSV against an existing ground-truth dataset.
@@ -400,10 +503,7 @@ pub fn oid_results_to_anns(
     class_descriptions: Option<&Path>,
 ) -> Result<Vec<Annotation>, ConvertError> {
     let rows = read_rows(csv_path)?;
-    let names = match class_descriptions {
-        Some(p) => read_class_descriptions(p)?,
-        None => HashMap::new(),
-    };
+    let names = read_descriptions(class_descriptions)?;
 
     let img_index: HashMap<&str, &Image> = gt
         .images
@@ -436,17 +536,14 @@ pub fn oid_results_to_anns(
         } else {
             (f64::from(img.width), f64::from(img.height))
         };
-        let x = row.xmin * sx;
-        let y = row.ymin * sy;
-        let w = (row.xmax - row.xmin) * sx;
-        let h = (row.ymax - row.ymin) * sy;
+        let bbox = row.xywh((sx, sy));
 
         annotations.push(Annotation {
             id: (i + 1) as u64,
             image_id: img.id,
             category_id,
-            bbox: Some([x, y, w, h]),
-            area: Some(w * h),
+            bbox: Some(bbox),
+            area: Some(bbox[2] * bbox[3]),
             score: Some(row.score.unwrap_or(1.0)),
             ..Default::default()
         });
@@ -474,7 +571,33 @@ pub fn oid_results_to_anns(
 /// [`ConvertError::UnknownCategory`] if an annotation references a category id
 /// that is not in the dataset.
 pub fn coco_to_oid(dataset: &Dataset, output_csv: &Path) -> Result<OidStats, ConvertError> {
-    super::check_unique_stems(dataset)?;
+    write_rows(dataset, &IdNames::new(), output_csv)
+}
+
+/// Writes a dataset as an Open Images challenge-format annotation CSV, as
+/// [`coco_to_oid`] writes records, with the ids that are text as they are: a
+/// text image id is the `ImageID`, and a text label is the `LabelName`. So
+/// what [`oid_to_dataset`] read is written back under the ids it had.
+///
+/// # Errors
+///
+/// Those of [`coco_to_oid`]; text image ids need no distinct file names.
+pub fn dataset_to_oid(dataset: &data::Dataset, output_csv: &Path) -> error::Result<OidStats> {
+    let names = dataset.id_names();
+    write_rows(&dataset.to_records(), names, output_csv).map_err(|e| names.tell_error(e.into()))
+}
+
+/// Writes `dataset`, whose text ids `names` has.
+fn write_rows(
+    dataset: &Dataset,
+    names: &IdNames,
+    output_csv: &Path,
+) -> Result<OidStats, ConvertError> {
+    // One kind of id for all images, so either all of them are written by
+    // their text or none is.
+    if !dataset.images.iter().any(|i| names.text(i.id).is_some()) {
+        super::check_unique_stems(dataset)?;
+    }
     if let Some(parent) = output_csv.parent() {
         if !parent.as_os_str().is_empty() {
             fs::create_dir_all(parent).map_err(super::io_at(parent))?;
@@ -508,7 +631,8 @@ pub fn coco_to_oid(dataset: &Dataset, output_csv: &Path) -> Result<OidStats, Con
             )));
         }
         let (w, h) = (f64::from(img.width), f64::from(img.height));
-        let stem = csv_field(file_stem(&img.file_name));
+        let image_id = names.text(img.id);
+        let stem = csv_field(image_id.unwrap_or_else(|| file_stem(&img.file_name)));
         let mut wrote = false;
 
         for ann in anns {
@@ -516,12 +640,13 @@ pub fn coco_to_oid(dataset: &Dataset, output_csv: &Path) -> Result<OidStats, Con
                 stats.skipped_no_bbox += 1;
                 continue;
             };
-            let label = csv_field(cat_map.get(&ann.category_id).ok_or(
-                ConvertError::UnknownCategory {
+            let name = cat_map
+                .get(&ann.category_id)
+                .ok_or(ConvertError::UnknownCategory {
                     ann_id: ann.id,
                     category_id: ann.category_id,
-                },
-            )?);
+                })?;
+            let label = csv_field(names.text(ann.category_id).unwrap_or(name));
             let group_of = ann.is_group_of.unwrap_or(false);
             let (xmin, ymin) = (bbox[0] / w, bbox[1] / h);
             let (xmax, ymax) = ((bbox[0] + bbox[2]) / w, (bbox[1] + bbox[3]) / h);

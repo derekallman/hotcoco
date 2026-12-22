@@ -2000,7 +2000,15 @@ def test_a_format_reads_and_writes_as_coco_does(fmt, tmp_path, images_dir):
     read = getattr(Dataset, f"from_{fmt}")(got, **sizes)
     legacy = getattr(hotcoco.COCO, f"from_{fmt}")(str(got), **{k: str(v) for k, v in sizes.items()})
     assert len(read.annotations) > 0
-    assert read.to_dict() == legacy.dataset
+    records = read.to_dict()
+    if fmt == "oid":
+        # The one format with ids of its own. COCO numbers them, in the order of the texts.
+        numbers = {r["id"]: n for key in ("images", "categories") for n, r in enumerate(records[key], 1)}
+        for record in records["images"] + records["categories"]:
+            record["id"] = numbers[record["id"]]
+        for ann in records["annotations"]:
+            ann["image_id"], ann["category_id"] = numbers[ann["image_id"]], numbers[ann["category_id"]]
+    assert records == legacy.dataset
     assert_still_a_dataset(read, tmp_path)
 
 
@@ -2022,11 +2030,57 @@ def test_from_oid_names_its_classes_and_keeps_fractions_without_sizes(tmp_path):
     csv, names = tmp_path / "boxes.csv", tmp_path / "names.csv"
     csv.write_text("ImageID,LabelName,XMin,XMax,YMin,YMax,IsGroupOf\nx,/m/01,0.25,0.5,0.125,0.5,1\n")
     names.write_text("/m/01,Beer\n")
-    assert Dataset.from_oid(csv).classes[1].name == "/m/01"
+    assert Dataset.from_oid(csv).classes["/m/01"].name == "/m/01"
     gt = Dataset.from_oid(csv, names)
-    assert gt.classes[1].name == "Beer"
+    assert gt.classes["/m/01"].name == "Beer"
     assert gt.annotations.xywh.tolist() == [[0.25, 0.125, 0.25, 0.375]]
     assert gt.to_dict()["annotations"][0]["is_group_of"] is True
+
+
+def test_open_images_files_keep_the_ids_they_have(tmp_path):
+    csv, dets, names = tmp_path / "boxes.csv", tmp_path / "dets.csv", tmp_path / "names.csv"
+    # Images and labels out of order, and a label that needs quotes.
+    rows = ["b,/m/02,0.250000,0.500000,0.125000,0.500000", 'a,"/m/01, x",0.000000,0.500000,0.000000,1.000000']
+    csv.write_text("ImageID,LabelName,XMin,XMax,YMin,YMax,IsGroupOf\n" + "".join(f"{row},0\n" for row in rows))
+    dets.write_text("ImageID,LabelName,XMin,XMax,YMin,YMax,Score\n" + "".join(f"{row},0.5\n" for row in rows))
+    names.write_text("/m/02,Beer\n")
+
+    gt = Dataset.from_oid(csv, names)
+    assert [image.id for image in gt] == [image.file_name for image in gt] == ["a", "b"]
+    assert list(gt.classes) == ["/m/01, x", "/m/02"]
+    pred = Predictions.from_oid(dets)
+    assert (len(pred), pred.ids) == (2, None)
+    np.testing.assert_array_equal(pred.scores, [0.5, 0.5])
+    for objects in (gt.annotations, pred):
+        assert objects.image_ids.tolist() == ["b", "a"] and objects.labels.tolist() == ["/m/02", "/m/01, x"]
+        assert objects.xywh.tolist() == [[0.25, 0.125, 0.25, 0.375], [0, 0, 0.5, 1]]
+    without = tmp_path / "without.csv"
+    without.write_text("\n".join(line.rsplit(",", 1)[0] for line in dets.read_text().splitlines()))
+    assert Predictions.from_oid(without).scores is None
+
+    # Written under the ids it has, whatever its images and classes are named.
+    assert gt.to_oid(tmp_path / "out.csv") == {"images": 2, "annotations": 2, "group_of": 0, "skipped_no_bbox": 0}
+    header, *written = (tmp_path / "out.csv").read_text().splitlines()
+    assert sorted(written) == sorted(f"{row},0" for row in rows)
+    records = gt.to_dict()
+    for image in records["images"]:
+        image["file_name"] = "same.jpg"
+    Dataset.from_dict(records).to_oid(tmp_path / "again.csv")
+    assert (tmp_path / "again.csv").read_text() == (tmp_path / "out.csv").read_text()
+
+
+def test_oid_hierarchy_finds_a_class_by_its_label_before_the_descriptions(tmp_path):
+    path, names = tmp_path / "tree.json", tmp_path / "names.csv"
+    pets = {"LabelName": "/m/p", "Subcategory": [{"LabelName": "/m/dog"}]}
+    path.write_text(json.dumps({"LabelName": "/m/0", "Subcategory": [pets]}))
+    names.write_text("/m/dog,Hound\n/m/p,Pet\n")
+    dog, pet = {"id": "/m/dog", "name": "Dog"}, {"id": "/m/p", "name": "House pet"}
+    both = Dataset.from_dict({"categories": [dog, pet]}).classes
+    for descriptions in ((), (names,)):
+        assert both.with_oid_hierarchy(path, *descriptions)["/m/dog"].parents == ["House pet"]
+    alone = Dataset.from_dict({"categories": [dog]}).classes
+    assert alone.with_oid_hierarchy(path)["/m/dog"].parents == ["/m/p"]
+    assert alone.with_oid_hierarchy(path, names)["/m/dog"].parents == ["Pet"]
 
 
 def test_a_format_that_cannot_be_read_says_why(tmp_path):

@@ -15,6 +15,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
+use crate::convert::ConvertError;
 use crate::error::{Error, Result};
 
 /// The bit every text id has. A number that is an id is almost always below
@@ -279,6 +280,10 @@ impl IdNames {
         match error {
             Error::InvalidInput(message) => Error::InvalidInput(self.tell(message)),
             Error::InvalidState(message) => Error::InvalidState(self.tell(message)),
+            Error::Convert(
+                e
+                @ (ConvertError::MissingImageDimensions(_) | ConvertError::UnknownCategory { .. }),
+            ) if !self.is_empty() => Error::InvalidInput(self.tell(e.to_string())),
             other => other,
         }
     }

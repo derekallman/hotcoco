@@ -132,15 +132,15 @@ ev.run()
 
 The file names each class by its MID, such as `/m/0jbk`. `COCO.from_oid` names classes that way unless it is given `class_descriptions`; with display names, `label_to_id` has to map the MIDs itself, because a label it lacks matches no class of yours.
 
-`DetectionEval` reads the hierarchy from the class list instead. Add the file's to it, with the class descriptions file if your classes have display names:
+`DetectionEval` reads the hierarchy from the class list instead. Add the file's to it:
 
 ```python
-classes = gt.classes.with_oid_hierarchy(
-    "bbox_labels_600_hierarchy.json",
-    class_descriptions="class-descriptions-boxable.csv",
-)
+gt = Dataset.from_oid("boxes.csv", class_descriptions="class-descriptions-boxable.csv")
+classes = gt.classes.with_oid_hierarchy("bbox_labels_600_hierarchy.json")
 ev = DetectionEval("box", protocol="openimages", classes=classes)
 ```
+
+`Dataset.from_oid` labels a class by its MID, so the file finds it whatever its name is. For classes with number labels and display names, give `with_oid_hierarchy` the `class_descriptions` file too.
 
 If you don't have a hierarchy JSON, omit `hierarchy=` entirely and `oid_style=True` derives one from each category's `supercategory` field. A hierarchy can also be built from an explicit parent map or an in-memory dict — see [Hierarchy](../api/hierarchy.md) for the constructors and the derivation rules.
 

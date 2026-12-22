@@ -281,6 +281,21 @@ ev.run()
 `class_descriptions` is optional. Pass the same file to `load_res_oid` that you
 passed to `from_oid`, so detections resolve to the same categories.
 
+In the [native API](evaluation.md#the-native-api), the file's own ids are the
+ids, so each file loads by itself:
+
+```python
+from hotcoco import Dataset, Predictions
+from hotcoco.detection import DetectionEval
+
+gt = Dataset.from_oid(
+    "challenge-2019-validation-detection-bbox.csv",
+    class_descriptions="class-descriptions-boxable.csv",
+)
+ev = DetectionEval("box", protocol="openimages")
+ev.update(gt, Predictions.from_oid("predictions.csv"))
+```
+
 [`load_res_oid`](../api/coco.md#load_res_oid) aligns detections onto the ground
 truth's image and category IDs, and treats a detection it cannot place as an
 error — silently discarding detections moves recall, and nothing downstream
@@ -292,7 +307,8 @@ would show it.
     in `[0, 1]` against a 1×1 image. IoU and IoA are ratios of areas scaled
     identically on both axes, so Open Images AP is unaffected — but absolute
     areas, and therefore the small/medium/large ranges, are meaningless in that
-    mode. Pass `images_dir` if you need them.
+    mode. Pass `images_dir` if you need them. `Predictions.from_oid` has no
+    ground truth to read sizes from, so give it the same `images_dir`.
 
 ---
 

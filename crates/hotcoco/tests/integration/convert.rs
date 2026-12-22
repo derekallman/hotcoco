@@ -12,11 +12,13 @@ use std::collections::HashMap;
 
 use hotcoco::convert::{
     ConvertError, coco_to_cvat, coco_to_dota, coco_to_oid, coco_to_voc, coco_to_yolo, cvat_to_coco,
-    dota_to_coco, oid_results_to_anns, oid_to_coco, voc_to_coco, yolo_to_coco,
+    dataset_to_oid, dota_to_coco, oid_results_to_anns, oid_to_coco, oid_to_dataset,
+    oid_to_predictions, voc_to_coco, yolo_to_coco,
 };
 use hotcoco::types::{Annotation, Category, Dataset, Image, Segmentation};
 
 use crate::support::{cat, img, oid_dims, write_csv};
+use hotcoco::data::IdNames;
 
 // ---------------------------------------------------------------------------
 // COCO ↔ YOLO conversion tests
@@ -1342,6 +1344,42 @@ fn test_oid_round_trip() {
     for (before, after) in ds.annotations.iter().zip(&back.annotations) {
         assert_eq!(before.is_group_of, after.is_group_of);
     }
+}
+
+#[test]
+fn test_oid_ids_are_the_files_own_in_the_data_types() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let csv = write_csv(
+        tmp.path(),
+        "boxes.csv",
+        "ImageID,LabelName,Score,XMin,XMax,YMin,YMax,IsGroupOf\n\
+         b,/m/02,0.500000,0.250000,0.500000,0.125000,0.500000,1\n\
+         a,/m/01,0.900000,0.000000,0.500000,0.000000,1.000000,0\n",
+    );
+    let dims = oid_dims(&[("a", (100, 10)), ("b", (8, 16))]);
+    let dataset = oid_to_dataset(&csv, None, &dims).expect("oid_to_dataset");
+    let pred = oid_to_predictions(&csv, &dims).expect("oid_to_predictions");
+
+    let ids = |texts: [&str; 2]| texts.map(IdNames::id_of);
+    let images: Vec<u64> = dataset
+        .images()
+        .iter()
+        .map(hotcoco::data::Image::id)
+        .collect();
+    assert_eq!(images, ids(["a", "b"]));
+    assert_eq!(dataset.classes().ids(), ids(["/m/01", "/m/02"]));
+    assert_eq!(dataset.id_names().text(images[1]), Some("b"));
+    assert_eq!(pred.labels(), ids(["/m/02", "/m/01"]));
+    assert_eq!(pred.image_ids(), Some(ids(["b", "a"]).as_slice()));
+    assert_eq!(pred.id_names().text(pred.labels()[0]), Some("/m/02"));
+    assert_eq!(pred.scores(), Some([0.5, 0.9].as_slice()));
+
+    let out = tmp.path().join("out.csv");
+    let stats = dataset_to_oid(&dataset, &out).expect("dataset_to_oid");
+    assert_eq!((stats.images, stats.annotations, stats.group_of), (2, 2, 1));
+    let back = oid_to_dataset(&out, None, &dims).expect("re-import");
+    assert_eq!(back.images(), dataset.images());
+    assert_eq!(back.classes(), dataset.classes());
 }
 
 #[test]

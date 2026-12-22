@@ -536,8 +536,9 @@ impl Classes {
     /// Adds the edges of an Open Images hierarchy file, such as
     /// `bbox_labels_600_hierarchy.json`, and returns the new list.
     ///
-    /// The file names a class by its MID, such as "/m/0jbk". `names` gives a
-    /// MID its name in this list, as
+    /// The file names a class by its MID, such as "/m/0jbk". A class whose id
+    /// is that text is the one meant. For the rest, `names` gives a MID its
+    /// name in this list, as
     /// [`convert::read_class_descriptions`](crate::convert::read_class_descriptions)
     /// reads it; a MID it lacks stands for itself. The file's outermost node,
     /// which only holds the classes together, is no parent unless this list
@@ -552,9 +553,11 @@ impl Classes {
     pub fn with_oid_hierarchy(&self, json: &str, names: &HashMap<String, String>) -> Result<Self> {
         let tree = OidTree::read(json)?;
         let name_of = |label: &str| {
-            names
-                .get(label)
-                .map_or_else(|| label.to_string(), Clone::clone)
+            let id = IdNames::id_of(label);
+            let by_id = self.get(id).filter(|_| self.names.text(id) == Some(label));
+            let name = by_id.map(Class::name);
+            let name = name.or_else(|| names.get(label).map(String::as_str));
+            name.unwrap_or(label).to_string()
         };
         let known: FxHashSet<&str> = self.classes.iter().map(Class::name).collect();
         let root = name_of(&tree.root);

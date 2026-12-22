@@ -139,14 +139,22 @@ format, and they read and write the same data. The differences:
 - **A path is a `str` or an `os.PathLike`.**
 - **`from_dota` takes `classes`**, the class names in the order to number them,
   where `COCO.from_dota` takes `categories`.
+- **`from_oid` keeps the ids of the file.** An image's id is its `ImageID`, and
+  a label is a `LabelName` such as `"/m/0cmf2"`. `class_descriptions` gives a
+  class its name. `to_oid` writes [string ids](#ids) as they are. For ids that
+  are numbers, it writes the stems of the file names and the class names.
 
 A `to_*` method returns a dict of counts: what it wrote, and what the format
-cannot hold, under `skipped_*` keys. These formats number their classes, so
-labels that are strings are numbered in the order of the class list.
+cannot hold, under `skipped_*` keys.
 
-Images and annotations are numbered from 1, because these formats have no ids
-of their own. Read an image's name from `file_name`. An Open Images CSV has no
-row for an image without objects, so `from_oid` cannot know of one.
+The other formats have no ids of their own. Loading one numbers its images and
+annotations from 1, and an image's name is its `file_name`. Writing one numbers
+the classes, so labels that are strings are numbered in the order of the class
+list.
+
+An Open Images CSV has no row for an image without objects, so `from_oid`
+cannot know of one. A prediction on such an image is left out of an
+evaluation, with a `DatasetWarning`.
 
 ### `filter`
 
@@ -307,6 +315,7 @@ pred.filter(lambda p: p.scores > 0.5).top_k(100)
 | `Predictions(*, labels, scores=None, ...)` | From arrays. The parameters of `Annotations`, plus `scores`, the confidence of each object |
 | `Predictions.load(path)` | A COCO results file: a JSON array of result records, or an object whose `annotations` are the results. `FileNotFoundError` for a missing file |
 | `Predictions.from_records(records)` | A list of result dicts: `image_id`, `category_id`, and a `bbox`, `segmentation`, or `keypoints`. `ValueError` naming the record and field of a bad value |
+| `Predictions.from_oid(csv_path, images_dir=None)` | An Open Images detection CSV, whose `ImageID` and `LabelName` are the ids, as [`Dataset.from_oid`](#formats) reads them. A file without a `Score` column gives no scores. `images_dir` turns the boxes into pixels: give it to both or to neither |
 
 Loading needs no ground truth. Scores are optional when predictions are made
 or loaded, on every record or on none: a NaN score, or a score on some records
