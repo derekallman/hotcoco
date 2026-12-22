@@ -21,9 +21,9 @@ The ground truth is a COCO-format JSON file containing your dataset's annotation
 
     coco_gt = COCO("instances_val2017.json")
 
-    print(f"Images: {len(coco_gt.get_img_ids())}")
-    print(f"Categories: {len(coco_gt.get_cat_ids())}")
-    print(f"Annotations: {len(coco_gt.get_ann_ids())}")
+    print(f"Images: {len(coco_gt.getImgIds())}")
+    print(f"Categories: {len(coco_gt.getCatIds())}")
+    print(f"Annotations: {len(coco_gt.getAnnIds())}")
     ```
 
 === "Rust"
@@ -48,7 +48,7 @@ The ground truth is a COCO-format JSON file containing your dataset's annotation
 === "Python"
 
     ```python
-    coco_dt = coco_gt.load_res("detections.json")
+    coco_dt = coco_gt.loadRes("detections.json")
     ```
 
 === "Rust"
@@ -77,7 +77,9 @@ Your results file should be a JSON array of detection dicts:
     from hotcoco import COCOeval
 
     ev = COCOeval(coco_gt, coco_dt, "bbox")
-    ev.run()  # shorthand for evaluate() + accumulate() + summarize()
+    ev.evaluate()    # match detections to ground truth
+    ev.accumulate()  # build the precision-recall curves
+    ev.summarize()   # print the table
     ```
 
 === "Rust"
@@ -120,14 +122,12 @@ Output:
 === "Python"
 
     ```python
-    results = ev.get_results()
-    # {"AP": 0.382, "AP50": 0.584, "AP75": 0.412, "APs": 0.209, "APm": 0.420, "APl": 0.529, ...}
-
-    ap = results["AP"]
-    ap_50 = results["AP50"]
+    ap = ev.stats[0]     # AP @ IoU=0.50:0.95, area=all
+    ap_50 = ev.stats[1]  # AP @ IoU=0.50
+    ap_75 = ev.stats[2]  # AP @ IoU=0.75
     ```
 
-    For per-class breakdowns or experiment trackers, see [Logging metrics](../guide/results.md#logging-metrics).
+    `stats` holds the lines of the table, in order. For per-class breakdowns or experiment trackers, see [Logging metrics](../guide/results.md#logging-metrics).
 
 === "Rust"
 
@@ -150,6 +150,6 @@ Set `ev.params` — categories, images, IoU thresholds, max detections — befor
 - [LVIS and Open Images](../guide/lvis-open-images.md) — federated annotation, 13-metric LVIS output, hierarchy-aware Open Images eval
 - [Model diagnostics](../guide/diagnostics.md) — TIDE errors, confusion matrix, calibration, F-scores, model comparison
 - [PyTorch integration](../guide/pytorch.md) — `CocoDetection` dataset and `CocoEvaluator` for training loops
-- [Working with results](../guide/results.md) — load_res, eval_imgs, precision/recall arrays
+- [Working with results](../guide/results.md) — result files, per-image records, precision/recall arrays
 - [API Reference](../api/coco.md) — full class and method reference
 - [Notebook: COCO Evaluation 101](https://github.com/derekallman/hotcoco/blob/main/examples/coco_evaluation_101.ipynb) — end-to-end walkthrough: diagnostics (TIDE, confusion matrix, calibration, label errors), model comparison, dataset ops, plots, and more

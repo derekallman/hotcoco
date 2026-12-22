@@ -26,10 +26,12 @@ Or import it directly; the API is the same:
 from hotcoco import COCO, COCOeval
 
 coco_gt = COCO("instances_val2017.json")
-coco_dt = coco_gt.load_res("detections.json")
+coco_dt = coco_gt.loadRes("detections.json")
 
 ev = COCOeval(coco_gt, coco_dt, "bbox")
-ev.run()
+ev.evaluate()
+ev.accumulate()
+ev.summarize()
 ```
 
 **[Documentation](https://derekallman.github.io/hotcoco/)** | **[Changelog](CHANGELOG.md)** | **[Roadmap](ROADMAP.md)**

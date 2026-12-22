@@ -563,3 +563,15 @@ def test_the_docs_list_the_names_that_go_away():
     }
     assert listed == others
     assert forms == {form.removesuffix(" on two COCOeval") for form in FORMS}
+
+
+@pytest.mark.parametrize("page", ["README.md", "docs/index.md", "docs/getting-started/quickstart.md"])
+def test_the_first_examples_use_no_name_that_goes_away(page):
+    """What a new user copies first would warn on its first run."""
+    code = "\n".join(re.findall(r"^ *```python\n(.*?)```", (WORKSPACE / page).read_text(), re.M | re.S))
+    used = set(re.findall(r"\.(\w+)", code))
+    # A page with no evaluation in it would pass for nothing.
+    assert {"loadRes", "summarize"} <= used
+    goes = {name for surface in ("COCO", "COCOeval", "Params", "mask") for name in GOES[surface]}
+    goes.discard("stats")  # `COCO.stats()` goes; `COCOeval.stats` is pycocotools'
+    assert used & goes == set()

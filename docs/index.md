@@ -38,10 +38,12 @@ pip install hotcoco
     from hotcoco import COCO, COCOeval
 
     coco_gt = COCO("instances_val2017.json")
-    coco_dt = coco_gt.load_res("detections.json")
+    coco_dt = coco_gt.loadRes("detections.json")
 
     ev = COCOeval(coco_gt, coco_dt, "bbox")
-    ev.run()
+    ev.evaluate()
+    ev.accumulate()
+    ev.summarize()
     ```
 
 === "Drop-in replacement"
