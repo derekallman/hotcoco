@@ -21,7 +21,7 @@ jobs:
     name: cargo-deny
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       # Prebuilt binary, not EmbarkStudios/cargo-deny-action (a Docker action).
       # Beyond the Docker Hub flakiness that broke CI, the Docker form was actively
@@ -45,7 +45,7 @@ jobs:
 
       - name: Open tracking issue on new advisory
         if: steps.deny.outcome == 'failure'
-        uses: actions/github-script@v7
+        uses: actions/github-script@v9
         with:
           script: |
             const label = "dependency-advisory";
@@ -76,7 +76,7 @@ jobs:
 
       - name: Close tracking issue when clean
         if: steps.deny.outcome == 'success'
-        uses: actions/github-script@v7
+        uses: actions/github-script@v9
         with:
           script: |
             const label = "dependency-advisory";
