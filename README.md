@@ -45,7 +45,7 @@ ev.run()
 The same engine covers more than COCO detection. Each item links to its guide.
 
 - [LVIS and Open Images](https://derekallman.github.io/hotcoco/guide/lvis-open-images/) protocols, and [oriented boxes](https://derekallman.github.io/hotcoco/guide/evaluation/).
-- [Panoptic quality](https://derekallman.github.io/hotcoco/guide/panoptic/), matching panopticapi on val2017, and [semantic segmentation](https://derekallman.github.io/hotcoco/guide/semantic/), matching mmsegmentation.
+- [Panoptic quality](https://derekallman.github.io/hotcoco/guide/panoptic/), matching panopticapi on val2017, from files or a validation loop, and [semantic segmentation](https://derekallman.github.io/hotcoco/guide/semantic/), matching mmsegmentation.
 - [Multi-object tracking](https://derekallman.github.io/hotcoco/guide/tracking/): HOTA, MOTA, and IDF1 on MOTChallenge boxes, matching TrackEval.
 - [A native API](https://derekallman.github.io/hotcoco/guide/evaluation/#the-native-api), in preview: a [data model](https://derekallman.github.io/hotcoco/api/data/) of `Dataset`, `Annotations`, and `Predictions` with numpy columns, and `detection.DetectionEval` with `update`, `merge`, `compute()`, and the diagnostics in this list, fed whole files or a validation loop's batches.
 - [Streaming evaluation](https://derekallman.github.io/hotcoco/guide/evaluation/#streaming-evaluation) inside a validation loop, straight from the detector's prediction array, with shards that merge across ranks.

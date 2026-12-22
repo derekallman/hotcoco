@@ -26,7 +26,7 @@ use crate::report::PyReport;
 use crate::{analyses, to_pyerr, warn_on_load};
 
 /// The `classes=` argument: a `Classes`, or a list of category records.
-fn classes_arg(obj: &Bound<'_, PyAny>) -> PyResult<Arc<Classes>> {
+pub(crate) fn classes_arg(obj: &Bound<'_, PyAny>) -> PyResult<Arc<Classes>> {
     if let Ok(classes) = obj.cast::<PyClasses>() {
         return Ok(Arc::clone(&classes.get().inner));
     }
@@ -95,7 +95,7 @@ fn dict_lists(dict: &Bound<'_, PyDict>) -> PyResult<Option<(Vec<u64>, Vec<u64>)>
 
 /// The `image_id` of a dict item, as a torchvision target carries it: an
 /// int, or an array or tensor of one element. `None` without the key.
-fn dict_image_id(dict: &Bound<'_, PyDict>) -> PyResult<Option<u64>> {
+pub(crate) fn dict_image_id(dict: &Bound<'_, PyDict>) -> PyResult<Option<u64>> {
     let Some(value) = dict.get_item("image_id")?.filter(|v| !v.is_none()) else {
         return Ok(None);
     };

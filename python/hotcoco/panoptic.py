@@ -4,7 +4,7 @@ The second metric family, beside :mod:`hotcoco.detection`, on the same engine:
 the segment matcher lives in ``primitives``, the formulas in ``metrics``, and
 this module drives them over a dataset and reports an ``EvalReport``.
 
-Two ways in. The COCO panoptic format — a JSON file plus a folder of PNG files
+Three ways in. The COCO panoptic format — a JSON file plus a folder of PNG files
 whose pixel colors encode segment ids — reads from paths, with the folder
 defaulting to the JSON path without ``.json`` as panopticapi assumes::
 
@@ -20,6 +20,14 @@ carry RLE or polygon masks, one annotation per segment::
 
     gt = COCO("instances.json")
     ev = panoptic.PanopticEval(gt, gt.load_res("segments.json"))
+
+Or, in a validation loop, from each image's map of segment ids, as Hugging Face
+and Detectron2 models return it::
+
+    ev = panoptic.PanopticEval(classes=categories)
+    for images, targets in loader:
+        ev.update(targets, model(images))
+    report = ev.compute()
 
 ``pq_compute`` has panopticapi's signature and return shape, for code that
 already calls it::

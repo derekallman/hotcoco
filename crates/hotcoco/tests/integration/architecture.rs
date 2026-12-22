@@ -622,6 +622,9 @@ fn family_allowed() -> Vec<&'static str> {
             // layer beside `types`. Tracking's `TrackTable` lives there so it
             // shares `BoxColumn` with detection's tables, not detection's driver.
             "crate::table",
+            // How an evaluator given image by image numbers its images: one
+            // rule, which names no family's type.
+            "crate::image_ids",
         ],
     ]
     .concat()

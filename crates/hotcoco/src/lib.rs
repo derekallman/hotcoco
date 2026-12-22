@@ -73,6 +73,7 @@ pub mod data;
 pub mod detection;
 pub mod error;
 pub mod geometry;
+mod image_ids;
 mod json;
 pub mod mask;
 pub mod metrics;

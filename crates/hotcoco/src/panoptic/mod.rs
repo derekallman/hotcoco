@@ -22,15 +22,17 @@
 //! # }
 //! ```
 //!
-//! # Two ways in
+//! # Three ways in
 //!
 //! The COCO panoptic format is a JSON file plus a folder of PNG files, one per
 //! image, where each pixel's color encodes a segment id —
-//! [`PanopticDataset::from_file`] reads that. The other way needs no PNG
+//! [`PanopticDataset::from_file`] reads that. The second way needs no PNG
 //! files: a detection-style [`Dataset`](crate::types::Dataset) whose
 //! annotations carry masks, one annotation per segment, through
-//! [`PanopticDataset::from_dataset`]. Both become the same label maps, so
-//! the two paths score identically on the same pixels.
+//! [`PanopticDataset::from_dataset`]. The third needs no dataset: a loop makes
+//! its evaluator with [`PanopticEval::with_categories`] and gives it each
+//! image's label maps with [`PanopticEval::update_images`]. All become the same
+//! label maps, so they score identically on the same pixels.
 //!
 //! # What the reference does with bad input, and what this does
 //!
@@ -43,11 +45,13 @@
 //! instead, with `n == 0` saying why.
 
 mod dataset;
+mod images;
 mod raster;
 
 pub use self::dataset::{PanopticAnnotation, PanopticDataset, SegmentInfo};
+pub use self::images::ImageUpdate;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use rayon::prelude::*;
@@ -260,9 +264,16 @@ impl PanopticResults {
 }
 
 /// The panoptic evaluator.
+///
+/// It compares two whole datasets ([`new`](Self::new)), or the images a loop
+/// gives it ([`with_categories`](Self::with_categories)).
+#[derive(Clone)]
 pub struct PanopticEval {
+    /// For an evaluator given images, the categories and nothing else.
     gt: PanopticDataset,
     pred: PanopticDataset,
+    /// `Some` for an evaluator given images, before the first one too.
+    images: Option<images::Images>,
     result: Option<PanopticResult>,
     /// Beside `result` rather than in it: the result is the summary, and
     /// these grow with the dataset.
@@ -328,10 +339,11 @@ struct Context<'a> {
 /// `(gt category index, pred category index)` — the predicted void in the
 /// unlabeled column — and the matches both were counted from. Sparse, since
 /// an image touches a few dozen category pairs and the dense matrix is summed
-/// once in `run()`.
+/// once in `run()`. Both lists are sorted.
+#[derive(Debug, Clone, Serialize, Deserialize)]
 struct ImageCounts {
-    pq: FxHashMap<u64, PqCounts>,
-    pixels: FxHashMap<(usize, usize), u64>,
+    pq: Vec<(u64, PqCounts)>,
+    pixels: Vec<(usize, usize, u64)>,
     matches: ImageMatches,
 }
 
@@ -342,6 +354,7 @@ impl PanopticEval {
         PanopticEval {
             gt,
             pred,
+            images: None,
             result: None,
             eval_imgs: Vec::new(),
         }
@@ -355,7 +368,9 @@ impl PanopticEval {
     /// Evaluate every ground-truth image against its prediction.
     ///
     /// Images run in parallel; counts are summed in annotation order, so the
-    /// numbers do not depend on the thread count.
+    /// numbers do not depend on the thread count. An evaluator given its
+    /// images by [`update_images`](Self::update_images) has counted them
+    /// already, and sums them by image id.
     ///
     /// # Errors
     ///
@@ -365,8 +380,19 @@ impl PanopticEval {
     /// a category the ground truth does not define, label maps of different
     /// sizes, a PNG that cannot be read, or a mask that cannot be
     /// rasterized. Nothing is recorded then; `result()` keeps its previous
-    /// value.
+    /// value. [`Error::InvalidState`] for an evaluator that is given its images
+    /// and has none yet.
     pub fn run(&mut self) -> crate::error::Result<()> {
+        if let Some(images) = &self.images {
+            if images.counts().len() == 0 {
+                return Err(Error::InvalidState(
+                    "there is nothing to evaluate before the first update".into(),
+                ));
+            }
+            self.result = Some(summed(&self.gt.categories, images.counts()));
+            self.eval_imgs = images.matches();
+            return Ok(());
+        }
         let pred_by_image: FxHashMap<u64, &PanopticAnnotation> = self
             .pred
             .annotations
@@ -384,9 +410,6 @@ impl PanopticEval {
             pairs.push((gt_ann, *pred_ann));
         }
 
-        let cats: Vec<&Category> = unique_categories(&self.gt.categories).collect();
-        let mut per_category: BTreeMap<u64, PqCounts> =
-            cats.iter().map(|c| (c.id, PqCounts::default())).collect();
         let ctx = Context {
             gt_folder: self.gt.folder.as_deref(),
             pred_folder: self.pred.folder.as_deref(),
@@ -396,11 +419,7 @@ impl PanopticEval {
                 .iter()
                 .map(|img| (img.id, (img.height, img.width)))
                 .collect(),
-            cat_index: per_category
-                .keys()
-                .enumerate()
-                .map(|(i, &id)| (id, i))
-                .collect(),
+            cat_index: category_index(&self.gt.categories),
         };
 
         // `collect` into a `Result` stops at the first failing image instead
@@ -411,39 +430,8 @@ impl PanopticEval {
             .map(|(gt_ann, pred_ann)| eval_image(gt_ann, pred_ann, &ctx))
             .collect::<crate::error::Result<_>>()?;
 
-        let mut pixels = PixelConfusion::with_unlabeled_pred(per_category.len());
-        let mut eval_imgs = Vec::with_capacity(per_image.len());
-        for counts in per_image {
-            eval_imgs.push(counts.matches);
-            for (category_id, c) in counts.pq {
-                // A ground-truth category the file does not define is counted
-                // by panopticapi and never reported; the same here.
-                if let Some(total) = per_category.get_mut(&category_id) {
-                    total.add(&c);
-                }
-            }
-            for ((g, p), count) in counts.pixels {
-                pixels.add_count(g, p, count);
-            }
-        }
-
-        let split = |want: Option<bool>| {
-            let (scores, n) = pq_average(
-                cats.iter()
-                    .filter(|c| want.is_none() || c.isthing == want)
-                    .map(|c| &per_category[&c.id]),
-            );
-            PqSplit { scores, n }
-        };
-        self.result = Some(PanopticResult {
-            all: split(None),
-            things: split(Some(true)),
-            stuff: split(Some(false)),
-            per_category,
-            n_images: pairs.len(),
-            pixels,
-        });
-        self.eval_imgs = eval_imgs;
+        self.result = Some(summed(&self.gt.categories, per_image.iter()));
+        self.eval_imgs = per_image.into_iter().map(|c| c.matches).collect();
         Ok(())
     }
 
@@ -747,6 +735,55 @@ pub fn match_image(
     Ok(m)
 }
 
+/// The result of the images whose counts `per_image` gives, summed in that
+/// order.
+fn summed<'a>(
+    categories: &[Category],
+    per_image: impl ExactSizeIterator<Item = &'a ImageCounts>,
+) -> PanopticResult {
+    let cats: Vec<&Category> = unique_categories(categories).collect();
+    let mut per_category: BTreeMap<u64, PqCounts> =
+        cats.iter().map(|c| (c.id, PqCounts::default())).collect();
+    let mut pixels = PixelConfusion::with_unlabeled_pred(per_category.len());
+    let n_images = per_image.len();
+    for counts in per_image {
+        for (category_id, c) in &counts.pq {
+            // A ground-truth category the file does not define is counted
+            // by panopticapi and never reported; the same here.
+            if let Some(total) = per_category.get_mut(category_id) {
+                total.add(c);
+            }
+        }
+        for &(g, p, count) in &counts.pixels {
+            pixels.add_count(g, p, count);
+        }
+    }
+
+    let split = |want: Option<bool>| {
+        let (scores, n) = pq_average(
+            cats.iter()
+                .filter(|c| want.is_none() || c.isthing == want)
+                .map(|c| &per_category[&c.id]),
+        );
+        PqSplit { scores, n }
+    };
+    PanopticResult {
+        all: split(None),
+        things: split(Some(true)),
+        stuff: split(Some(false)),
+        per_category,
+        n_images,
+        pixels,
+    }
+}
+
+/// Category id → its row and column in [`PanopticResult::pixels`]: the rank
+/// of the id among `categories`.
+fn category_index(categories: &[Category]) -> FxHashMap<u64, usize> {
+    let ids: BTreeSet<u64> = categories.iter().map(|c| c.id).collect();
+    ids.into_iter().enumerate().map(|(i, id)| (id, i)).collect()
+}
+
 /// Categories as the reference's `{id: category}` dict holds them.
 fn unique_categories(categories: &[Category]) -> impl Iterator<Item = &Category> {
     dict_order(categories, |c| c.id)
@@ -832,14 +869,32 @@ fn eval_image(
     }
 
     let overlaps = overlaps(gt.pixels, pred.pixels);
-    let in_image = |e: Error| match e {
+    count_image(
+        image_id,
+        &gt.segments,
+        &pred.segments,
+        &overlaps,
+        &ctx.cat_index,
+    )
+    .map_err(|e| match e {
         Error::InvalidInput(m) => Error::InvalidInput(format!("image {image_id}: {m}")),
         other => other,
-    };
+    })
+}
+
+/// Match one image's segments and count the outcome by category. An error
+/// names the segment, not the image.
+fn count_image(
+    image_id: u64,
+    gt: &[(u32, &SegmentInfo)],
+    pred: &[(u32, &SegmentInfo)],
+    overlaps: &Overlaps,
+    cat_index: &FxHashMap<u64, usize>,
+) -> crate::error::Result<ImageCounts> {
     // The entry panopticapi's dict over `segments_info` keeps for each
     // label, as the matcher resolves it: the last one.
-    let gt_kept: FxHashMap<u32, &SegmentInfo> = gt.segments.iter().copied().collect();
-    let pred_kept: FxHashMap<u32, &SegmentInfo> = pred.segments.iter().copied().collect();
+    let gt_kept: FxHashMap<u32, &SegmentInfo> = gt.iter().copied().collect();
+    let pred_kept: FxHashMap<u32, &SegmentInfo> = pred.iter().copied().collect();
     // panopticapi checks a prediction's category in its loop over the PNG's
     // ids, in id order, where an id the JSON does not list stops it; the
     // checks `match_image` makes come after. The scan order and the `break`
@@ -849,40 +904,37 @@ fn eval_image(
         match pred_kept.get(&label) {
             None if label == VOID => {}
             None => break,
-            Some(seg) if !ctx.cat_index.contains_key(&seg.category_id) => {
+            Some(seg) if !cat_index.contains_key(&seg.category_id) => {
                 return Err(Error::InvalidInput(format!(
-                    "image {image_id}: predicted segment {} has unknown category_id {}",
+                    "predicted segment {} has unknown category_id {}",
                     seg.id, seg.category_id
                 )));
             }
             Some(_) => {}
         }
     }
-    let matches = match_image(&gt.segments, &pred.segments, &overlaps).map_err(in_image)?;
+    let matches = match_image(gt, pred, overlaps)?;
 
     // The same overlaps read by category: a ground-truth void or unlisted id
     // is ignored; a predicted void lands in the last column. Both lookups of
     // a prediction hit, since `match_image` refused an unlisted label and the
     // check above an unknown category.
-    let n_cats = ctx.cat_index.len();
+    let n_cats = cat_index.len();
     let mut pixels: FxHashMap<(usize, usize), u64> = FxHashMap::default();
     for (g, p, count) in overlaps.iter() {
-        let Some(&gi) = gt_kept
-            .get(&g)
-            .and_then(|s| ctx.cat_index.get(&s.category_id))
-        else {
+        let Some(&gi) = gt_kept.get(&g).and_then(|s| cat_index.get(&s.category_id)) else {
             continue;
         };
         let pi = if p == VOID {
             n_cats
         } else {
-            ctx.cat_index[&pred_kept[&p].category_id]
+            cat_index[&pred_kept[&p].category_id]
         };
         *pixels.entry((gi, pi)).or_default() += count;
     }
 
-    let gt_cat = |gi: usize| gt.segments[gi].1.category_id;
-    let pred_cat = |pi: usize| pred.segments[pi].1.category_id;
+    let gt_cat = |gi: usize| gt[gi].1.category_id;
+    let pred_cat = |pi: usize| pred[pi].1.category_id;
     let mut counts: FxHashMap<u64, PqCounts> = FxHashMap::default();
     for &(gi, _, iou) in &matches.matched {
         let c = counts.entry(gt_cat(gi)).or_default();
@@ -896,12 +948,17 @@ fn eval_image(
         counts.entry(pred_cat(pi)).or_default().fp += 1;
     }
 
+    let mut pq: Vec<(u64, PqCounts)> = counts.into_iter().collect();
+    pq.sort_unstable_by_key(|&(id, _)| id);
+    let mut pixels: Vec<(usize, usize, u64)> =
+        pixels.into_iter().map(|((g, p), n)| (g, p, n)).collect();
+    pixels.sort_unstable();
     Ok(ImageCounts {
-        pq: counts,
+        pq,
         pixels,
         matches: ImageMatches {
             image_id,
-            matches: MatchIds::from_indices(&matches, &gt.segments, &pred.segments),
+            matches: MatchIds::from_indices(&matches, gt, pred),
         },
     })
 }

@@ -548,9 +548,10 @@ SEGMENT = {"id": 1, "category_id": 1, "area": 4, "iscrowd": 0}
 
 
 def segment_outcomes(tmp_path, field, value):
-    """A ``segments_info`` entry in a panoptic dict, a panoptic JSON file, and
-    ``primitives.match_segments``. The evaluators are only built: a bad record
-    fails there, before any PNG is read."""
+    """A ``segments_info`` entry in a panoptic dict, a panoptic JSON file,
+    ``primitives.match_segments``, and an image given to ``update``. The other
+    evaluators are only built: a bad record fails there, before any PNG is
+    read."""
     seg = with_field(SEGMENT, field, value)
     dataset = {
         "images": [{"id": 1, "width": 2, "height": 2, "file_name": "1.jpg"}],
@@ -559,10 +560,13 @@ def segment_outcomes(tmp_path, field, value):
     }
     path = tmp_path / "panoptic.json"
     path.write_text(json.dumps(dataset))
+    looped = panoptic.PanopticEval(classes=dataset["categories"])
+    image = {"segmentation": np.ones((2, 2), dtype=np.int64), "segments_info": [seg]}
     return {
         "dict": outcome(lambda: panoptic.PanopticEval(dataset, dataset), None),
         "json": outcome(lambda: panoptic.PanopticEval(str(path), str(path)), None),
         "match_segments": outcome(lambda: primitives.match_segments([seg], [seg], {(1, 1): 4}), None),
+        "update": outcome(lambda: looped.update([image], [image]), None),
     }
 
 
@@ -613,6 +617,8 @@ def test_a_numpy_scalar_is_an_id_in_a_segment(value):
     }
     panoptic.PanopticEval(dataset, dataset)
     assert primitives.match_segments([seg], [seg], {(1, 1): 4})["matched"] == [(1, 1, 1.0)]
+    image = (np.ones((2, 2), dtype=np.int64), [seg])
+    panoptic.PanopticEval(classes=dataset["categories"]).update([image], [image])
     bad = {**dataset, "annotations": [{"image_id": 1, "segments_info": [{"id": 1.5, "category_id": 1}]}]}
     with pytest.raises(ValueError, match=r"^pred: annotations\[0\]: segments_info\[0\]: field 'id': "):
         panoptic.PanopticEval(dataset, bad)
@@ -1057,7 +1063,7 @@ def test_an_argument_no_matrix_can_hold_is_a_value_error():
 
 def test_an_empty_list_is_an_empty_label_map():
     """``numpy.asarray([])`` is float64, so the list spelling failed only when
-    empty: "a label map holds integer class ids"."""
+    empty: "a label map holds integer ids"."""
     from hotcoco import metrics
 
     assert primitives.segment_overlaps([], []) == {}

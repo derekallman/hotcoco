@@ -15,7 +15,7 @@ Panoptic quality — PQ, SQ, RQ — against panopticapi's protocol.
     ```
 
 The [panoptic guide](../guide/panoptic.md) covers what the metric measures,
-the two input forms, and how the numbers were checked. This page is the
+the three input forms, and how the numbers were checked. This page is the
 signatures and return shapes.
 
 ---
@@ -26,24 +26,30 @@ signatures and return shapes.
 
     ```python
     PanopticEval(
-        gt: str | os.PathLike | COCO | dict,
-        pred: str | os.PathLike | COCO | dict,
+        gt: str | os.PathLike | COCO | dict | None = None,
+        pred: str | os.PathLike | COCO | dict | None = None,
         *,
+        classes: Classes | list[dict] | None = None,
         gt_folder: str | os.PathLike | None = None,
         pred_folder: str | os.PathLike | None = None,
     )
     ```
 
+    `PanopticEval(gt, pred)` compares two whole datasets.
+    `PanopticEval(classes=...)` is given its images by [`update`](#update).
+
     | Parameter | Description |
     |-----------|-------------|
     | `gt` | Ground truth: a COCO panoptic JSON path, a `COCO` dataset whose annotations carry masks (one per segment), or a dict of either shape |
     | `pred` | Predictions, in any of the same forms. Its `categories` are ignored |
+    | `classes` | For a loop: the classes scored, as a [`Classes`](data.md#classes) or category records with `id`, `name`, and `isthing`. Given alone |
     | `gt_folder`, `pred_folder` | PNG folders for the JSON form. Default: the JSON path without `.json` |
 
 === "Rust"
 
     ```rust
     PanopticEval::new(gt: PanopticDataset, pred: PanopticDataset) -> PanopticEval
+    PanopticEval::with_categories(categories: Vec<Category>) -> PanopticEval   // for a loop
 
     PanopticDataset::from_file(path: &Path) -> Result<PanopticDataset>   // folder = path minus .json
     PanopticDataset::from_dataset(dataset: &Dataset) -> PanopticDataset  // masks, no PNG files
@@ -54,7 +60,9 @@ signatures and return shapes.
 
 | Method | Returns | Description |
 |--------|---------|-------------|
-| `evaluate()` | `None` | Score every ground-truth image against its prediction, in parallel. Raises `ValueError` on the inputs panopticapi rejects |
+| `update(gt, pred)` | `None` | In a loop, score a batch of images, [below](#update) |
+| `merge(other)` | `None` | In a loop, add another evaluator's images to this one's: the shards of a distributed run. Raises `ValueError` if it has different classes |
+| `evaluate()` | `None` | Score every ground-truth image against its prediction, in parallel, or sum the images a loop has given. Raises `ValueError` on the inputs panopticapi rejects |
 | `compute()` | `Report` | The run as a [`Report`](report.md), evaluating first if `evaluate()` has not run: the nine headline values in `metrics`, `None` for an empty things or stuff split; PQ, SQ, and RQ per category; the splits in `per_group`; panopticapi's table as `print(report)` |
 | `summarize()` | `None` | Print the table — PQ, SQ, RQ, N for All, Things, Stuff — in percent |
 | `summary_lines()` | `list[str]` | The same table as strings, without printing |
@@ -81,6 +89,67 @@ the raw `PanopticResult` counts behind it, and `summary_lines()` is spelled
 the mIoU comes from, with the unlabeled-prediction column a predicted void
 lands in, and `PanopticResult::semantic()` reads the `SemanticScores` off it.
 
+### `update`
+
+=== "Python"
+
+    ```python
+    update(gt, pred) -> None
+    ```
+
+=== "Rust"
+
+    ```rust
+    fn update_images(&mut self, images: &[ImageUpdate]) -> Result<()>
+
+    ImageUpdate::new(gt: &LabelMap, gt_segments: &[SegmentInfo], pred: &LabelMap, pred_segments: &[SegmentInfo])
+    ImageUpdate::image_id(self, id: u64)   // optional
+    ```
+
+!!! note "Preview"
+    The loop, `PanopticEval(classes=...)` with `update` and `merge`, might change
+    before 2.0; see [Stability and versions](../getting-started/stability.md).
+
+Matches a batch of images and keeps their counts, not their maps. `gt` and
+`pred` are two lists of the same length, one item per image, paired by
+position. An item is a dict:
+
+| Key | Value |
+|-----|-------|
+| `segmentation` | An `(H, W)` integer array of segment ids. `0` and `-1` are void: a pixel in no segment |
+| `segments_info` | A list of dicts, one per segment, with `id` and `category_id`, and for ground truth optionally `iscrowd` |
+| `image_id` | Optional, on either side |
+
+Any other key is ignored, `area` among them: a segment's area is its pixels in
+the map, which may have been resized since the file was written. A map is a
+numpy array or anything `numpy.asarray` reads, such as a CPU tensor.
+
+Two libraries' outputs are read as they come:
+
+- **Hugging Face**: what `post_process_panoptic_segmentation` returns, with
+  `label_id` for `category_id`, a segment listed once per query it was fused
+  from, and a map of `-1` for an image with nothing found.
+- **Detectron2**: the `(panoptic_seg, segments_info)` pair, or the output dict
+  that holds it as `panoptic_seg`.
+
+Images need no ids: each is then a new image. When every item has an
+`image_id`, an image seen again replaces its earlier counts. The numbers do not
+depend on the order or the batches the images came in. An evaluator pickles,
+so a distributed run gathers its shards and merges them.
+
+`compute()` can be called at any time, and the evaluator takes further images
+after. An update drops the result of an earlier `evaluate()`, so the readers
+other than `compute()` raise `RuntimeError` until the next one.
+
+| Raises | When |
+|--------|------|
+| `KeyError` | A segment on either side has a category that is not in `classes` |
+| `ValueError` | The two maps of an image differ in size; a map holds an id its `segments_info` does not list; a predicted segment has no pixels; a segment has id `0`; one update holds an image twice, or ids on only some items |
+| `TypeError` | An item is of the wrong kind, or a map does not hold integers |
+| `RuntimeError` | The evaluator was made with `gt` and `pred`, or some updates give image ids and others do not |
+
+The evaluator is then as it was before the call.
+
 ### `eval_imgs`
 
 What the matcher decided in each image — the panoptic counterpart of
@@ -100,7 +169,8 @@ counts are summed from. This attribute is provisional, like the
     fn eval_imgs(&self) -> &[ImageMatches]   // { image_id, matches: MatchIds }
     ```
 
-One record per ground-truth image, in the order `evaluate()` visits them:
+One record per ground-truth image, in the order `evaluate()` visits them, which
+in a loop is by image id:
 
 ```python
 {
@@ -119,7 +189,8 @@ of the COCO panoptic format or the annotation ids of a `COCO` dataset, repeated
 in the records where the annotations repeat them, as converters that write
 `id: 0` everywhere do. `matched` is in the order its IoUs were summed: by id for
 the COCO panoptic format, and by annotation order for a `COCO` dataset. The
-other three lists follow `segments_info`, or annotation, order.
+other three lists follow `segments_info`, or annotation, order. A loop numbers
+the images that come without ids from 1.
 
 Each read of `eval_imgs` converts every record to Python, so bind it once
 (`records = ev.eval_imgs`) rather than indexing the attribute in a loop, as with

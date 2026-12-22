@@ -106,6 +106,12 @@ SETUP = textwrap.dedent(
         ev.update_folders(tmp / "gt", tmp / "pred")
         ev.results()
 
+    def panoptic_loop():
+        ev = panoptic.PanopticEval(classes=[{"id": 1, "name": "thing", "isthing": 1}])
+        batch = [(np.ones((32, 48), dtype=np.int32), [{"id": 1, "category_id": 1}])] * 8
+        ev.update(batch, batch)
+        ev.compute()
+
     def native_run():
         ev = detection.DetectionEval("box", keep_inputs=True)
         for _ in range(2):
@@ -141,6 +147,7 @@ SETUP = textwrap.dedent(
         "compare with bootstrap": lambda: compare(run("bbox"), run("bbox"), n_bootstrap=20),
         "DetectionEval and its analyses": native_analyses,
         "PanopticEval": lambda: panoptic.PanopticEval(gt(), gt()).run(),
+        "PanopticEval.update": panoptic_loop,
         "SemanticEval.update_folders": semantic_run,
         "TrackingEval.update_folders": tracking_run,
         "from_yolo with images_dir": lambda: COCO.from_yolo(str(tmp / "labels"), images_dir=str(tmp / "imgs")),
@@ -205,6 +212,7 @@ CASE_NAMES = [
     "compare with bootstrap",
     "DetectionEval and its analyses",
     "PanopticEval",
+    "PanopticEval.update",
     "SemanticEval.update_folders",
     "TrackingEval.update_folders",
     "from_yolo with images_dir",

@@ -8,10 +8,11 @@ Compared below the averages, where a mistake cannot cancel:
 - per-category TP, FP, FN exactly and summed IoU to 1e-9;
 - PQ, SQ, RQ and N for All, Things, Stuff to 1e-9.
 
-The same label maps also go through the path with no PNG files — detection-
-style datasets carrying RLEs — which must reproduce the PNG path exactly: the
-same numbers, and the same per-image match records once each annotation id is
-read back as the segment id it was painted from.
+The same label maps also go through the paths with no PNG files, which must
+reproduce the PNG path exactly, the same numbers and the same per-image match
+records: detection-style datasets carrying RLEs, once each annotation id is read
+back as the segment id it was painted from; and a loop's `update`, one image at
+a time.
 
 What the random cases exercise, by construction: crowd segments absorbing
 predictions of their category, predictions mostly on void being ignored,
@@ -141,6 +142,21 @@ def test_rle_path_reproduces_png_path(written_case):
     for key in ("All", "Things", "Stuff", "per_class"):
         assert from_rle[key] == from_png[key], f"{case.name}: {key} differs between the RLE and PNG paths"
     assert as_segment_ids(case, rle_ev.eval_imgs) == png_ev.eval_imgs, f"{case.name}: eval_imgs differ"
+
+
+def test_a_loop_reproduces_the_png_path(written_case):
+    """The maps given to ``update`` one image at a time, last image first."""
+    case, paths = written_case
+    if case.png_only:
+        pytest.skip("case depends on PNG-only semantics")
+    want = evaluate_png(paths)
+    ev = panoptic.PanopticEval(classes=case.categories)
+    for image_id in sorted(case.gt, reverse=True):
+        gt_map, gt_segments = case.gt[image_id]
+        ev.update([{"segmentation": gt_map, "segments_info": gt_segments, "image_id": image_id}], [case.pred[image_id]])
+    ev.evaluate()
+    assert ev.results() == want.results()
+    assert ev.eval_imgs == sorted(want.eval_imgs, key=lambda r: r["image_id"])
 
 
 def test_pq_compute_is_a_drop_in(tmp_path):

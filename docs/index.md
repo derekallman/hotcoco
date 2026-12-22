@@ -176,8 +176,9 @@ what `summarize()` prints.
 ## Panoptic segmentation
 
 The second metric family on the same engine. PQ, SQ, and RQ match panopticapi on
-COCO val2017, from the COCO panoptic JSON + PNG files or from annotations that
-carry masks, with no PNG files at all:
+COCO val2017, from the COCO panoptic JSON + PNG files, from annotations that
+carry masks, with no PNG files at all, or from a model's output in a validation
+loop:
 
 ```python
 from hotcoco import panoptic

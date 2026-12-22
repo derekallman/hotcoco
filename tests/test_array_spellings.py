@@ -13,7 +13,7 @@ entry point that reads the array, must give exactly what a fresh C-contiguous
 ``int64`` copy of the same values gives. Every array goes through one reader,
 ``numpy_array`` in ``crates/hotcoco-pyo3/src/convert.rs``, and this file
 reaches it through each caller: ``label_array`` (label maps, for semantic
-counts and ``primitives.segment_overlaps``), ``u64_matrix_arg`` (a confusion
+counts, ``primitives.segment_overlaps``, and ``PanopticEval.update``), ``u64_matrix_arg`` (a confusion
 matrix), ``u64_vec`` (an id column), ``f64_vec`` and ``f64_matrix_arg`` (a
 float column, a box table, the similarity matrix, scores, and thresholds of
 ``primitives.greedy_match``, and the MOTChallenge rows of
@@ -36,7 +36,7 @@ import pickle
 
 import numpy as np
 import pytest
-from hotcoco import COCO, Annotations, Masks, Predictions, detection, metrics, primitives, semantic, tracking
+from hotcoco import COCO, Annotations, Masks, Predictions, detection, metrics, panoptic, primitives, semantic, tracking
 
 INT_DTYPES = [np.int8, np.int16, np.int32, np.int64, np.uint8, np.uint16, np.uint32, np.uint64]
 FLOAT_DTYPES = [np.float16, np.float32, np.float64]
@@ -175,6 +175,60 @@ def test_a_bad_label_is_named_by_its_row_major_position(dtype, layout):
         primitives.segment_overlaps(spelled(bad, dtype, layout), PRED)
     with pytest.raises(ValueError, match=want):
         metrics.pixel_confusion(spelled(bad, dtype, layout), PRED, 3, ignore_index=IGNORE)
+
+
+# --- maps of segment ids: PanopticEval.update ----------------------------------
+
+# Two segments beside void on each side. Read in another order, neither overlaps
+# its own prediction enough.
+GT_SEGMENTS = np.zeros((6, 10), dtype=np.int64)
+GT_SEGMENTS[:3, :4] = 1
+GT_SEGMENTS[2:, 5:] = 2
+PRED_SEGMENTS = np.zeros((6, 10), dtype=np.int64)
+PRED_SEGMENTS[:3, :5] = 1
+PRED_SEGMENTS[3:, 6:] = 2
+
+
+def panoptic_results(gt, pred):
+    """The 0 of each map is void, and every other label a segment of its own class."""
+    segments = [{"id": i, "category_id": i} for i in (1, 2)]
+    ev = panoptic.PanopticEval(classes=[{"id": i, "name": str(i), "isthing": 1} for i in (1, 2)])
+    listed = [[s for s in segments if s["id"] in side] for side in (gt, pred)]
+    ev.update([(gt, listed[0])], [(pred, listed[1])])
+    ev.evaluate()
+    return ev.results(), ev.eval_imgs
+
+
+@pytest.mark.parametrize("side", ["gt", "pred"])
+@pytest.mark.parametrize("layout", LAYOUTS)
+@pytest.mark.parametrize("dtype", INT_DTYPES, ids=lambda d: np.dtype(d).name)
+def test_segment_maps_score_the_same_in_every_spelling(dtype, layout, side):
+    gt, pred = GT_SEGMENTS, PRED_SEGMENTS
+    want = panoptic_results(gt.copy(), pred.copy())
+    assert [len(r["matched"]) for r in want[1]] == [2]
+    assert panoptic_results(*label_pair(dtype, layout, side, gt, pred)) == want
+
+
+@pytest.mark.parametrize("side", ["gt", "pred"])
+@pytest.mark.parametrize("layout", LAYOUTS)
+@pytest.mark.parametrize("dtype", [np.int8, np.int16, np.int32, np.int64], ids=lambda d: np.dtype(d).name)
+def test_minus_one_is_void_in_every_spelling(dtype, layout, side):
+    gt, pred = GT_SEGMENTS, PRED_SEGMENTS
+    want = panoptic_results(gt.copy(), pred.copy())
+    gt, pred = np.where(gt == 0, -1, gt), np.where(pred == 0, -1, pred)
+    assert panoptic_results(*label_pair(dtype, layout, side, gt, pred)) == want
+
+
+@pytest.mark.parametrize("layout", LAYOUTS)
+@pytest.mark.parametrize("dtype", [np.float16, np.float32, np.float64], ids=lambda d: np.dtype(d).name)
+def test_a_float_map_is_read_when_all_of_it_is_void(dtype, layout):
+    """Hugging Face's map for an image with nothing found is ``torch.zeros(size) - 1``."""
+    gt, nothing = GT_SEGMENTS, np.full(GT_SEGMENTS.shape, -1)
+    want = panoptic_results(gt, np.zeros_like(gt))
+    assert panoptic_results(gt, spelled(nothing, dtype, layout)) == want
+    nothing[2, 3] = 1
+    with pytest.raises(TypeError, match=r"pred\[0\]: segmentation has dtype .*; a label map holds integer ids"):
+        panoptic_results(gt, spelled(nothing, dtype, layout))
 
 
 # --- a confusion matrix: metrics.mean_iou -------------------------------------

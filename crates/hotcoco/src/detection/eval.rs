@@ -21,6 +21,7 @@ use serde::{Deserialize, Serialize};
 use crate::coco::{COCO, GroundTruthColumns, GtSource};
 use crate::data;
 use crate::error::{Error, Result};
+use crate::image_ids::ImageIds;
 use crate::params::{IouType, Params};
 use crate::predictions::Predictions;
 use crate::report::EvalReport;
@@ -72,24 +73,6 @@ pub struct DetectionEval {
     ids: ImageIds,
     /// What the updates were given, where it is kept.
     kept: Kept,
-}
-
-/// Where an evaluator's image ids come from. One evaluator has one source:
-/// an id counted here could be the id another update gives, and the later
-/// image would replace the earlier.
-///
-/// The source is the form the caller feeds in, never what the data happened
-/// to hold: [`ImageUpdate::gives_ids`] decides it for an item, with rows or
-/// without.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-enum ImageIds {
-    /// No image yet.
-    Unset,
-    /// The data: a dataset's images, or the `image_ids` of items.
-    Given,
-    /// Counted here, for items that carry none: `1..=count` so far, in the
-    /// order the images arrived.
-    Counted { count: u64 },
 }
 
 /// One image of [`DetectionEval::update_images`]: its ground truth, its
@@ -491,9 +474,7 @@ impl DetectionEval {
     }
 
     fn update_from(&mut self, gt: GtSource, pred: Cow<'_, Predictions>) -> Result<Vec<String>> {
-        if let ImageIds::Counted { .. } = self.ids {
-            return Err(mixed_ids("image ids", "none"));
-        }
+        self.ids.check_given()?;
         let iou_type = self.params.iou_type;
         let columns = match &gt {
             GtSource::Columns(columns) => Some(Arc::clone(columns)),
@@ -646,15 +627,11 @@ impl DetectionEval {
         let given = (images.iter().enumerate())
             .map(|(at, image)| image.given_id(at))
             .collect::<Result<Vec<_>>>()?;
-        let first = match (self.ids, counted) {
-            (ImageIds::Given, true) => {
-                return Err(mixed_ids("none", "image ids"));
-            }
-            (ImageIds::Counted { .. }, false) => {
-                return Err(mixed_ids("image ids", "none"));
-            }
-            (ImageIds::Counted { count }, true) => count + 1,
-            _ => 1,
+        let first = if counted {
+            self.ids.check_counted()? + 1
+        } else {
+            self.ids.check_given()?;
+            1
         };
         if counted && !self.params.img_ids.is_empty() {
             return Err(Error::InvalidInput(
@@ -894,26 +871,7 @@ impl DetectionEval {
         if self.kept.always() != other.kept.always() {
             return Err(mismatch("keep_inputs"));
         }
-        let (ids, offset) = match (self.ids, other.ids) {
-            (ours, ImageIds::Unset) => (ours, 0),
-            (ImageIds::Unset, theirs) => (theirs, 0),
-            (ImageIds::Given, ImageIds::Given) => (ImageIds::Given, 0),
-            (ImageIds::Counted { count: ours }, ImageIds::Counted { count: theirs }) => (
-                ImageIds::Counted {
-                    count: ours + theirs,
-                },
-                ours,
-            ),
-            (ImageIds::Given, ImageIds::Counted { .. })
-            | (ImageIds::Counted { .. }, ImageIds::Given) => {
-                return Err(Error::InvalidState(
-                    "cannot merge an evaluator whose images carry ids with one that numbered \
-                     its images by position: the numbers could be the other's ids. Give every \
-                     item image_ids when evaluating across processes."
-                        .into(),
-                ));
-            }
-        };
+        let (ids, offset) = self.ids.merged(other.ids)?;
         let Some(theirs) = other.stream else {
             // Nothing matched there, but the form its updates came in is
             // this evaluator's from here on, as if they had been made here.
@@ -1302,16 +1260,6 @@ fn no_geometry(iou_type: IouType, who: &str) -> Error {
     };
     Error::InvalidInput(format!(
         "{who} no {column}, which {article} {geometry} run reads"
-    ))
-}
-
-/// The error for an update whose image ids come from the other source than
-/// the evaluator's earlier ones.
-fn mixed_ids(this: &str, earlier: &str) -> Error {
-    Error::InvalidState(format!(
-        "this update gives {this}, and the evaluator's earlier updates gave {earlier}: an \
-         image numbered by position could take an id the data gives. Give every update image \
-         ids or none, or use one evaluator for each."
     ))
 }
 

@@ -5,11 +5,18 @@
 //! Parity against panopticapi itself is `tests/test_parity_panoptic.py`
 //! (synthetic, in CI) and `scripts/parity_panoptic.py` (val2017, local).
 
+use std::borrow::Cow;
+use std::collections::BTreeSet;
 use std::path::Path;
 
-use hotcoco::panoptic::{PanopticAnnotation, PanopticDataset, PanopticEval, SegmentInfo};
+use hotcoco::metrics::semantic::LabelMap;
+use hotcoco::panoptic::{
+    ImageUpdate, PanopticAnnotation, PanopticDataset, PanopticEval, SegmentInfo,
+};
 use hotcoco::types::{Annotation, Category, Dataset, Image, Segmentation};
-use hotcoco::{Provenance, Rle};
+use hotcoco::{Error, Provenance, Rle};
+use rand::rngs::StdRng;
+use rand::{Rng, SeedableRng};
 
 /// A row-major `h × w` id map, as a test writes it.
 struct Map {
@@ -590,4 +597,412 @@ fn loads_a_panoptic_json_with_the_default_folder() {
     let mut ev = PanopticEval::new(loaded.clone(), loaded);
     ev.run().expect("runs");
     assert_eq!(ev.result().expect("result").all.scores.pq, 1.0);
+}
+
+// ---------------------------------------------------------------- one image at a time
+
+/// One image as a loop has it.
+struct LoopImage {
+    id: u64,
+    gt: LabelMap<'static>,
+    gt_segments: Vec<SegmentInfo>,
+    pred: LabelMap<'static>,
+    pred_segments: Vec<SegmentInfo>,
+}
+
+impl LoopImage {
+    fn update(&self) -> ImageUpdate<'_> {
+        ImageUpdate::new(&self.gt, &self.gt_segments, &self.pred, &self.pred_segments)
+    }
+
+    fn with_id(&self) -> ImageUpdate<'_> {
+        self.update().image_id(self.id)
+    }
+}
+
+fn i32_map(ids: &[u32]) -> LabelMap<'static> {
+    LabelMap::I32(Cow::Owned(ids.iter().map(|&id| id as i32).collect()))
+}
+
+/// `n` images of random rectangles, with crowd, void, and an empty side, as
+/// COCO panoptic files under `dir` and as a loop has them. The ids are out
+/// of order in the loop.
+fn random_corpus(
+    dir: &Path,
+    n: u64,
+) -> (
+    PanopticDataset,
+    PanopticDataset,
+    Vec<LoopImage>,
+    Vec<Category>,
+) {
+    let mut rng = StdRng::seed_from_u64(7);
+    let cats = vec![
+        category(10, Some(true)),
+        category(20, Some(false)),
+        category(5, Some(true)),
+        category(30, Some(false)),
+    ];
+    let side = |rng: &mut StdRng, near: Option<&Map>, crowd: bool| {
+        let mut map = match near {
+            Some(map) => Map {
+                h: map.h,
+                w: map.w,
+                ids: map.ids.clone(),
+            },
+            None => Map::filled(24, 30, 0),
+        };
+        for id in 1..=rng.random_range(2..7) {
+            let (y, x) = (rng.random_range(0..20), rng.random_range(0..24));
+            let (y1, x1) = (
+                (y + rng.random_range(3..14)).min(24),
+                (x + rng.random_range(3..16)).min(30),
+            );
+            let id = if near.is_some() { id + 40 } else { id * 300 };
+            map = map.rect(y, y1, x, x1, id);
+        }
+        let present: BTreeSet<u32> = map.ids.iter().copied().filter(|&id| id != 0).collect();
+        let segments: Vec<SegmentInfo> = present
+            .into_iter()
+            .map(|id| {
+                let cat = cats[(id / 300 + id) as usize % cats.len()].id;
+                let crowd = crowd && rng.random_bool(0.2);
+                segment(u64::from(id), cat, Some(map.area(id)), crowd)
+            })
+            .collect();
+        (map, segments)
+    };
+    let write = |name: &str, images: &[(u64, Map, Vec<SegmentInfo>)], categories| {
+        let folder = dir.join(name);
+        std::fs::create_dir_all(&folder).expect("folder");
+        let mut out = PanopticDataset {
+            categories,
+            ..Default::default()
+        };
+        for (id, map, segments) in images {
+            map.write_png(&folder.join(format!("{id}.png")));
+            out.images.push(Image {
+                id: *id,
+                height: map.h,
+                width: map.w,
+                ..Default::default()
+            });
+            out.annotations.push(PanopticAnnotation {
+                image_id: *id,
+                file_name: Some(format!("{id}.png")),
+                segments_info: segments.clone(),
+            });
+        }
+        out.with_folder(folder)
+    };
+
+    let (mut gts, mut preds, mut images) = (Vec::new(), Vec::new(), Vec::new());
+    for id in 1..=n {
+        let (gt, gt_segments) = side(&mut rng, None, true);
+        let (pred, pred_segments) = if id == 3 {
+            (Map::filled(24, 30, 0), Vec::new())
+        } else {
+            side(&mut rng, Some(&gt), false)
+        };
+        images.push(LoopImage {
+            id,
+            gt: i32_map(&gt.ids),
+            gt_segments: gt_segments.clone(),
+            pred: LabelMap::I64(Cow::Owned(pred.ids.iter().map(|&v| i64::from(v)).collect())),
+            pred_segments: pred_segments.clone(),
+        });
+        gts.push((id, gt, gt_segments));
+        preds.push((id, pred, pred_segments));
+    }
+    let gt = write("gt", &gts, cats.clone());
+    let pred = write("pred", &preds, Vec::new());
+    images.sort_by_key(|image| (image.id * 7) % 13);
+    (gt, pred, images, cats)
+}
+
+fn assert_same_run(ev: &mut PanopticEval, want: &PanopticEval) {
+    ev.run().expect("runs");
+    assert_eq!(ev.result(), want.result());
+    assert_eq!(ev.eval_imgs(), want.eval_imgs());
+}
+
+/// The same images given one at a time, in batches, out of order, by several
+/// evaluators, or through bytes are the run over the files.
+#[test]
+fn a_loop_scores_as_the_files_do() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (gt, pred, images, cats) = random_corpus(dir.path(), 12);
+    let mut want = PanopticEval::new(gt, pred);
+    want.run().expect("runs");
+    let result = want.result().expect("result");
+    assert!(result.all.scores.pq > 0.1 && result.all.scores.pq < 0.9);
+    assert!(result.per_category.values().all(|c| c.tp > 0 && c.fn_ > 0));
+    assert!(
+        want.eval_imgs()
+            .iter()
+            .any(|m| !m.matches.ignored.is_empty())
+    );
+
+    let fed = |images: &[LoopImage], batch: usize| {
+        let mut ev = PanopticEval::with_categories(cats.clone());
+        for part in images.chunks(batch) {
+            let updates: Vec<_> = part.iter().map(LoopImage::with_id).collect();
+            ev.update_images(&updates).expect("updates");
+        }
+        ev
+    };
+    for batch in [1, 5, 12] {
+        assert_same_run(&mut fed(&images, batch), &want);
+    }
+
+    // The classes in another order are the same classes: a row of the pixel
+    // counts is a class's rank by id. The means are left out, since they are
+    // summed in the order given, as panopticapi sums them.
+    let mut ev = PanopticEval::with_categories(cats.iter().rev().cloned().collect());
+    let updates: Vec<_> = images.iter().map(LoopImage::with_id).collect();
+    ev.update_images(&updates).expect("updates");
+    ev.run().expect("runs");
+    let reversed = ev.result().expect("result");
+    assert_eq!(reversed.per_category, result.per_category);
+    assert_eq!(reversed.pixels, result.pixels);
+
+    // An image seen again replaces its counts: here a first, wrong, pass.
+    let mut ev = PanopticEval::with_categories(cats.clone());
+    let wrong: Vec<_> = images
+        .iter()
+        .map(|i| ImageUpdate::new(&i.gt, &i.gt_segments, &i.gt, &i.gt_segments).image_id(i.id))
+        .collect();
+    ev.update_images(&wrong).expect("updates");
+    ev.run().expect("runs");
+    assert_ne!(ev.result(), want.result());
+    let updates: Vec<_> = images.iter().map(LoopImage::with_id).collect();
+    ev.update_images(&updates).expect("updates");
+    assert!(ev.result().is_none() && ev.eval_imgs().is_empty());
+    assert_same_run(&mut ev, &want);
+
+    let (left, right) = images.split_at(5);
+    let mut ev = fed(left, 2);
+    ev.run().expect("runs");
+    let bytes = fed(right, 3).to_bytes().expect("bytes");
+    ev.merge(PanopticEval::from_bytes(&bytes).expect("restores"))
+        .expect("merges");
+    assert!(ev.result().is_none());
+    assert_same_run(&mut ev, &want);
+}
+
+/// The call was refused for the state the evaluator is in.
+fn wrong_state<T: std::fmt::Debug>(result: hotcoco::error::Result<T>) {
+    assert!(matches!(result, Err(Error::InvalidState(_))), "{result:?}");
+}
+
+/// Images without ids are numbered as they come, across a merge too.
+#[test]
+fn images_without_ids_are_numbered() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (gt, pred, mut images, cats) = random_corpus(dir.path(), 9);
+    images.sort_by_key(|image| image.id);
+    let mut want = PanopticEval::new(gt, pred);
+    want.run().expect("runs");
+
+    let fed = |images: &[LoopImage]| {
+        let mut ev = PanopticEval::with_categories(cats.clone());
+        for part in images.chunks(2) {
+            let updates: Vec<_> = part.iter().map(LoopImage::update).collect();
+            ev.update_images(&updates).expect("updates");
+        }
+        ev
+    };
+    assert_same_run(&mut fed(&images), &want);
+    let mut ev = fed(&images[..4]);
+    ev.merge(fed(&images[4..])).expect("merges");
+    ev.merge(PanopticEval::with_categories(cats.clone()))
+        .expect("merges with one that has no image");
+    assert_same_run(&mut ev, &want);
+    // The next image is numbered after all of them.
+    ev.update_images(&[images[0].update()]).expect("updates");
+    ev.run().expect("runs");
+    assert_eq!(ev.result().expect("result").n_images, 10);
+
+    // One evaluator has one source of ids.
+    wrong_state(ev.update_images(&[images[0].with_id()]));
+    let mut given = PanopticEval::with_categories(cats.clone());
+    given
+        .update_images(&[images[0].with_id()])
+        .expect("updates");
+    wrong_state(given.update_images(&[images[1].update()]));
+    wrong_state(given.clone().merge(ev.clone()));
+    wrong_state(ev.merge(given));
+}
+
+/// `-1` is void as `0` is, and an area is the map's pixels, whatever the
+/// segment states.
+#[test]
+fn a_loop_reads_minus_one_as_void_and_no_stated_area() {
+    let (gt, pred, gt_segs, pred_segs, cats) = worked_example();
+    let minus_one = |map: &Map| {
+        let ids = map
+            .ids
+            .iter()
+            .map(|&id| if id == 0 { -1 } else { id as i32 });
+        LabelMap::I32(Cow::Owned(ids.collect()))
+    };
+    let run = |gt: LabelMap<'_>, segs: &[SegmentInfo], pred: LabelMap<'_>| {
+        let mut ev = PanopticEval::with_categories(cats.clone());
+        ev.update_images(&[ImageUpdate::new(&gt, segs, &pred, &pred_segs)])
+            .expect("updates");
+        ev.run().expect("runs");
+        ev.result().expect("result").clone()
+    };
+    let want = run(i32_map(&gt.ids), &gt_segs, i32_map(&pred.ids));
+    assert_eq!(want.per_category[&10].iou, 0.75);
+    assert_eq!(want, run(minus_one(&gt), &gt_segs, minus_one(&pred)));
+    let stated = [
+        segment(1, 10, Some(4000), false),
+        segment(2, 20, Some(1), false),
+    ];
+    assert_eq!(want, run(i32_map(&gt.ids), &stated, i32_map(&pred.ids)));
+}
+
+/// What a loop cannot score is refused, and the evaluator is as it was.
+#[test]
+fn a_refused_update_leaves_the_evaluator_as_it_was() {
+    let (gt, pred, gt_segs, pred_segs, cats) = worked_example();
+    let (g, p) = (i32_map(&gt.ids), i32_map(&pred.ids));
+    let good = ImageUpdate::new(&g, &gt_segs, &p, &pred_segs);
+    let mut ev = PanopticEval::with_categories(cats.clone());
+    assert!(matches!(ev.run(), Err(Error::InvalidState(_))));
+    ev.update_images(&[]).expect("no image is no update");
+    assert!(matches!(ev.run(), Err(Error::InvalidState(_))));
+    ev.update_images(&[good.image_id(1)]).expect("updates");
+    let before = ev.to_bytes().expect("bytes");
+
+    let short = i32_map(&gt.ids[..60]);
+    let negative = LabelMap::I32(Cow::Owned(vec![-2; 64]));
+    let wide = LabelMap::I64(Cow::Owned(vec![1 << 32; 64]));
+    let zero = [segment(0, 10, None, false)];
+    let extra = [pred_segs.clone(), vec![segment(77, 10, None, false)]].concat();
+    let refused = [
+        (
+            ImageUpdate::new(&short, &gt_segs, &p, &pred_segs),
+            "the ground-truth map has 60 pixels and the predicted map 64",
+        ),
+        (
+            ImageUpdate::new(&g, &gt_segs, &negative, &pred_segs),
+            "predicted pixel 0 has a negative label",
+        ),
+        (
+            ImageUpdate::new(&wide, &gt_segs, &p, &pred_segs),
+            "ground-truth pixel 0 has label 4294967296",
+        ),
+        (
+            ImageUpdate::new(&g, &zero, &p, &pred_segs),
+            "a ground-truth segment has id 0",
+        ),
+        (
+            ImageUpdate::new(&g, &gt_segs, &p, &zero),
+            "a predicted segment has id 0",
+        ),
+        (
+            ImageUpdate::new(&g, &gt_segs[..1], &p, &pred_segs),
+            "ground-truth segment 2 is in the label map but not in segments_info",
+        ),
+        (
+            ImageUpdate::new(&g, &gt_segs, &p, &pred_segs[..2]),
+            "predicted segment 9 is in the label map but not in segments_info",
+        ),
+        (
+            ImageUpdate::new(&g, &gt_segs, &p, &extra),
+            "predicted segment 77 is in segments_info but not in the label map",
+        ),
+    ];
+    for (bad, why) in refused {
+        // The first bad item is named, and the good one before it not kept.
+        let batch = [good.image_id(2), bad.image_id(3), bad.image_id(4)];
+        match ev.update_images(&batch) {
+            Err(Error::InvalidInput(m)) => {
+                assert!(
+                    m.starts_with("gt[1] and pred[1]: ") && m.contains(why),
+                    "{m}"
+                );
+            }
+            other => panic!("{why}: {other:?}"),
+        }
+        assert_eq!(ev.to_bytes().expect("bytes"), before);
+    }
+
+    let twice = [good.image_id(5), good.image_id(5)];
+    let some = [good.image_id(5), good];
+    let two_ids = [good.image_id(5).pred_image_id(6)];
+    for (batch, why) in [
+        (&twice[..], "gt[0] and gt[1] are both image 5"),
+        (&some[..], "gt[1] and pred[1] carry no image_id"),
+        (&two_ids[..], "gt[0] and pred[0] name images 5 and 6"),
+    ] {
+        match ev.update_images(batch) {
+            Err(Error::InvalidInput(m)) => assert!(m.contains(why), "{m}"),
+            other => panic!("{why}: {other:?}"),
+        }
+    }
+    let (odd, odder) = ([segment(1, 99, None, false)], [segment(7, 98, None, false)]);
+    match ev.update_images(&[ImageUpdate::new(&g, &odd, &p, &odder).image_id(5)]) {
+        Err(Error::UnknownCategoryIds(ids)) => assert_eq!(ids, [98, 99]),
+        other => panic!("{other:?}"),
+    }
+
+    let mut other = PanopticEval::with_categories(vec![category(10, Some(true))]);
+    assert!(matches!(
+        ev.merge(other.clone()),
+        Err(Error::InvalidInput(_))
+    ));
+    other
+        .merge(PanopticEval::with_categories(vec![category(
+            10,
+            Some(true),
+        )]))
+        .expect("merges");
+    let stuff = vec![category(10, Some(false)), category(20, Some(false))];
+    let other = PanopticEval::with_categories(stuff);
+    assert!(matches!(ev.merge(other), Err(Error::InvalidInput(_))));
+    assert_eq!(ev.to_bytes().expect("bytes"), before);
+}
+
+/// The two kinds of evaluator do not mix, and bytes `to_bytes` did not write
+/// are refused.
+#[test]
+fn an_evaluator_over_datasets_takes_no_images() {
+    let (gt, pred, gt_segs, pred_segs, cats) = worked_example();
+    let (g, p) = (i32_map(&gt.ids), i32_map(&pred.ids));
+    let image = ImageUpdate::new(&g, &gt_segs, &p, &pred_segs);
+    let mut looped = PanopticEval::with_categories(cats.clone());
+    looped.update_images(&[image]).expect("updates");
+    let data = PanopticDataset {
+        categories: cats,
+        ..Default::default()
+    };
+    let mut whole = PanopticEval::new(data.clone(), data);
+    wrong_state(whole.update_images(&[image]));
+    wrong_state(whole.update_images(&[]));
+    wrong_state(whole.merge(looped.clone()));
+    wrong_state(looped.merge(whole.clone()));
+    wrong_state(whole.to_bytes());
+
+    let bytes = looped.to_bytes().expect("bytes");
+    let mut newer = bytes.clone();
+    newer[4] += 1;
+    let text = String::from_utf8(bytes[8..].to_vec()).expect("text");
+    let out_of_range = text.replacen("\"pixels\":[[0,", "\"pixels\":[[9,", 1);
+    assert_ne!(text, out_of_range);
+    let out_of_range = [&bytes[..8], out_of_range.as_bytes()].concat();
+    for (bad, why) in [
+        (&bytes[..5], "not a PanopticEval state"),
+        (&bytes[..bytes.len() - 3], "EOF"),
+        (&b"{}"[..], "not a PanopticEval state"),
+        (&newer[..], "format version 2"),
+        (&out_of_range[..], "a category it does not have"),
+    ] {
+        match PanopticEval::from_bytes(bad) {
+            Err(Error::InvalidInput(m)) => assert!(m.contains(why), "{m}"),
+            other => panic!("{why}: {:?}", other.map(|_| ())),
+        }
+    }
 }

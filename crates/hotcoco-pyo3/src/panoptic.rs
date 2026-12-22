@@ -1,20 +1,27 @@
 //! Python bindings for `hotcoco::panoptic` — PQ, SQ, RQ.
 //!
-//! `PanopticEval` is the driver object, shaped like `COCOeval`; `pq_compute`
-//! is the one-call form with panopticapi's signature and return value, for
-//! code that imports `from panopticapi.evaluation import pq_compute`.
+//! `PanopticEval` is the driver object: shaped like `COCOeval` over two whole
+//! datasets, and like `DetectionEval` in a loop, which gives it each image's
+//! label maps. `pq_compute` is the one-call form with panopticapi's signature
+//! and return value, for code that imports
+//! `from panopticapi.evaluation import pq_compute`.
 
 use std::path::PathBuf;
 
+use numpy::{PyArrayDescrMethods, PyUntypedArrayMethods};
 use pyo3::prelude::*;
-use pyo3::types::{PyDict, PyList};
+use pyo3::types::{PyBytes, PyDict, PyList};
 
-use hotcoco_core::panoptic::{METRIC_NAMES, PanopticDataset, PanopticEval, PanopticResult};
+use hotcoco_core::panoptic::{
+    ImageUpdate, METRIC_NAMES, PanopticDataset, PanopticEval, PanopticResult, SegmentInfo,
+};
 
 use crate::convert::{
-    py_to_dataset, py_to_panoptic_dataset, record_list, set_segment_matches, type_name,
-    with_context,
+    LabelArray, as_array, label_array, numeric_array, py_to_dataset, py_to_panoptic_dataset,
+    py_to_segment, record_list, set_segment_matches, type_name, with_context,
 };
+use crate::native::{classes_arg, dict_image_id};
+use crate::primitives::segments_with;
 use crate::report::PyReport;
 use crate::{
     PyCOCO, ReferenceDeviationWarning, print_lines, provenance_str, serde_to_py, to_pyerr, warn,
@@ -82,7 +89,113 @@ fn dataset_arg(
     })
 }
 
+/// One side of one image given to `update`.
+struct Side<'py> {
+    map: LabelArray<'py>,
+    segments: Vec<SegmentInfo>,
+    /// The `image_id` of a dict.
+    id: Option<u64>,
+}
+
+/// A `segments_info` entry as a model or a file writes it: the category is
+/// `category_id`, or `label_id` in what Hugging Face models return.
+fn model_segment(dict: &Bound<'_, PyDict>) -> PyResult<SegmentInfo> {
+    match dict.get_item("label_id")? {
+        Some(label) if !dict.contains("category_id")? => {
+            let dict = dict.copy()?;
+            dict.set_item("category_id", label)?;
+            py_to_segment(&dict)
+        }
+        _ => py_to_segment(dict),
+    }
+}
+
+/// A map of segment ids of shape `(H, W)`.
+fn segment_map<'py>(obj: &Bound<'py, PyAny>) -> PyResult<LabelArray<'py>> {
+    let array = as_array(obj, "segmentation")?;
+    // Hugging Face models return a float map of -1 for an image where they
+    // find nothing: void everywhere. No other float map is read.
+    let nothing = (array.cast::<numpy::PyUntypedArray>()).is_ok_and(|a| a.dtype().kind() == b'f')
+        && numeric_array::<numpy::IxDyn>(&array, "segmentation")?
+            .is_some_and(|a| a.as_array().iter().all(|&v| v == 0.0 || v == -1.0));
+    let map = if nothing {
+        let zeros = array.py().import("numpy")?.getattr("zeros")?;
+        label_array(
+            &zeros.call1((array.getattr("shape")?, "uint8"))?,
+            "segmentation",
+        )?
+    } else {
+        label_array(&array, "segmentation")?
+    };
+    match map.shape() {
+        [_, _] => Ok(map),
+        shape => Err(pyo3::exceptions::PyValueError::new_err(format!(
+            "segmentation must be one (H, W) map of segment ids, got shape {shape:?}. The colors \
+             of a COCO panoptic PNG become ids with R + 256 * G + 65536 * B"
+        ))),
+    }
+}
+
+/// One side of one image: a dict with `segmentation` and `segments_info`, or
+/// the pair of them, as Detectron2 returns it, alone or under `panoptic_seg`.
+fn image_side<'py>(obj: &Bound<'py, PyAny>) -> PyResult<Side<'py>> {
+    let value = |dict: &Bound<'py, PyDict>, key: &str| {
+        dict.get_item(key)?.ok_or_else(|| {
+            pyo3::exceptions::PyValueError::new_err(format!(
+                "missing key '{key}': an image is a dict with 'segmentation' and 'segments_info'"
+            ))
+        })
+    };
+    let pair = |obj: &Bound<'py, PyAny>| {
+        let pair = record_list(obj).filter(|pair| pair.len() == 2)?;
+        Some((pair.get_item(0).ok()?, pair.get_item(1).ok()?))
+    };
+    let (map, segments, id) = if let Ok(dict) = obj.cast::<PyDict>() {
+        let id = dict_image_id(dict)?;
+        match dict.get_item("panoptic_seg")?.as_ref().and_then(pair) {
+            Some((map, segments)) => (map, segments, id),
+            None => (
+                value(dict, "segmentation")?,
+                value(dict, "segments_info")?,
+                id,
+            ),
+        }
+    } else if let Some((map, segments)) = pair(obj) {
+        (map, segments, None)
+    } else {
+        return Err(pyo3::exceptions::PyTypeError::new_err(format!(
+            "expected a dict with 'segmentation' and 'segments_info', or the pair of them, got \
+             {}. One image goes in a list of one",
+            type_name(obj)
+        )));
+    };
+    if segments.is_none() {
+        return Err(pyo3::exceptions::PyValueError::new_err(
+            "segments_info is None: give a list with each segment's id and category_id",
+        ));
+    }
+    Ok(Side {
+        map: segment_map(&map)?,
+        segments: segments_with(&segments, "segments_info", model_segment)?,
+        id,
+    })
+}
+
+/// The items of one list given to `update`, named `name`.
+fn image_sides<'py>(list: &Bound<'py, PyList>, name: &str) -> PyResult<Vec<Side<'py>>> {
+    (list.iter().enumerate())
+        .map(|(i, item)| {
+            let context = format_args!("{name}[{i}]");
+            image_side(&item).map_err(|e| with_context(list.py(), context, e))
+        })
+        .collect()
+}
+
 #[doc = "Panoptic quality evaluation: PQ, SQ, and RQ against panopticapi.
+
+It compares two whole datasets, ``PanopticEval(gt, pred)``, or in a loop the
+images given to ``update``, ``PanopticEval(classes=...)``. The numbers are the
+same for the same pixels.
 
 Parameters
 ----------
@@ -95,6 +208,10 @@ gt : str, os.PathLike, COCO, or dict
 pred : same as ``gt``
     Predictions. Its ``categories`` are ignored; the ground truth's are
     scored, as in panopticapi.
+classes : Classes or list of dict
+    The classes, for a loop: a ``Classes``, or category records with ``id``,
+    ``name``, and ``isthing``, as the ``categories`` of a COCO panoptic JSON.
+    Given alone, without ``gt`` and ``pred``.
 gt_folder, pred_folder : str or os.PathLike, optional
     Where the PNG files are, for the JSON form.
 
@@ -113,6 +230,13 @@ Without PNG files, from detection-style datasets with RLE or polygon masks::
 
     gt = COCO(\"instances.json\")
     ev = panoptic.PanopticEval(gt, gt.load_res(\"segments.json\"))
+
+In a validation loop, one image or one batch at a time::
+
+    ev = panoptic.PanopticEval(classes=json.load(open(\"panoptic_val2017.json\"))[\"categories\"])
+    for images, targets in loader:
+        ev.update(targets, model(images))
+    report = ev.compute()
 "]
 #[pyclass(name = "PanopticEval", module = "hotcoco.panoptic")]
 pub(crate) struct PyPanopticEval {
@@ -134,18 +258,150 @@ impl PyPanopticEval {
 #[pymethods]
 impl PyPanopticEval {
     #[new]
-    #[pyo3(signature = (gt, pred, *, gt_folder=None, pred_folder=None))]
+    #[pyo3(signature = (gt=None, pred=None, *, classes=None, gt_folder=None, pred_folder=None))]
     fn new(
-        gt: &Bound<'_, PyAny>,
-        pred: &Bound<'_, PyAny>,
+        gt: Option<&Bound<'_, PyAny>>,
+        pred: Option<&Bound<'_, PyAny>>,
+        classes: Option<&Bound<'_, PyAny>>,
         gt_folder: Option<PathBuf>,
         pred_folder: Option<PathBuf>,
     ) -> PyResult<Self> {
-        let gt = dataset_arg(gt, gt_folder, "gt")?;
-        let pred = dataset_arg(pred, pred_folder, "pred")?;
-        Ok(PyPanopticEval {
-            inner: PanopticEval::new(gt, pred),
-        })
+        let inner = match (gt, pred, classes) {
+            (Some(gt), Some(pred), None) => PanopticEval::new(
+                dataset_arg(gt, gt_folder, "gt")?,
+                dataset_arg(pred, pred_folder, "pred")?,
+            ),
+            (None, None, Some(classes)) if gt_folder.is_none() && pred_folder.is_none() => {
+                PanopticEval::with_categories(classes_arg(classes)?.to_categories())
+            }
+            _ => {
+                return Err(pyo3::exceptions::PyTypeError::new_err(
+                    "PanopticEval takes a ground truth and predictions, or classes= alone to be \
+                     given images by update()",
+                ));
+            }
+        };
+        Ok(PyPanopticEval { inner })
+    }
+
+    /// Match a batch of images and keep their counts, not their maps.
+    ///
+    /// ``gt`` and ``pred`` are two lists of the same length, one item per
+    /// image, paired by position. An item is a dict with:
+    ///
+    /// - ``segmentation``: an ``(H, W)`` integer array of segment ids. ``0``
+    ///   and ``-1`` are void, a pixel in no segment.
+    /// - ``segments_info``: a list of dicts, one per segment, with ``id`` and
+    ///   ``category_id``, and for ground truth optionally ``iscrowd``. A
+    ///   segment's area is its pixels in the map: an ``area`` is not read,
+    ///   since the map may have been resized.
+    /// - ``image_id``, optional.
+    ///
+    /// Model outputs go in as they are. What Hugging Face's
+    /// ``post_process_panoptic_segmentation`` returns is such a dict, with
+    /// ``label_id`` for ``category_id``. Detectron2's ``(panoptic_seg,
+    /// segments_info)`` pair is read too, and so is its output dict, which
+    /// holds the pair as ``panoptic_seg``. Any other key is ignored. A map is
+    /// a numpy array or anything ``numpy.asarray`` reads, such as a CPU
+    /// tensor.
+    ///
+    /// Images need no ids: each is then a new image. When every item has an
+    /// ``image_id``, on either side, an image seen again replaces its earlier
+    /// counts.
+    ///
+    /// The maps are read under the GIL. ``evaluate()`` must run again after an
+    /// update for the readers other than ``compute()``.
+    ///
+    /// Raises ``KeyError`` for a segment on either side whose category is not
+    /// in ``classes``; ``ValueError`` for lists of different lengths, maps of
+    /// different sizes, an id in a map that its ``segments_info`` does not
+    /// list, a predicted segment without pixels, a segment with id 0, one
+    /// image twice in an update, and ids on only some items; ``TypeError`` for
+    /// an item of the wrong kind and a map that does not hold integers; and
+    /// ``RuntimeError`` for an evaluator made with ``gt`` and ``pred``, and
+    /// for image ids in some updates and none in others. The evaluator is then
+    /// as it was.
+    fn update(&mut self, gt: &Bound<'_, PyAny>, pred: &Bound<'_, PyAny>) -> PyResult<()> {
+        let (Some(gt), Some(pred)) = (record_list(gt), record_list(pred)) else {
+            return Err(pyo3::exceptions::PyTypeError::new_err(format!(
+                "update() takes two lists with one item per image, got {} and {}",
+                type_name(gt),
+                type_name(pred)
+            )));
+        };
+        if gt.len() != pred.len() {
+            return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                "gt has {} items and pred has {}: the lists match by position, one item per image",
+                gt.len(),
+                pred.len()
+            )));
+        }
+        let (gt, pred) = (image_sides(&gt, "gt")?, image_sides(&pred, "pred")?);
+        for (i, (gt, pred)) in gt.iter().zip(&pred).enumerate() {
+            let (g, p) = (gt.map.shape(), pred.map.shape());
+            if g != p {
+                return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                    "gt[{i}] is a map of {} by {} and pred[{i}] one of {} by {}: both maps of an \
+                     image have its size",
+                    g[0], g[1], p[0], p[1]
+                )));
+            }
+        }
+        let maps: Vec<_> = (gt.iter().zip(&pred))
+            .map(|(gt, pred)| (gt.map.map(), pred.map.map()))
+            .collect();
+        let updates: Vec<ImageUpdate<'_>> = (gt.iter().zip(&pred).zip(&maps))
+            .map(|((gt, pred), (gt_map, pred_map))| {
+                let mut update = ImageUpdate::new(gt_map, &gt.segments, pred_map, &pred.segments);
+                if let Some(id) = gt.id {
+                    update = update.image_id(id);
+                }
+                if let Some(id) = pred.id {
+                    update = update.pred_image_id(id);
+                }
+                update
+            })
+            .collect();
+        // The maps may be numpy's memory, so they are read under the GIL —
+        // see the GIL rule in `mask.rs`.
+        self.inner.update_images(&updates).map_err(to_pyerr)
+    }
+
+    /// Fold ``other``'s images into this evaluator, as if they had been given
+    /// here: one rank of a sharded run merging the others.
+    ///
+    /// When the images carry ids, an image in both keeps ``other``'s counts.
+    /// When neither evaluator's do, ``other``'s are numbered after this one's
+    /// and every image is kept, so the ranks must have been fed different
+    /// images.
+    ///
+    /// Raises ``ValueError`` when the two have different classes, and
+    /// ``RuntimeError`` when the images of one carry ids and the other's do
+    /// not, and for an evaluator made with ``gt`` and ``pred``. This evaluator
+    /// is then as it was.
+    fn merge(slf: &Bound<'_, Self>, other: &Bound<'_, PyPanopticEval>) -> PyResult<()> {
+        if slf.is(other) {
+            return Err(pyo3::exceptions::PyValueError::new_err(
+                "an evaluator cannot merge with itself; merge takes the other shards",
+            ));
+        }
+        let theirs = other.borrow().inner.clone();
+        slf.borrow_mut().inner.merge(theirs).map_err(to_pyerr)
+    }
+
+    fn __reduce__<'py>(slf: &Bound<'py, Self>) -> PyResult<Bound<'py, PyAny>> {
+        let py = slf.py();
+        let bytes = PyBytes::new(py, &slf.borrow().inner.to_bytes().map_err(to_pyerr)?);
+        let restore = slf.get_type().getattr("_from_bytes")?;
+        (restore, (bytes,)).into_pyobject(py).map(Bound::into_any)
+    }
+
+    /// Restore a pickled evaluator.
+    #[staticmethod]
+    fn _from_bytes(data: &[u8]) -> PyResult<Self> {
+        PanopticEval::from_bytes(data)
+            .map(|inner| PyPanopticEval { inner })
+            .map_err(to_pyerr)
     }
 
     #[doc = "Evaluate every ground-truth image against its prediction.
@@ -153,7 +409,8 @@ impl PyPanopticEval {
 Images run in parallel without the GIL. Raises ``ValueError`` on the
 inputs panopticapi rejects: an image with no prediction, a predicted
 segment in the JSON but not the PNG or the other way around, an unknown
-prediction category, or label maps of different sizes."]
+prediction category, or label maps of different sizes. In a loop, sums the
+images given to ``update()`` so far; ``RuntimeError`` before the first."]
     fn evaluate(&mut self, py: Python<'_>) -> PyResult<()> {
         let inner = &mut self.inner;
         py.detach(|| inner.run()).map_err(to_pyerr)
@@ -303,7 +560,8 @@ fn pq_compute(
     gt_folder: Option<PathBuf>,
     pred_folder: Option<PathBuf>,
 ) -> PyResult<Py<PyAny>> {
-    let mut ev = PyPanopticEval::new(gt_json_file, pred_json_file, gt_folder, pred_folder)?;
+    let (gt, pred) = (Some(gt_json_file), Some(pred_json_file));
+    let mut ev = PyPanopticEval::new(gt, pred, None, gt_folder, pred_folder)?;
     ev.run(py)?;
     ev.results(py)
 }

@@ -1479,7 +1479,7 @@ impl LabelArray<'_> {
 
 /// `obj` as a [`LabelArray`]. Shape and pixel order are the caller's to
 /// compare: a pair of maps need only agree with each other.
-fn label_array<'py>(obj: &Bound<'py, PyAny>, name: &str) -> PyResult<LabelArray<'py>> {
+pub(crate) fn label_array<'py>(obj: &Bound<'py, PyAny>, name: &str) -> PyResult<LabelArray<'py>> {
     let Ok(arr) = obj.cast::<numpy::PyUntypedArray>() else {
         return Err(pyo3::exceptions::PyTypeError::new_err(format!(
             "{name} must be a numpy integer array (a label map), got {}",
@@ -1504,7 +1504,7 @@ fn label_array<'py>(obj: &Bound<'py, PyAny>, name: &str) -> PyResult<LabelArray<
     match contiguous_array::<i64, numpy::IxDyn>(obj, name, b"iub")? {
         Some(a) => Ok(LabelArray::I64(a)),
         None => Err(pyo3::exceptions::PyTypeError::new_err(format!(
-            "{name} has dtype {}; a label map holds integer class ids",
+            "{name} has dtype {}; a label map holds integer ids",
             arr.dtype()
         ))),
     }

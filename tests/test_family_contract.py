@@ -65,6 +65,16 @@ def _panoptic():
     return panoptic.PanopticEval(_gt(), _gt())
 
 
+def _native_panoptic():
+    return panoptic.PanopticEval(classes=[{"id": 1, "name": "thing", "isthing": 1}])
+
+
+def _update_native_panoptic(ev):
+    image = (np.ones((4, 4), dtype=np.int32), [{"id": 1, "category_id": 1}])
+    ev.update([image], [image])
+    ev.evaluate()
+
+
 def _semantic():
     return semantic.SemanticEval(["a", "b"])
 
@@ -88,6 +98,7 @@ FAMILIES = {
     "detection": (_detection, _run_detection),
     "detection-native": (_native_detection, _update_native_detection),
     "panoptic": (_panoptic, lambda ev: ev.evaluate()),
+    "panoptic-native": (_native_panoptic, _update_native_panoptic),
     "semantic": (_semantic, _update_semantic),
     "tracking": (_tracking, _update_tracking),
 }
@@ -109,6 +120,9 @@ RESULT_READERS = {
     ],
 }
 RESULT_READERS["semantic"].append("compute")
+# Before the first image a loop has nothing to evaluate, so `compute()` and
+# `evaluate()` raise too.
+RESULT_READERS["panoptic-native"] = [*RESULT_READERS["panoptic"], "compute", "evaluate"]
 
 # ``COCOeval`` members that answer before a run the way pycocotools' do, or
 # with an empty value and a ``CallOrderWarning``; ``tests/test_run_state.py``
@@ -151,7 +165,10 @@ NOT_RESULT_READERS = {
         "slice_by",
         "tide_errors",
     },
-    "panoptic": {"evaluate", "run", "provenance", "reference_deviations"},
+    # `update` and `merge` raise on an evaluator over two datasets, in
+    # tests/test_native_panoptic.py.
+    "panoptic": {"evaluate", "run", "update", "merge", "provenance", "reference_deviations"},
+    "panoptic-native": {"run", "update", "merge", "provenance", "reference_deviations"},
     "semantic": {
         "update",
         "update_png",
@@ -220,7 +237,7 @@ def test_every_reader_has_a_row(family):
     assert known - public == set(), "a row names a member that is gone"
 
 
-@pytest.mark.parametrize("family", ["detection", "panoptic", "semantic"])
+@pytest.mark.parametrize("family", ["detection", "panoptic", "panoptic-native", "semantic"])
 def test_results_carries_the_same_three_keys(family):
     make, step = FAMILIES[family]
     ev = make()
@@ -271,7 +288,7 @@ REPORT_MEMBERS = {
     "save",
     "load",
 }
-COMPUTING = ["detection-native", "panoptic", "semantic", "tracking"]
+COMPUTING = ["detection-native", "panoptic", "panoptic-native", "semantic", "tracking"]
 
 
 def _computed(family):
@@ -295,7 +312,7 @@ def test_compute_returns_the_one_report(family):
     assert all(isinstance(c, np.ndarray) and c.dtype == np.float64 for c in report.curves.values())
 
 
-@pytest.mark.parametrize("family", ["panoptic", "semantic"])
+@pytest.mark.parametrize("family", ["panoptic", "panoptic-native", "semantic"])
 def test_a_report_agrees_with_the_readers_it_replaces(family):
     """`compute()` is the readers in one object: the table `summary_lines()` gives,
     the deviations, and `report()`'s metrics with None for its -1."""

@@ -28,6 +28,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   list; `Classes.with_oid_hierarchy` adds the one in an Open Images file. `expand_dt=True`
   expands predictions too, and `Annotations` and dict items take a `group_of` column.
 - **`DetectionEval` takes `kpt_oks_sigmas`**, for a skeleton other than COCO's 17 keypoints.
+- **`PanopticEval` runs in a validation loop**: `PanopticEval(classes=...)`, then
+  `update(gt, pred)` per batch, `merge`, and `compute`. An image is a map of segment ids
+  and its `segments_info`, so Hugging Face and Detectron2 outputs go in as they are. The
+  numbers are the file run's. In Rust, `PanopticEval::update_images`.
 
 ### Changed
 

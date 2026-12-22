@@ -6,8 +6,9 @@ instances and sky and road as regions. Its metric is **panoptic quality (PQ)**
 ([Kirillov et al., CVPR 2019](https://arxiv.org/abs/1801.00868)), and the
 reference implementation is
 [panopticapi](https://github.com/cocodataset/panopticapi). hotcoco computes PQ
-with the same rules and the same numbers, from the same files or from
-annotations that carry masks, and reports it in the same
+with the same rules and the same numbers, from the same files, from
+annotations that carry masks, or from a model's output in a validation loop, and
+reports it in the same
 [`EvalReport`](results.md#the-evaluation-report) shape as detection.
 
 ## What PQ measures
@@ -106,6 +107,79 @@ stuff) for the things and stuff splits. Without it a category is scored in
 panopticapi would not have evaluated the file at all — see
 [provenance](results.md#check-provenance-before-you-publish-a-number).
 
+## Evaluate from a validation loop
+
+`PanopticEval(classes=...)` takes the images a loop produces, one batch at a
+time, and keeps only their counts:
+
+```python
+import json
+
+from hotcoco import panoptic
+
+categories = json.load(open("panoptic_val2017.json"))["categories"]
+ev = panoptic.PanopticEval(classes=categories)
+
+for images, targets in loader:
+    ev.update(targets, model(images))
+
+report = ev.compute()
+report.metrics["PQ"]
+```
+
+`update` takes two lists with one item per image. An item is a map of segment
+ids and a list that says what each id is:
+
+```python
+target = {
+    "segmentation": segment_ids,          # (H, W) integers; 0 is void
+    "segments_info": [
+        {"id": 1, "category_id": 1},
+        {"id": 2, "category_id": 119, "iscrowd": 0},
+    ],
+}
+```
+
+The outputs of two libraries go in as they are:
+
+=== "Hugging Face"
+
+    ```python
+    preds = processor.post_process_panoptic_segmentation(outputs, target_sizes=sizes)
+    ev.update(targets, preds)
+    ```
+
+=== "Detectron2"
+
+    ```python
+    ev.update(targets, model(inputs))      # each output holds a "panoptic_seg" pair
+    ```
+
+The categories must be the ones in `classes`: map a model's own label ids to the
+dataset's first if they differ. A target read from a COCO panoptic PNG needs its
+colors turned into ids, `R + 256 * G + 65536 * B`, which is panopticapi's
+`rgb2id`. Resize the prediction to the target, or both to one size: the two maps
+of an image must have the same shape.
+
+On several processes, give each its share of the images and merge:
+
+```python
+shards = gather(ev)                        # evaluators pickle
+for shard in shards[1:]:
+    shards[0].merge(shard)
+report = shards[0].compute()
+```
+
+Give each target an `image_id` when a sampler repeats images to fill the last
+batch: a repeated image then counts once. [`update`](../api/panoptic.md#update)
+has every rule.
+
+On the same pixels the numbers are the ones the files give, with two rules of
+its own. A segment's area is its pixels in the map, where the file run follows
+panopticapi and reads the ground truth's from the JSON. And a map that holds an id
+its `segments_info` does not list is refused on both sides, where the file run
+lets a ground-truth one through.
+
 ## The report
 
 `compute()` returns a [`Report`](../api/report.md), the result every family
@@ -192,4 +266,5 @@ evaluable category — hotcoco reports `-1.0` with `n = 0` instead of failing.
 PQ, SQ, and RQ match panopticapi on COCO panoptic val2017 to the last
 printed digit, with every per-category count identical — the figures are in
 [Panoptic parity](../benchmarks.md#panoptic). The same comparison runs in CI
-on synthetic label maps that exercise every rule above.
+on synthetic label maps that exercise every rule above, and holds the loop to the
+file run on the same maps.

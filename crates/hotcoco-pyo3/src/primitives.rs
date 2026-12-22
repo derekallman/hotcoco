@@ -501,13 +501,22 @@ fn overlaps_arg(obj: &Bound<'_, PyAny>) -> PyResult<Overlaps> {
 /// A `segments_info` list: a list or tuple of dicts, each read by the record
 /// rules ([`py_to_segment`]).
 fn segments_arg(obj: &Bound<'_, PyAny>, name: &str) -> PyResult<Vec<SegmentInfo>> {
+    segments_with(obj, name, py_to_segment)
+}
+
+/// [`segments_arg`], each dict read by `read`.
+pub(crate) fn segments_with(
+    obj: &Bound<'_, PyAny>,
+    name: &str,
+    read: impl Fn(&Bound<'_, PyDict>) -> PyResult<SegmentInfo>,
+) -> PyResult<Vec<SegmentInfo>> {
     let list = record_list(obj).ok_or_else(|| {
         pyo3::exceptions::PyTypeError::new_err(format!(
             "{name} must be a list of segments_info dicts, got {}",
             type_name(obj)
         ))
     })?;
-    dict_list(&list, name, py_to_segment)
+    dict_list(&list, name, read)
 }
 
 #[pyfunction]

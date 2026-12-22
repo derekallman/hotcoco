@@ -13,9 +13,10 @@ deliberate allowance, described below, for results that were silently wrong.
 | Extras on the shims | hotcoco's own methods on `COCOeval` and the 1.4 readers on the family evaluators: `results()`, `report()`, `summary_lines()`, `stats`, `tide_errors()`, and the like | Working through 1.6, a deprecation warning from 1.7, removed at 2.0. Their replacements are on the native API |
 
 The [data model](../api/data.md) — `Dataset`, `Annotations`, `Predictions`,
-`Image`, `Masks`, `Classes`, and `Class` — and
-[`detection.DetectionEval`](../api/detection.md), new in 1.6, are a preview of
-the native API that 2.0 is built on. Their names, arguments, and return shapes
+`Image`, `Masks`, `Classes`, and `Class` —
+[`detection.DetectionEval`](../api/detection.md), and
+[`PanopticEval(classes=...)`](../api/panoptic.md#update) with its `update` and
+`merge` are a preview of the native API that 2.0 is built on. Their names, arguments, and return shapes
 might change in a minor release before 2.0, and the changelog says so when
 they do. `COCO` and `COCOeval` are unchanged and remain the stable way to
 evaluate detection.
