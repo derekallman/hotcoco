@@ -19,7 +19,8 @@ use crate::convert::{
     record_list, type_name, with_context,
 };
 use crate::data::{
-    PyAnnotations, PyClasses, PyDataset, PyImage, PyMasks, PyPredictions, labels_arg, masks_arg,
+    Keywords, PyAnnotations, PyClasses, PyDataset, PyImage, PyMasks, PyPredictions, labels_arg,
+    masks_arg,
 };
 use crate::report::PyReport;
 use crate::{to_pyerr, warn_on_load};
@@ -332,6 +333,9 @@ classes : Classes, list of dict, or None, default None
     outside a fixed list raises ``KeyError``.
 iou_thrs : list of float or None, default None
     IoU thresholds. Default: the protocol's, ``0.50:0.05:0.95``.
+rec_thrs : list of float or None, default None
+    Recall thresholds AP averages precision over. Default: the protocol's
+    101 points, ``0.00:0.01:1.00``.
 max_dets : list of int or None, default None
     Detections kept per image. Default: ``[1, 10, 100]`` for COCO, ``[300]``
     for LVIS.
@@ -369,19 +373,20 @@ pub(crate) struct PyDetectionEval {
 #[pymethods]
 impl PyDetectionEval {
     #[new]
-    #[pyo3(signature = (
-        geometry, *, protocol="coco", classes=None, iou_thrs=None, max_dets=None,
-        area_ranges=None, use_cats=true
-    ))]
+    #[pyo3(
+        signature = (geometry, *, protocol="coco", classes=None, use_cats=true, **kwargs),
+        text_signature = "(geometry, *, protocol='coco', classes=None, iou_thrs=None, \
+                          rec_thrs=None, max_dets=None, area_ranges=None, use_cats=True)"
+    )]
     fn new(
         geometry: &str,
         protocol: &str,
         classes: Option<&Bound<'_, PyAny>>,
-        iou_thrs: Option<Vec<f64>>,
-        max_dets: Option<&Bound<'_, PyAny>>,
-        area_ranges: Option<&Bound<'_, PyDict>>,
         use_cats: bool,
+        kwargs: Option<&Bound<'_, PyDict>>,
     ) -> PyResult<Self> {
+        let axes = ["iou_thrs", "rec_thrs", "max_dets", "area_ranges"];
+        let axes = Keywords::read("DetectionEval", &axes, kwargs)?;
         let iou_type = IouType::from_geometry(geometry).map_err(to_pyerr)?;
         let mode = match protocol {
             "coco" => EvalMode::Coco,
@@ -394,10 +399,13 @@ impl PyDetectionEval {
             }
         };
         let mut params = mode.default_params(iou_type);
-        if let Some(thrs) = iou_thrs {
-            params.iou_thrs = thrs;
+        if let Some(thrs) = axes.get("iou_thrs") {
+            params.iou_thrs = f64_vec(thrs, "iou_thrs")?;
         }
-        if let Some(caps) = max_dets {
+        if let Some(thrs) = axes.get("rec_thrs") {
+            params.rec_thrs = f64_vec(thrs, "rec_thrs")?;
+        }
+        if let Some(caps) = axes.get("max_dets") {
             // A cap is read by the one integer rule, so a negative one is a
             // `ValueError` and not the `OverflowError` of a failed cast.
             let named = |e: PyErr| with_context(caps.py(), "max_dets", e);
@@ -406,9 +414,8 @@ impl PyDetectionEval {
                 .collect::<PyResult<_>>()
                 .map_err(named)?;
         }
-        if let Some(ranges) = area_ranges {
-            params.area_ranges = ranges
-                .iter()
+        if let Some(ranges) = axes.get("area_ranges") {
+            params.area_ranges = (ranges.cast::<PyDict>()?.iter())
                 .map(|(label, range)| {
                     Ok(hotcoco_core::AreaRange {
                         label: label.extract()?,

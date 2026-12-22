@@ -9,6 +9,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- **`DetectionEval` takes `rec_thrs`**, the recall thresholds AP averages over, as
+  `Params` does. A caller with its own grid, such as torchmetrics' `float32` one, gets
+  the numbers `COCOeval` gives for it.
+- **Reports have AR per class.** `report.per_class["person"]` holds `AR` beside `AP`,
+  from `DetectionEval.compute()` and `COCOeval.report()`. `results()` and
+  `get_results()` are unchanged.
+
 ### Changed
 
 ### Fixed

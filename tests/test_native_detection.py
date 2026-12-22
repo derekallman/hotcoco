@@ -264,11 +264,76 @@ def test_a_configuration_off_the_reference_warns_on_compute():
     assert report.provenance == "extension" and report.deviations
 
 
+def pycocotools_run(gt, dets, **params):
+    """pycocotools' box evaluation, summarized, with ``params`` set on it."""
+    from pycocotools.coco import COCO as PyCOCO
+    from pycocotools.cocoeval import COCOeval as PyCOCOeval
+
+    coco = PyCOCO()
+    coco.dataset = copy.deepcopy(gt)
+    coco.createIndex()
+    ev = PyCOCOeval(coco, coco.loadRes(copy.deepcopy(dets)), "bbox")
+    for name, value in params.items():
+        setattr(ev.params, name, value)
+    ev.evaluate()
+    ev.accumulate()
+    ev.summarize()
+    return ev
+
+
+F32_GRID = np.linspace(0, 1, 101, dtype=np.float32).astype(np.float64)
+SUMMARY_KEYS = ["AP", "AP50", "AP75", "APs", "APm", "APl", "AR1", "AR10", "AR100", "ARs", "ARm", "ARl"]
+
+
+@pytest.mark.filterwarnings("ignore::hotcoco.ReferenceDeviationWarning")
+@pytest.mark.parametrize("rec_thrs", [F32_GRID, F32_GRID.tolist(), [0.0, 0.5, 1.0], [0.9, 0.1, 0.1]])
+def test_recall_thresholds_give_the_numbers_pycocotools_gives(rec_thrs):
+    gt = random_dataset(26)
+    dets = random_detections(gt, 27)
+    want = pycocotools_run(gt, dets, recThrs=np.array(rec_thrs)).stats
+    ev = detection.DetectionEval("box", rec_thrs=rec_thrs)
+    ev.update(Dataset.from_dict(gt), Predictions.from_records(dets))
+    for held in (ev, pickle.loads(pickle.dumps(ev))):
+        report = held.compute()
+        assert [report.metrics[k] for k in SUMMARY_KEYS] == [None if v == -1 else v for v in want]
+        assert report.curves["rec_thrs"].tolist() == list(rec_thrs)
+    # Recalls here land on the default grid's points, so the rounding shows.
+    assert report.metrics["AP"] != native_report(gt, dets).metrics["AP"]
+    with pytest.raises(ValueError, match="rec_thrs"):
+        ev.merge(detection.DetectionEval("box", classes=gt["categories"]))
+
+
+@pytest.mark.parametrize("max_dets", [[1, 10, 100], [5, 2]])
+@pytest.mark.filterwarnings("ignore::hotcoco.ReferenceDeviationWarning")
+def test_per_class_rows_are_the_means_of_pycocotools_arrays(max_dets):
+    gt = random_dataset(28)
+    dets = [d for d in random_detections(gt, 29) if d["category_id"] != 3]  # a class found nowhere
+    py = pycocotools_run(gt, dets, maxDets=sorted([1, *max_dets])[-3:])
+
+    def mean(values):
+        return float(np.mean(values[values > -1]))
+
+    # Classes 5 and 6 have no ground truth, so nothing to score.
+    want = {
+        f"c{c}": {"AP": mean(py.eval["precision"][:, :, k, 0, -1]), "AR": mean(py.eval["recall"][:, k, 0, -1])}
+        for k, c in enumerate(py.params.catIds)
+        if c <= 4
+    }
+    assert want["c3"] == {"AP": 0.0, "AR": 0.0} and 0 < want["c1"]["AR"] < 1
+    report = native_report(gt, dets, max_dets=max_dets)
+    assert report.per_class == want
+    if max_dets[-1] == 100:
+        assert report.metrics["AR100"] == pytest.approx(np.mean([row["AR"] for row in want.values()]), abs=1e-12)
+
+
 @pytest.mark.parametrize(
     "kwargs, match",
     [
         ({"iou_thrs": []}, "iou_thrs is empty"),
-        ({"iou_thrs": [0.5, 1.5]}, "between 0 and 1"),
+        ({"iou_thrs": [0.5, 1.5]}, "iou_thrs must be between 0 and 1"),
+        ({"rec_thrs": []}, "rec_thrs is empty"),
+        ({"rec_thrs": [0.0, -0.1]}, "rec_thrs must be between 0 and 1"),
+        ({"rec_thrs": [float("nan")]}, "rec_thrs must be between 0 and 1"),
         ({"max_dets": []}, "max_dets is empty"),
         ({"area_ranges": {}}, "area_ranges is empty"),
         ({"area_ranges": {"all": (10.0, 1.0)}}, "lower bound"),

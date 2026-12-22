@@ -262,11 +262,11 @@ impl DetectionEval {
     ///
     /// # Errors
     ///
-    /// `Error::InvalidInput` for no IoU threshold, `max_dets` cap, or area
-    /// range, a threshold outside 0 to 1, an area range whose lower bound is
-    /// above its upper, two categories with one id, and
-    /// [`EvalMode::OpenImages`], which is not supported
-    /// yet: hierarchy expansion needs the whole ground truth before the first
+    /// `Error::InvalidInput` for no IoU threshold, recall threshold,
+    /// `max_dets` cap, or area range, a threshold outside 0 to 1, an area
+    /// range whose lower bound is above its upper, two categories with one
+    /// id, and [`EvalMode::OpenImages`], which is not supported yet:
+    /// hierarchy expansion needs the whole ground truth before the first
     /// image is matched.
     pub fn new(
         params: Params,
@@ -910,6 +910,12 @@ fn check_params(params: &Params) -> Result<()> {
     }
     if let Some(t) = params.iou_thrs.iter().find(|t| !(0.0..=1.0).contains(*t)) {
         return bad(format!("iou_thrs must be between 0 and 1, got {t}"));
+    }
+    if params.rec_thrs.is_empty() {
+        return bad("rec_thrs is empty: give at least one recall threshold".into());
+    }
+    if let Some(t) = params.rec_thrs.iter().find(|t| !(0.0..=1.0).contains(*t)) {
+        return bad(format!("rec_thrs must be between 0 and 1, got {t}"));
     }
     if params.max_dets.is_empty() {
         return bad("max_dets is empty: give at least one detection cap".into());

@@ -26,6 +26,7 @@ class DetectionEval:
         protocol: str = "coco",
         classes: Classes | list[dict[str, Any]] | None = None,
         iou_thrs: list[float] | None = None,
+        rec_thrs: list[float] | None = None,
         max_dets: Iterable[int] | None = None,
         area_ranges: dict[str, tuple[float, float]] | None = None,
         use_cats: bool = True,

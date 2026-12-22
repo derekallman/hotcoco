@@ -711,6 +711,14 @@ fn test_oid_hierarchy_evaluation() {
         (dog_ap - 1.0).abs() < 1e-6,
         "Dog AP should be 1.0, got {dog_ap:.6}"
     );
+    // The protocol has no AR, for the whole run or for a class.
+    let report = ev.report().unwrap();
+    assert!(!report.per_class.is_empty());
+    assert!(
+        report.per_class.values().all(|row| row.keys().eq(["AP"])),
+        "{:?}",
+        report.per_class
+    );
 }
 
 #[test]
