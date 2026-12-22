@@ -946,16 +946,17 @@ The metric set is listed in [The 13 LVIS metrics](../guide/lvis-open-images.md#t
 
 ### `LVIS`
 
-An alias for `COCO`, provided because `lvis-api` names its dataset class `LVIS`.
-Loading is identical.
+lvis-api's dataset class: a `COCO` with lvis-api's names, such as `get_ann_ids()` and
+`load_anns()`, which [go away on `COCO` in 2.0](../getting-started/migration.md#method-naming)
+and stay on `LVIS`. Loading is identical.
 
 ### `LVISResults`
 
 ```python
-hotcoco.LVISResults(lvis_gt: COCO, results, max_dets: int | None = 300) -> COCO
+hotcoco.LVISResults(lvis_gt: COCO, results, max_dets: int | None = 300) -> LVIS
 ```
 
-Returns a `COCO` detections object: `lvis_gt.load_res(results)` capped the way
+Returns an `LVIS` detections object: `lvis_gt.loadRes(results)` capped the way
 lvis-api's `LVISResults` caps it — each image's `max_dets` highest-scoring
 detections across every category, ties in results-file order. `max_dets=-1`
 or `None` keeps every detection, and an integral float such as `300.0` is
@@ -964,7 +965,7 @@ can call directly (`None` keeps every detection).
 
 `LVISeval` evaluates an `LVISResults` result as is, as lvis-api's `LVISEval`
 takes an `LVISResults` object unchanged, so `max_dets=1000` or `-1` holds
-through evaluation. Detections loaded with plain `load_res()` get lvis-api's
+through evaluation. Detections loaded with plain `loadRes()` get lvis-api's
 default instead: `LVISeval` caps them at 300 the same way when constructed,
 as lvis-api caps a results path or list it loads itself. The 300 does not
 follow `params.max_dets`, which lvis-api's `LVISEval` does not pass to

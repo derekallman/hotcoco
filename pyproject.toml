@@ -119,9 +119,12 @@ pythonpath = ["scripts"]
 # A hotcoco warning a test did not ask for fails it: a test that triggers one
 # on purpose catches it with `pytest.warns` or names it in a
 # `filterwarnings` mark, so a new warning stands out instead of joining a
-# summary of hundreds. The references' own deprecation notices are not ours.
+# summary of hundreds. The suite tests the names that go away in 2.0 until they do;
+# `tests/test_old_names.py` holds which calls warn. The references' own deprecation
+# notices are not ours.
 filterwarnings = [
     "error::hotcoco.HotcocoWarning",
+    "ignore::hotcoco.HotcocoDeprecationWarning",
     "ignore::DeprecationWarning:pycocotools",
     "ignore::DeprecationWarning:lvis",
 ]

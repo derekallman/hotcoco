@@ -2,9 +2,7 @@
 //!
 //! This is the compatibility surface: pycocotools' leniency (type dispatch in
 //! `iou`, `0`/`1` for a flag) lives here and only here, as thin wrappers over
-//! the strict kernels in [`crate::primitives`]. `mask.bbox_iou` is the primitive
-//! itself, registered under a second name — one-way path sugar, never the
-//! definition.
+//! the strict kernels in [`crate::primitives`].
 
 use hotcoco_core::mask as rmask;
 use hotcoco_core::mask::Order;
@@ -20,6 +18,7 @@ use crate::convert::{
     Flag, RleDict, boxes_arg, compressed_rle_to_py, extract_coco_rle, extract_rle_list, py_to_rle,
     rle_to_coco_py, shaped_array, type_name,
 };
+use crate::old_names::goes;
 use crate::primitives::{box_iou_matrix, rle_iou_matrix};
 use crate::to_pyerr;
 use std::time::{Duration, Instant};
@@ -502,13 +501,7 @@ fn batch_views<T>(
 // to_bbox / toBbox
 // ---------------------------------------------------------------------------
 
-/// Compute bounding box(es) from RLE mask(s).
-///
-/// Parameters
-/// ----------
-/// rle : dict or list[dict]
-///     Single RLE dict → numpy float64(4,).
-///     List of RLE dicts → numpy float64(N, 4).
+/// ``toBbox`` by another name.
 #[pyfunction]
 #[pyo3(signature = (rle=None, *, rleObjs=None))]
 // `rleObjs` is pycocotools' keyword, and PyO3 exposes Rust parameter names as
@@ -519,17 +512,17 @@ pub fn to_bbox(
     rle: Option<&Bound<'_, PyAny>>,
     rleObjs: Option<&Bound<'_, PyAny>>,
 ) -> PyResult<Py<PyAny>> {
-    let rle = &either_name(py, "to_bbox", ("rle", rle), ("rleObjs", rleObjs))?;
-    if let Ok(dict) = rle.cast::<PyDict>() {
-        let bbox = RleDict::read(dict)?.view()?.to_bbox().map_err(to_pyerr)?;
-        return Ok(PyArray1::from_vec(py, bbox.to_vec()).into_any().unbind());
-    }
-    let boxes = each_rle(rle, rmask::bboxes)?;
-    let n = boxes.len();
-    shaped_array(py, boxes.into_iter().flatten().collect(), [n, 4])
+    goes(py, "mask.to_bbox()", "toBbox()")?;
+    to_bbox_camel(py, rle, rleObjs)
 }
 
-/// Alias for `to_bbox` matching pycocotools naming.
+/// Compute bounding box(es) from RLE mask(s).
+///
+/// Parameters
+/// ----------
+/// rle : dict or list[dict]
+///     Single RLE dict → numpy float64(4,).
+///     List of RLE dicts → numpy float64(N, 4).
 #[pyfunction]
 #[pyo3(name = "toBbox", signature = (rle=None, *, rleObjs=None))]
 // `rleObjs` is pycocotools' keyword, and PyO3 exposes Rust parameter names as
@@ -541,7 +534,13 @@ pub fn to_bbox_camel(
     rleObjs: Option<&Bound<'_, PyAny>>,
 ) -> PyResult<Py<PyAny>> {
     let rle = &either_name(py, "toBbox", ("rle", rle), ("rleObjs", rleObjs))?;
-    to_bbox(py, Some(rle), None)
+    if let Ok(dict) = rle.cast::<PyDict>() {
+        let bbox = RleDict::read(dict)?.view()?.to_bbox().map_err(to_pyerr)?;
+        return Ok(PyArray1::from_vec(py, bbox.to_vec()).into_any().unbind());
+    }
+    let boxes = each_rle(rle, rmask::bboxes)?;
+    let n = boxes.len();
+    shaped_array(py, boxes.into_iter().flatten().collect(), [n, 4])
 }
 
 // ---------------------------------------------------------------------------
@@ -662,15 +661,16 @@ pub fn iou(
 #[pyfunction]
 #[pyo3(text_signature = "(xy, h, w)")]
 pub fn fr_poly(py: Python<'_>, xy: Vec<f64>, h: u32, w: u32) -> PyResult<Py<PyAny>> {
-    let rle = rmask::fr_poly(&xy, h, w).map_err(to_pyerr)?;
-    rle_to_coco_py(py, &rle)
+    goes(py, "mask.fr_poly()", "frPoly()")?;
+    fr_poly_camel(py, xy, h, w)
 }
 
-/// Alias for `fr_poly` matching pycocotools naming.
+/// `pycocotools._mask`'s `frPoly`.
 #[pyfunction]
 #[pyo3(name = "frPoly")]
 pub fn fr_poly_camel(py: Python<'_>, xy: Vec<f64>, h: u32, w: u32) -> PyResult<Py<PyAny>> {
-    fr_poly(py, xy, h, w)
+    let rle = rmask::fr_poly(&xy, h, w).map_err(to_pyerr)?;
+    rle_to_coco_py(py, &rle)
 }
 
 // ---------------------------------------------------------------------------
@@ -680,15 +680,16 @@ pub fn fr_poly_camel(py: Python<'_>, xy: Vec<f64>, h: u32, w: u32) -> PyResult<P
 #[pyfunction]
 #[pyo3(text_signature = "(bb, h, w)")]
 pub fn fr_bbox(py: Python<'_>, bb: [f64; 4], h: u32, w: u32) -> PyResult<Py<PyAny>> {
-    let rle = rmask::fr_bbox(&bb, h, w).map_err(to_pyerr)?;
-    rle_to_coco_py(py, &rle)
+    goes(py, "mask.fr_bbox()", "frBbox()")?;
+    fr_bbox_camel(py, bb, h, w)
 }
 
-/// Alias for `fr_bbox` matching pycocotools naming.
+/// `pycocotools._mask`'s `frBbox`.
 #[pyfunction]
 #[pyo3(name = "frBbox")]
 pub fn fr_bbox_camel(py: Python<'_>, bb: [f64; 4], h: u32, w: u32) -> PyResult<Py<PyAny>> {
-    fr_bbox(py, bb, h, w)
+    let rle = rmask::fr_bbox(&bb, h, w).map_err(to_pyerr)?;
+    rle_to_coco_py(py, &rle)
 }
 
 // ---------------------------------------------------------------------------
@@ -841,5 +842,19 @@ pub fn fr_py_objects_snake(
     w: Option<u32>,
     pyobj: Option<&Bound<'_, PyAny>>,
 ) -> PyResult<Py<PyAny>> {
+    goes(py, "mask.fr_py_objects()", "frPyObjects()")?;
     fr_py_objects(py, seg, h, w, pyobj)
+}
+
+/// ``primitives.bbox_iou`` by another path.
+#[pyfunction]
+#[pyo3(signature = (dt, gt, iscrowd=None), text_signature = "(dt, gt, iscrowd=None)")]
+pub fn bbox_iou(
+    py: Python<'_>,
+    dt: &Bound<'_, PyAny>,
+    gt: &Bound<'_, PyAny>,
+    iscrowd: Option<&Bound<'_, PyAny>>,
+) -> PyResult<Py<PyAny>> {
+    goes(py, "mask.bbox_iou()", "hotcoco.primitives.bbox_iou()")?;
+    crate::primitives::bbox_iou(py, dt, gt, iscrowd)
 }

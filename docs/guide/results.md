@@ -392,6 +392,7 @@ categories, each a subclass of `HotcocoWarning`:
 | `ConversionWarning` | A format converter imports part of its input, such as `COCO.from_cvat()` skipping shapes COCO cannot express |
 | `DatasetWarning` | A dataset loads with a problem the loader tolerated: duplicate annotation ids, a category without a name, a non-finite number in a file. The text stays on [`load_warnings`](../api/coco.md#load_warnings) |
 | `DropInWarning` | `init_as_pycocotools()` or `init_as_lvis()` runs after the real library was imported. A module that imported it already keeps the real one; see [Framework integrations](frameworks.md) |
+| `HotcocoDeprecationWarning` | The call uses a [name that goes away in 2.0](../getting-started/stability.md#names-that-go-away-in-20). The message says what to use instead |
 
 When the configuration is deliberate, such as a training loop that evaluates with
 `max_dets=[1, 10, 500]` every epoch, silence that category and keep the rest:
@@ -412,6 +413,10 @@ configuration:
 filterwarnings = ["error::hotcoco.ReferenceDeviationWarning"]
 ```
 
-A filter on `HotcocoWarning` reaches all four. It subclasses `UserWarning`, so a filter
+`HotcocoDeprecationWarning` is also a `DeprecationWarning`, so Python shows it for code in
+a script, a notebook, or a pytest run, and hides it for code in an imported module. To
+see every one, run `python -W default::DeprecationWarning script.py`.
+
+A filter on `HotcocoWarning` reaches them all. It subclasses `UserWarning`, so a filter
 written for `UserWarning` still catches them too. Every message starts with
 `hotcoco: `.

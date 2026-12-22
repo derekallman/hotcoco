@@ -30,6 +30,7 @@ PARAMS_FREE = {
     "iou_matrices": "read from the params evaluate() resolved",
     "coco_gt": "a dataset, which params do not change",
     "coco_dt": "a dataset, which params do not change",
+    "eval_mode": "the protocol the evaluator was made for, a field beside params",
     "hierarchy": "the Open Images hierarchy, a field beside params",
 }
 

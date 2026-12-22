@@ -22,6 +22,7 @@ use crate::convert::{
 };
 use crate::ids::{IdReader, id_py, told};
 use crate::native::{classes_arg, dict_image_id};
+use crate::old_names::goes;
 use crate::primitives::segments_with;
 use crate::report::PyReport;
 use crate::{
@@ -250,6 +251,18 @@ pub(crate) struct PyPanopticEval {
 }
 
 impl PyPanopticEval {
+    fn match_all(&mut self, py: Python<'_>) -> PyResult<()> {
+        let inner = &mut self.inner;
+        py.detach(|| inner.run()).map_err(to_pyerr)
+    }
+
+    fn print_table(&self, py: Python<'_>) -> PyResult<()> {
+        for w in self.inner.reference_deviations() {
+            warn::<ReferenceDeviationWarning>(py, &w)?;
+        }
+        print_lines(py, &self.inner.summarize_lines())
+    }
+
     /// The result, or the `RuntimeError` every reader raises before
     /// `evaluate()`; `method` is the reader as the caller spelled it.
     fn check_evaluated(&self, method: &str) -> PyResult<&PanopticResult> {
@@ -426,8 +439,8 @@ segment in the JSON but not the PNG or the other way around, an unknown
 prediction category, or label maps of different sizes. In a loop, sums the
 images given to ``update()`` so far; ``RuntimeError`` before the first."]
     fn evaluate(&mut self, py: Python<'_>) -> PyResult<()> {
-        let inner = &mut self.inner;
-        py.detach(|| inner.run()).map_err(to_pyerr)
+        goes(py, "PanopticEval.evaluate()", "PanopticEval.compute()")?;
+        self.match_all(py)
     }
 
     #[doc = "Print the summary table — PQ, SQ, RQ, N for All, Things, Stuff — in
@@ -435,11 +448,13 @@ percent, as panopticapi prints it. Each entry of ``reference_deviations()``
 is emitted first as a ``ReferenceDeviationWarning``. Raises ``RuntimeError``
 before ``evaluate()``."]
     fn summarize(&mut self, py: Python<'_>) -> PyResult<()> {
+        goes(
+            py,
+            "PanopticEval.summarize()",
+            "print() on the Report from PanopticEval.compute()",
+        )?;
         self.check_evaluated("summarize()")?;
-        for w in self.inner.reference_deviations() {
-            warn::<ReferenceDeviationWarning>(py, &w)?;
-        }
-        print_lines(py, &self.inner.summarize_lines())
+        self.print_table(py)
     }
 
     #[doc = "The run as a ``Report``, evaluating first if ``evaluate()`` has not run:
@@ -449,22 +464,32 @@ split), PQ, SQ, and RQ per category in ``per_class``, the splits in
 report's ``deviations`` is emitted first as a ``ReferenceDeviationWarning``."]
     fn compute(&mut self, py: Python<'_>) -> PyResult<PyReport> {
         if self.inner.result().is_none() {
-            self.evaluate(py)?;
+            self.match_all(py)?;
         }
         PyReport::computed(py, &self.inner.report().map_err(to_pyerr)?)
     }
 
     #[doc = "The summary table as a list of strings, without printing it. Raises
 ``RuntimeError`` before ``evaluate()``."]
-    fn summary_lines(&self) -> PyResult<Vec<String>> {
+    fn summary_lines(&self, py: Python<'_>) -> PyResult<Vec<String>> {
+        goes(
+            py,
+            "PanopticEval.summary_lines()",
+            "str() of the Report from PanopticEval.compute()",
+        )?;
         self.check_evaluated("summary_lines()")?;
         Ok(self.inner.summarize_lines())
     }
 
     #[doc = "``evaluate()`` then ``summarize()``."]
     fn run(&mut self, py: Python<'_>) -> PyResult<()> {
-        self.evaluate(py)?;
-        self.summarize(py)
+        goes(
+            py,
+            "PanopticEval.run()",
+            "print() on the Report from PanopticEval.compute()",
+        )?;
+        self.match_all(py)?;
+        self.print_table(py)
     }
 
     #[getter]
@@ -472,7 +497,8 @@ report's ``deviations`` is emitted first as a ``ReferenceDeviationWarning``."]
 categories, then over things, then over stuff — ``panoptic.METRIC_NAMES``
 gives the order. ``-1.0`` where a split had no category to average. Raises
 ``RuntimeError`` before ``evaluate()``."]
-    fn stats(&self) -> PyResult<Vec<f64>> {
+    fn stats(&self, py: Python<'_>) -> PyResult<Vec<f64>> {
+        goes(py, "PanopticEval.stats", "Report.metrics")?;
         Ok(self.check_evaluated("stats")?.stats().to_vec())
     }
 
@@ -511,6 +537,7 @@ the counts beside it are all zero either way. Also carries ``provenance``,
 ``reference_deviations`` and ``hotcoco_version``. Raises ``RuntimeError``
 before ``evaluate()``."]
     fn results(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        goes(py, "PanopticEval.results()", "PanopticEval.compute()")?;
         // Checked here too, for the message every reader gives: core's names
         // Rust's `run()`, which in Python also prints the summary.
         self.check_evaluated("results()")?;
@@ -539,6 +566,7 @@ name for evaluable categories, and IoU, Acc, and Dice where computed), ``per_gro
 (``all``, ``things``, ``stuff`` with their ``n``), ``curves`` (empty) and
 ``params``. Raises ``RuntimeError`` before ``evaluate()``."]
     fn report(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        goes(py, "PanopticEval.report()", "PanopticEval.compute()")?;
         self.check_evaluated("report()")?;
         let report = self.inner.report().map_err(to_pyerr)?;
         serde_to_py(py, &report.legacy_value().map_err(to_pyerr)?)
@@ -546,13 +574,19 @@ name for evaluable categories, and IoU, Acc, and Dice where computed), ``per_gro
 
     #[doc = "Ways this run departs from what panopticapi would compute. Empty means
 the numbers are comparable to the reference. Readable before ``evaluate()``."]
-    fn reference_deviations(&self) -> Vec<String> {
-        self.inner.reference_deviations()
+    fn reference_deviations(&self, py: Python<'_>) -> PyResult<Vec<String>> {
+        goes(
+            py,
+            "PanopticEval.reference_deviations()",
+            "Report.deviations",
+        )?;
+        Ok(self.inner.reference_deviations())
     }
 
     #[doc = "``'parity_verified'`` or ``'extension'`` — see ``reference_deviations()``.
 Readable before ``evaluate()``."]
-    fn provenance(&self) -> PyResult<String> {
+    fn provenance(&self, py: Python<'_>) -> PyResult<String> {
+        goes(py, "PanopticEval.provenance()", "Report.provenance")?;
         provenance_str(self.inner.provenance())
     }
 }

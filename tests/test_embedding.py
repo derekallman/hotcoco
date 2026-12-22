@@ -109,6 +109,7 @@ class TestQuietSummary:
         ev = tie_sensitive_eval(20)
         with warnings.catch_warnings():
             warnings.simplefilter("error")
+            warnings.simplefilter("ignore", hotcoco.HotcocoDeprecationWarning)
             lines = ev.summary_lines()
         assert capsys.readouterr().out == ""
         assert len(lines) == 12
@@ -123,6 +124,7 @@ class TestQuietSummary:
         ev.accumulate()
         with warnings.catch_warnings():
             warnings.simplefilter("error")
+            warnings.simplefilter("ignore", hotcoco.HotcocoDeprecationWarning)
             ev.summary_lines()
         assert capsys.readouterr().out == ""
         assert any("max_dets differ" in d for d in ev.reference_deviations())

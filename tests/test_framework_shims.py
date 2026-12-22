@@ -11,14 +11,31 @@ may claim a framework works only as far as this file runs its calls.
 from __future__ import annotations
 
 import copy
+import functools
 import json
 import pickle
 import re
 import sys
+import warnings
 
 import hotcoco
 import numpy as np
 import pytest
+
+# No call a framework makes uses a name that goes away in 2.0.
+pytestmark = pytest.mark.filterwarnings("error::hotcoco.HotcocoDeprecationWarning")
+
+
+def old_names(test):
+    """For a test of what hotcoco adds, which may use the names that go away."""
+
+    @functools.wraps(test)
+    def quiet(*args, **kwargs):
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", hotcoco.HotcocoDeprecationWarning)
+            test(*args, **kwargs)
+
+    return quiet
 
 
 def _ours(name: str) -> bool:
@@ -286,10 +303,12 @@ def test_detectron2_max_dets_summarize(shims, ann_file):
     assert coco_eval.stats[0] == pytest.approx(1.0)
     # So does `summary_lines()`, which computes `stats` too.
     coco_eval.stats = "assigned"
-    coco_eval.summary_lines()
+    with pytest.warns(hotcoco.HotcocoDeprecationWarning, match="summary_lines"):
+        coco_eval.summary_lines()
     assert coco_eval.stats[0] == pytest.approx(1.0)
     # `run()` calls the subclass's steps, as lvis-api's `run()` does.
-    coco_eval.run()
+    with pytest.warns(hotcoco.HotcocoDeprecationWarning, match="run"):
+        coco_eval.run()
     assert coco_eval.stats[0] == 0.0 and coco_eval.stats[1] == pytest.approx(1.0)
 
 
@@ -300,7 +319,8 @@ def test_params_thresholds_are_arrays_under_the_pycocotools_names():
     assert isinstance(p.iouThrs, np.ndarray) and p.iouThrs.dtype == np.float64
     assert isinstance(p.recThrs, np.ndarray) and p.recThrs.shape == (101,)
     assert (0.75 == p.iouThrs).nonzero()[0].tolist() == [5]
-    assert isinstance(p.iou_thrs, list) and p.iou_thrs == p.iouThrs.tolist()
+    with pytest.warns(hotcoco.HotcocoDeprecationWarning, match="iou_thrs"):
+        assert isinstance(p.iou_thrs, list) and p.iou_thrs == p.iouThrs.tolist()
 
 
 def test_detectron2_mask_calls(shims):
@@ -419,6 +439,7 @@ def _public_state(obj) -> dict:
 
 
 @pytest.mark.parametrize("clone", [copy.deepcopy, copy.copy, lambda o: pickle.loads(pickle.dumps(o))])
+@old_names
 def test_params_copies_carry_every_field(clone):
     """Every public attribute, so a field added to `Params` and not to its
     pickled state fails here."""
@@ -534,6 +555,7 @@ def test_an_evaluator_copy_is_at_the_same_step_with_the_same_results(clone, reac
 
 
 @pytest.mark.parametrize("clone", CLONES)
+@old_names
 def test_an_evaluator_copy_repeats_each_step_under_the_params_it_ran_with(clone, ann_file):
     ev = _evaluator(ann_file)
     ev.params.maxDets = [1, 10, 100]
@@ -550,6 +572,7 @@ def test_an_evaluator_copy_repeats_each_step_under_the_params_it_ran_with(clone,
 
 @pytest.mark.filterwarnings("ignore::hotcoco.ReferenceDeviationWarning")  # Open Images: an extension
 @pytest.mark.parametrize("clone", CLONES)
+@old_names
 def test_lvis_and_open_images_evaluator_copies(clone, ann_file, lvis_file):
     gt = hotcoco.COCO(lvis_file)
     lvis = hotcoco.LVISeval(gt, hotcoco.LVISResults(gt, _results()), "bbox")
@@ -605,8 +628,6 @@ def test_installing_a_shim_after_the_real_import_warns(no_reference_modules, rea
 
 def test_installing_a_shim_first_is_silent(no_reference_modules):
     """The documented order, and a second call, say nothing."""
-    import warnings
-
     with warnings.catch_warnings():
         warnings.simplefilter("error")
         for _ in range(2):

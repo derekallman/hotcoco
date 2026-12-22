@@ -495,7 +495,7 @@ def test_lvis_dropin_matches_lvis_api_spelling():
         from lvis import LVIS, LVISEval, LVISResults
 
         assert LVISEval is hotcoco.LVISeval
-        assert LVIS is hotcoco.COCO
+        assert LVIS is hotcoco.LVIS and issubclass(LVIS, hotcoco.COCO)
         assert LVISResults is hotcoco.LVISResults
     finally:
         for name in [name for name in sys.modules if name.split(".")[0] == "lvis"]:

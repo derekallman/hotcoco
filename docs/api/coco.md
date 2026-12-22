@@ -181,8 +181,9 @@ for w in coco.load_warnings:
 
 The query and load methods take an id-list argument the way pycocotools does: a
 single `int`, or any iterable of ints — a list, tuple, `set`, `dict.keys()`
-view, or numpy array. The snake_case methods, which are also lvis-api's names,
-take `None` as lvis-api does: no filter for `get_ann_ids`, `get_cat_ids`, and
+view, or numpy array. The snake_case methods, which are lvis-api's names and
+[go away on `COCO` in 2.0](../getting-started/migration.md#method-naming), take
+`None` as lvis-api does: no filter for `get_ann_ids`, `get_cat_ids`, and
 `get_img_ids`, and every record for `load_anns`, `load_cats`, and `load_imgs`.
 
 ### `get_ann_ids`

@@ -9,10 +9,15 @@ a ``UserWarning`` subclass and a filter matches by ``issubclass``.
 Python package, so a new warning without a row fails here. Neither a row nor a
 call site names the base, ``HotcocoWarning``: nothing emits it, so a filter on
 one category never has to catch another kind too.
+
+``HotcocoDeprecationWarning`` has one call site, ``goes`` in ``old_names.rs``, and one
+row here. ``tests/test_old_names.py`` has a row for every name that calls it.
 """
 
 from __future__ import annotations
 
+import contextlib
+import io
 import pickle
 import re
 import sys
@@ -31,6 +36,7 @@ from hotcoco import (
     ConversionWarning,
     DatasetWarning,
     DropInWarning,
+    HotcocoDeprecationWarning,
     HotcocoWarning,
     ReferenceDeviationWarning,
     panoptic,
@@ -41,6 +47,7 @@ from hotcoco import (
 PYO3_SRC = WORKSPACE / "crates" / "hotcoco-pyo3" / "src"
 LIB_RS = "crates/hotcoco-pyo3/src/lib.rs"
 FORMATS_RS = "crates/hotcoco-pyo3/src/formats.rs"
+OLD_NAMES_RS = "crates/hotcoco-pyo3/src/old_names.rs"
 LIVE_RS = "crates/hotcoco-pyo3/src/live.rs"
 PANOPTIC_RS = "crates/hotcoco-pyo3/src/panoptic.rs"
 SEMANTIC_RS = "crates/hotcoco-pyo3/src/semantic.rs"
@@ -79,7 +86,7 @@ def _gt():
 
 def _ev(**params):
     gt = _gt()
-    ev = COCOeval(gt, gt.load_res([DT]), "bbox")
+    ev = COCOeval(gt, gt.loadRes([DT]), "bbox")
     for name, value in params.items():
         setattr(ev.params, name, value)
     return ev
@@ -102,7 +109,8 @@ def _accumulated(**params):
 def _reevaluated():
     """Summarized, then evaluated again: the summary no longer describes the run."""
     ev = _accumulated()
-    ev.summary_lines()
+    with contextlib.redirect_stdout(io.StringIO()):
+        ev.summarize()
     ev.evaluate()
     return ev
 
@@ -248,13 +256,23 @@ SITES = [
     ),
 ]
 
+# The one category raised by `warn_as`, not `warn`: `create_exception!` gives a class one
+# base, and it has two, so it is no Rust type to name.
+OLD_NAME = pytest.param(
+    lambda _: _gt().load_res([DT]),
+    HotcocoDeprecationWarning,
+    r"COCO\.load_res\(\) goes away in hotcoco 2\.0; use loadRes\(\)$",
+    OLD_NAMES_RS,
+    id="old-name",
+)
+
 # Call sites no input reaches today, so no row can trigger them.
 # `SemanticEval.reference_deviations()` is always empty; when it gains an entry,
 # `test_semantic_has_no_deviation_yet` fails, and that entry gets a row in SITES.
 UNREACHABLE = Counter({SEMANTIC_RS: 1})
 
 
-@pytest.mark.parametrize(("trigger", "category", "match", "_file"), SITES)
+@pytest.mark.parametrize(("trigger", "category", "match", "_file"), [*SITES, OLD_NAME])
 def test_a_filter_on_the_category_catches_exactly_it(tmp_path, trigger, category, match, _file):
     with warnings.catch_warnings():
         warnings.simplefilter("error", category)
@@ -376,7 +394,11 @@ def test_every_call_site_has_a_row():
         name = path.relative_to(WORKSPACE).as_posix()
         in_source[name] = _py_warn_calls(text)
         raw += [f"{name}: {found}" for found in _py_raw_warnings(text)]
-    assert raw == [f"{LIB_RS}: PyErr::warn"], f"warnings raised outside `warn`: {raw}"
+    # `warn_as` holds the one `PyErr::warn`, and `old_names.rs` names its class's other base.
+    allowed = {f"{LIB_RS}: PyErr::warn": 1, f"{OLD_NAMES_RS}: PyDeprecationWarning": 2}
+    assert Counter(raw) == allowed, f"warnings raised outside `warn`: {raw}"
+    uncategorized = {name: len(re.findall(r"(?<!fn )\bwarn_as\b", _rust_code(text))) for name, text in _rust_sources()}
+    assert +Counter(uncategorized) == {LIB_RS: 1, OLD_NAMES_RS: 2}, "`warn_as` is for `warn` and `goes` alone"
     in_source = +in_source  # drop files with no call
     covered = Counter(param.values[3] for param in SITES) + UNREACHABLE
     assert in_source == covered, f"warning calls per file {dict(in_source)}, rows per file {dict(covered)}"
@@ -388,6 +410,7 @@ def test_semantic_has_no_deviation_yet():
     assert ev.reference_deviations() == []
     with warnings.catch_warnings():
         warnings.simplefilter("error")
+        warnings.simplefilter("ignore", HotcocoDeprecationWarning)
         ev.summarize()
 
 
@@ -422,7 +445,14 @@ def test_tracking_deviates_only_by_keeping_a_zero_confidence_row(capsys):
         assert whole.compute().provenance == "extension"
 
 
-LEAVES = (ReferenceDeviationWarning, CallOrderWarning, ConversionWarning, DatasetWarning, DropInWarning)
+LEAVES = (
+    ReferenceDeviationWarning,
+    CallOrderWarning,
+    ConversionWarning,
+    DatasetWarning,
+    DropInWarning,
+    HotcocoDeprecationWarning,
+)
 
 
 def test_the_categories_nest_under_user_warning():
@@ -450,7 +480,7 @@ def test_the_base_is_never_emitted():
         if isinstance(getattr(hotcoco, name), type) and issubclass(getattr(hotcoco, name), HotcocoWarning)
     }
     assert exported == {HotcocoWarning, *LEAVES}
-    assert {param.values[1] for param in SITES} == set(LEAVES)
+    assert {param.values[1] for param in [*SITES, OLD_NAME]} == set(LEAVES)
     named = [f"{name}: {found}" for name, text in _rust_sources() for found in _non_leaf_warnings(text)]
     assert named == [], f"`warn` calls that name no leaf category: {named}"
 

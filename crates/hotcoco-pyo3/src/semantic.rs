@@ -16,6 +16,7 @@ use hotcoco_core::metrics::semantic::boundary::DEFAULT_DILATION_RATIO;
 use hotcoco_core::semantic::{FolderPairing, METRIC_NAMES, SemanticEval};
 
 use crate::convert::{confusion_counts_to_py, is_bool, label_pair};
+use crate::old_names::goes;
 use crate::report::PyReport;
 use crate::{ReferenceDeviationWarning, print_lines, provenance_str, serde_to_py, to_pyerr, warn};
 
@@ -241,7 +242,8 @@ batch is one, and one per PNG pair."]
     #[doc = "The six headline values as fractions, in ``semantic.METRIC_NAMES``
 order: mIoU, fwIoU, mAcc, aAcc, mDice, mBIoU. ``-1.0`` for mBIoU when
 boundary IoU is off. Raises ``RuntimeError`` before the first update."]
-    fn stats(&self) -> PyResult<Vec<f64>> {
+    fn stats(&self, py: Python<'_>) -> PyResult<Vec<f64>> {
+        goes(py, "SemanticEval.stats", "Report.metrics")?;
         self.check_updated("stats")?;
         Ok(self.inner.stats().to_vec())
     }
@@ -251,6 +253,11 @@ percent, then the six means. Each entry of ``reference_deviations()`` is
 emitted first as a ``ReferenceDeviationWarning``. Raises ``RuntimeError``
 before the first update."]
     fn summarize(&self, py: Python<'_>) -> PyResult<()> {
+        goes(
+            py,
+            "SemanticEval.summarize()",
+            "print() on the Report from SemanticEval.compute()",
+        )?;
         self.check_updated("summarize()")?;
         for w in self.inner.reference_deviations() {
             warn::<ReferenceDeviationWarning>(py, &w)?;
@@ -270,7 +277,12 @@ and BIoU in ``per_class``, and the table ``summarize()`` prints as
 
     #[doc = "The table as a list of strings, without printing it. Raises
 ``RuntimeError`` before the first update."]
-    fn summary_lines(&self) -> PyResult<Vec<String>> {
+    fn summary_lines(&self, py: Python<'_>) -> PyResult<Vec<String>> {
+        goes(
+            py,
+            "SemanticEval.summary_lines()",
+            "str() of the Report from SemanticEval.compute()",
+        )?;
         self.check_updated("summary_lines()")?;
         Ok(self.inner.summarize_lines())
     }
@@ -282,6 +294,7 @@ class-id order of ``{\"name\", \"IoU\", \"Acc\", \"Dice\", \"BIoU\", \"tp\",
 ``n_images``, ``n_pixels``, ``provenance``, ``reference_deviations`` and
 ``hotcoco_version``. Raises ``RuntimeError`` before the first update."]
     fn results(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        goes(py, "SemanticEval.results()", "SemanticEval.compute()")?;
         self.check_updated("results()")?;
         serde_to_py(py, &self.inner.results())
     }
@@ -292,6 +305,7 @@ IoU is on), ``per_class`` (``IoU``, ``Acc``, ``Dice``, and ``BIoU`` by class
 name, computed values only), ``per_group`` (empty), ``curves`` (empty) and
 ``params``. Raises ``RuntimeError`` before the first update."]
     fn report(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        goes(py, "SemanticEval.report()", "SemanticEval.compute()")?;
         self.check_updated("report()")?;
         serde_to_py(py, &self.inner.report().legacy_value().map_err(to_pyerr)?)
     }
@@ -300,12 +314,18 @@ name, computed values only), ``per_group`` (empty), ``curves`` (empty) and
 means the numbers are comparable to the reference — every option here is a
 reference option with the reference's meaning. Boundary IoU follows its own
 paper rather than mmseg, which has none, so it is not a departure."]
-    fn reference_deviations(&self) -> Vec<String> {
-        self.inner.reference_deviations()
+    fn reference_deviations(&self, py: Python<'_>) -> PyResult<Vec<String>> {
+        goes(
+            py,
+            "SemanticEval.reference_deviations()",
+            "Report.deviations",
+        )?;
+        Ok(self.inner.reference_deviations())
     }
 
     #[doc = "``'parity_verified'`` or ``'extension'`` — see ``reference_deviations()``."]
-    fn provenance(&self) -> PyResult<String> {
+    fn provenance(&self, py: Python<'_>) -> PyResult<String> {
+        goes(py, "SemanticEval.provenance()", "Report.provenance")?;
         provenance_str(self.inner.provenance())
     }
 

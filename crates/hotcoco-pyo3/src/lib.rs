@@ -17,6 +17,7 @@ mod live;
 mod mask;
 mod metrics;
 mod native;
+mod old_names;
 mod panoptic;
 mod primitives;
 mod report;
@@ -112,9 +113,14 @@ pyo3::create_exception!(
 /// prefix is added here so every message carries it, and a downstream filter
 /// on `^hotcoco:` matches each one.
 pub(crate) fn warn<W: pyo3::PyTypeInfo>(py: Python<'_>, msg: &str) -> PyResult<()> {
+    warn_as(py, py.get_type::<W>().as_any(), msg)
+}
+
+/// [`warn`], for the one category that is no Rust type: `old_names::category`.
+pub(crate) fn warn_as(py: Python<'_>, category: &Bound<'_, PyAny>, msg: &str) -> PyResult<()> {
     let msg = std::ffi::CString::new(format!("hotcoco: {msg}"))
         .unwrap_or_else(|_| c"hotcoco: warning text contained a NUL byte".to_owned());
-    PyErr::warn(py, py.get_type::<W>().as_any(), &msg, 1)
+    PyErr::warn(py, category, &msg, 1)
 }
 
 /// Emit a just-loaded dataset's [`load_warnings`](hotcoco_core::COCO::load_warnings)
@@ -190,6 +196,7 @@ use convert::{
     dict_list, image_to_py, map_to_dict, merge_ann_dict_checked, py_to_annotation, py_to_category,
     py_to_dataset, py_to_image, py_to_record, rle_to_coco_py, shaped_array,
 };
+use old_names::goes;
 
 // ---------------------------------------------------------------------------
 // COCO
@@ -212,6 +219,38 @@ pub(crate) struct PyCOCO {
     /// Set at construction time or assign directly: ``coco.image_dir = "/data/images"``.
     #[pyo3(get, set)]
     image_dir: Option<String>,
+    /// Whether this is lvis-api's dataset, `LVIS`, or was made from one. The
+    /// snake_case names are lvis-api's own, so they stay on it.
+    lvis: bool,
+}
+
+/// lvis-api's dataset class: a ``COCO`` with lvis-api's names, such as
+/// ``get_ann_ids`` and ``load_anns``.
+///
+/// ``LVISResults`` makes one too.
+// A class of its own because its names outlive `COCO`'s copies of them. It adds none:
+// what a method such as `filter` derives from an `LVIS` is a `COCO`.
+#[pyclass(name = "LVIS", module = "hotcoco", extends = PyCOCO, subclass)]
+struct PyLvis;
+
+#[pymethods]
+impl PyLvis {
+    #[new]
+    #[pyo3(signature = (annotation_file=None, image_dir=None))]
+    fn new(
+        py: Python<'_>,
+        annotation_file: Option<&Bound<'_, PyAny>>,
+        image_dir: Option<String>,
+    ) -> PyResult<PyClassInitializer<Self>> {
+        PyCOCO::new(py, annotation_file, image_dir).map(Self::of)
+    }
+}
+
+impl PyLvis {
+    fn of(mut coco: PyCOCO) -> PyClassInitializer<Self> {
+        coco.lvis = true;
+        PyClassInitializer::from(coco).add_subclass(PyLvis)
+    }
 }
 
 /// An empty `collections.defaultdict(list)`, the type of pycocotools' and
@@ -239,6 +278,7 @@ impl PyCOCO {
         PyCOCO {
             live,
             image_dir: self.image_dir.clone(),
+            lvis: self.lvis,
         }
     }
 
@@ -266,7 +306,64 @@ impl PyCOCO {
         PyCOCO {
             live: live::LiveDataset::new(inner),
             image_dir: None,
+            lvis: false,
         }
+    }
+
+    /// The annotations with these ids, in the order given, or all of them.
+    fn annotations(&mut self, py: Python<'_>, ids: Option<IdList>) -> PyResult<Py<PyAny>> {
+        let inner = self.live.get(py)?;
+        let anns = match &ids {
+            Some(ids) => inner.load_anns(&ids.0),
+            None => inner.dataset.annotations.iter().collect(),
+        };
+        let list = PyList::new(
+            py,
+            anns.iter()
+                .map(|a| annotation_to_py(py, a))
+                .collect::<PyResult<Vec<_>>>()?,
+        )?;
+        Ok(list.into_any().unbind())
+    }
+
+    /// The categories with these ids, in the order given, or all of them.
+    fn categories(&mut self, py: Python<'_>, ids: Option<IdList>) -> PyResult<Py<PyAny>> {
+        let inner = self.live.get(py)?;
+        let cats = match &ids {
+            Some(ids) => inner.load_cats(&ids.0),
+            None => inner.dataset.categories.iter().collect(),
+        };
+        let list = PyList::new(
+            py,
+            cats.iter()
+                .map(|c| category_to_py(py, c))
+                .collect::<PyResult<Vec<_>>>()?,
+        )?;
+        Ok(list.into_any().unbind())
+    }
+
+    /// The images with these ids, in the order given, or all of them.
+    fn images(&mut self, py: Python<'_>, ids: Option<IdList>) -> PyResult<Py<PyAny>> {
+        let inner = self.live.get(py)?;
+        let imgs = match &ids {
+            Some(ids) => inner.load_imgs(&ids.0),
+            None => inner.dataset.images.iter().collect(),
+        };
+        let list = PyList::new(
+            py,
+            imgs.iter()
+                .map(|i| image_to_py(py, i))
+                .collect::<PyResult<Vec<_>>>()?,
+        )?;
+        Ok(list.into_any().unbind())
+    }
+
+    /// Warns that a snake_case spelling goes away, unless it is lvis-api's here.
+    fn snake_case(&self, py: Python<'_>, old: &str, instead: &str) -> PyResult<()> {
+        if self.lvis {
+            return Ok(());
+        }
+        goes(py, &format!("COCO.{old}()"), &format!("{instead}()"))
     }
 
     /// Another wrapper's data, read back first. For a method that reads two
@@ -373,9 +470,14 @@ impl PyCOCO {
         area_rng: Option<[f64; 2]>,
         iscrowd: Option<bool>,
     ) -> PyResult<Vec<u64>> {
-        let (img_ids, cat_ids) = (img_ids.unwrap_or_default(), cat_ids.unwrap_or_default());
-        let inner = self.live.get(py)?;
-        Ok(inner.get_ann_ids(&img_ids.0, &cat_ids.0, area_rng, iscrowd))
+        self.snake_case(py, "get_ann_ids", "getAnnIds")?;
+        self.get_ann_ids_camel(
+            py,
+            img_ids.unwrap_or_default(),
+            cat_ids.unwrap_or_default(),
+            area_rng.map(|range| AreaRng(Some(range))),
+            iscrowd.map(Flag),
+        )
     }
 
     #[pyo3(signature = (cat_nms=NameList::default(), sup_nms=NameList::default(), cat_ids=Some(IdList::default())))]
@@ -386,11 +488,8 @@ impl PyCOCO {
         sup_nms: NameList,
         cat_ids: Option<IdList>,
     ) -> PyResult<Vec<u64>> {
-        let cat_ids = cat_ids.unwrap_or_default();
-        let inner = self.live.get(py)?;
-        let cat_nms_ref: Vec<&str> = cat_nms.0.iter().map(String::as_str).collect();
-        let sup_nms_ref: Vec<&str> = sup_nms.0.iter().map(String::as_str).collect();
-        Ok(inner.get_cat_ids(&cat_nms_ref, &sup_nms_ref, &cat_ids.0))
+        self.snake_case(py, "get_cat_ids", "getCatIds")?;
+        self.get_cat_ids_camel(py, cat_nms, sup_nms, cat_ids.unwrap_or_default())
     }
 
     #[pyo3(signature = (img_ids=Some(IdList::default()), cat_ids=Some(IdList::default())))]
@@ -400,84 +499,33 @@ impl PyCOCO {
         img_ids: Option<IdList>,
         cat_ids: Option<IdList>,
     ) -> PyResult<Vec<u64>> {
-        let (img_ids, cat_ids) = (img_ids.unwrap_or_default(), cat_ids.unwrap_or_default());
-        let inner = self.live.get(py)?;
-        Ok(inner.get_img_ids(&img_ids.0, &cat_ids.0))
+        self.snake_case(py, "get_img_ids", "getImgIds")?;
+        self.get_img_ids_camel(py, img_ids.unwrap_or_default(), cat_ids.unwrap_or_default())
     }
 
     /// The annotations with these ids, in the order given. ``None`` or no
     /// argument loads every annotation, as lvis-api's ``load_anns`` does.
     #[pyo3(signature = (ids=None))]
     fn load_anns(&mut self, py: Python<'_>, ids: Option<IdList>) -> PyResult<Py<PyAny>> {
-        let inner = self.live.get(py)?;
-        let anns = match &ids {
-            Some(ids) => inner.load_anns(&ids.0),
-            None => inner.dataset.annotations.iter().collect(),
-        };
-        let list = PyList::new(
-            py,
-            anns.iter()
-                .map(|a| annotation_to_py(py, a))
-                .collect::<PyResult<Vec<_>>>()?,
-        )?;
-        Ok(list.into_any().unbind())
+        self.snake_case(py, "load_anns", "loadAnns")?;
+        self.annotations(py, ids)
     }
 
     /// The categories with these ids; ``None`` or no argument loads them all.
     #[pyo3(signature = (ids=None))]
     fn load_cats(&mut self, py: Python<'_>, ids: Option<IdList>) -> PyResult<Py<PyAny>> {
-        let inner = self.live.get(py)?;
-        let cats = match &ids {
-            Some(ids) => inner.load_cats(&ids.0),
-            None => inner.dataset.categories.iter().collect(),
-        };
-        let list = PyList::new(
-            py,
-            cats.iter()
-                .map(|c| category_to_py(py, c))
-                .collect::<PyResult<Vec<_>>>()?,
-        )?;
-        Ok(list.into_any().unbind())
+        self.snake_case(py, "load_cats", "loadCats")?;
+        self.categories(py, ids)
     }
 
     /// The images with these ids; ``None`` or no argument loads them all.
     #[pyo3(signature = (ids=None))]
     fn load_imgs(&mut self, py: Python<'_>, ids: Option<IdList>) -> PyResult<Py<PyAny>> {
-        let inner = self.live.get(py)?;
-        let imgs = match &ids {
-            Some(ids) => inner.load_imgs(&ids.0),
-            None => inner.dataset.images.iter().collect(),
-        };
-        let list = PyList::new(
-            py,
-            imgs.iter()
-                .map(|i| image_to_py(py, i))
-                .collect::<PyResult<Vec<_>>>()?,
-        )?;
-        Ok(list.into_any().unbind())
+        self.snake_case(py, "load_imgs", "loadImgs")?;
+        self.images(py, ids)
     }
 
-    /// Load detection results into a new COCO object.
-    ///
-    /// Accepts three input formats:
-    ///
-    /// - **str** — path to a JSON file containing a list of detection dicts.
-    /// - **list[dict]** — detection dicts already in memory.
-    /// - **numpy.ndarray** — any integer or float dtype, shape ``(N, 6)`` or ``(N, 7)``,
-    ///   with columns ``[image_id, x, y, w, h, score]`` or
-    ///   ``[image_id, x, y, w, h, score, category_id]``.
-    ///   Matches pycocotools ``loadNumpyAnnotations`` convention.
-    ///
-    /// ``segmentation``, with an array only: a list of ``N`` RLE or polygon
-    /// entries, one per row, for segm evaluation without a dict per detection.
-    /// Each row has a box, so its ``area`` is the box's, as for a dict that has
-    /// a ``bbox``; :meth:`update_anns` can replace it with the mask's.
-    ///
-    /// Returns a new ``COCO`` object containing the detections, with images and
-    /// categories copied from the ground truth. Missing fields (``area``,
-    /// ``segmentation``) are computed automatically.
-    ///
-    /// Also available as ``loadRes()`` (camelCase alias).
+    /// ``loadRes`` by another name.
     #[pyo3(signature = (res, *, segmentation=None))]
     fn load_res(
         &mut self,
@@ -485,33 +533,14 @@ impl PyCOCO {
         res: &Bound<'_, PyAny>,
         segmentation: Option<&Bound<'_, PyList>>,
     ) -> PyResult<PyCOCO> {
-        let inner = self.live.get(py)?;
-        // An array of boxes alone stays the columns it is, its records built
-        // only when something reads them; with masks, the records hold them.
-        // So does a results file of boxes alone.
-        if segmentation.is_none() {
-            let columns = match res.extract::<String>() {
-                // The file is read once, whichever way it loads.
-                Ok(path) => match hotcoco_core::DetectionColumns::from_results_file(
-                    Arc::clone(&inner),
-                    Path::new(&path),
-                )
-                .map_err(to_pyerr)?
-                {
-                    hotcoco_core::ResultsFile::Columns(columns) => Some(columns),
-                    hotcoco_core::ResultsFile::Records(coco) => {
-                        warn_on_load(py, coco.load_warnings())?;
-                        return Ok(self.derived(coco));
-                    }
-                },
-                Err(_) => columns_from_array(&inner, res, "load_res")?,
-            };
-            if let Some(columns) = columns {
-                warn_on_load(py, columns.load_warnings())?;
-                return Ok(self.derived_live(live::LiveDataset::columns(Arc::new(columns))));
-            }
-        }
-        Self::load_res_core(&inner, res, segmentation).map(|inner| self.derived(inner))
+        // lvis-api has no such method: there, `LVISResults` loads results.
+        let instead = if self.lvis {
+            "LVISResults()"
+        } else {
+            "loadRes()"
+        };
+        goes(py, "COCO.load_res()", instead)?;
+        self.load_res_camel(py, res, segmentation)
     }
 
     /// ``LVISResults``' loader: ``load_res`` then the per-image cap, on a
@@ -523,10 +552,11 @@ impl PyCOCO {
         py: Python<'_>,
         res: &Bound<'_, PyAny>,
         max_det: Option<usize>,
-    ) -> PyResult<PyCOCO> {
+    ) -> PyResult<Py<PyLvis>> {
         let inner = self.live.get(py)?;
-        Self::load_res_core(&inner, res, None)
-            .map(|inner| self.derived(inner.cap_detections_per_image(max_det)))
+        let results = Self::load_res_core(&inner, res, None)
+            .map(|inner| self.derived(inner.cap_detections_per_image(max_det)))?;
+        Py::new(py, PyLvis::of(results))
     }
 
     /// Keep each image's ``max_det`` highest-scoring annotations, across every
@@ -538,6 +568,11 @@ impl PyCOCO {
     /// 300-per-image cap, as lvis-api's ``LVISEval`` takes an ``LVISResults``
     /// unchanged. ``LVISResults(gt, results, max_dets=)`` is the same cap.
     fn cap_detections_per_image(slf: &Bound<'_, Self>, max_det: Option<usize>) -> PyResult<PyCOCO> {
+        goes(
+            slf.py(),
+            "COCO.cap_detections_per_image()",
+            "Predictions.top_k()",
+        )?;
         // Read back, then drop the borrow before detaching from the GIL, so a
         // call on this object from another thread is not refused meanwhile.
         let inner = Self::synced(slf)?;
@@ -586,6 +621,11 @@ impl PyCOCO {
         boxes: &Bound<'_, PyAny>,
         kwargs: Option<&Bound<'_, PyDict>>,
     ) -> PyResult<PyCOCO> {
+        goes(
+            cls.py(),
+            "COCO.from_arrays()",
+            "DetectionEval.update(), which takes the arrays of each image",
+        )?;
         let (mut ids, mut area, mut iscrowd, mut segmentation) = (None, None, None, None);
         for (key, value) in kwargs.into_iter().flatten() {
             let key: String = key.extract()?;
@@ -658,14 +698,8 @@ impl PyCOCO {
     /// ``{"size": [h, w], "counts": bytes}`` — so the result feeds straight
     /// into ``mask.decode`` / ``mask.area`` / ``mask.iou``.
     fn ann_to_rle(&mut self, py: Python<'_>, ann: &Bound<'_, PyDict>) -> PyResult<Py<PyAny>> {
-        let inner = self.live.get(py)?;
-        let annotation = py_to_annotation(ann)?;
-        match inner.ann_to_rle(&annotation) {
-            Some(rle) => rle_to_coco_py(py, &rle),
-            None => Err(pyo3::exceptions::PyValueError::new_err(
-                "Could not convert annotation to RLE (image not found?)",
-            )),
-        }
+        self.snake_case(py, "ann_to_rle", "annToRLE")?;
+        self.ann_to_rle_camel(py, ann)
     }
 
     fn ann_to_mask<'py>(
@@ -673,20 +707,12 @@ impl PyCOCO {
         py: Python<'py>,
         ann: &Bound<'py, PyDict>,
     ) -> PyResult<Py<PyArray2<u8>>> {
-        let inner = self.live.get(py)?;
-        let annotation = py_to_annotation(ann)?;
-        let rle = inner.ann_to_rle(&annotation).ok_or_else(|| {
-            pyo3::exceptions::PyValueError::new_err(
-                "Could not convert annotation to RLE (image not found?)",
-            )
-        })?;
-        let row_major = hotcoco_core::mask::decode_rows(&rle);
-        let flat = numpy::PyArray1::from_vec(py, row_major);
-        let arr = flat.reshape([rle.h as usize, rle.w as usize])?;
-        Ok(arr.unbind())
+        self.snake_case(py, "ann_to_mask", "annToMask")?;
+        self.ann_to_mask_camel(py, ann)
     }
 
     fn stats(&mut self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        goes(py, "COCO.stats()", "Dataset.stats()")?;
         let inner = self.live.get(py)?;
         let s = inner.stats();
         dataset_stats_to_py(py, &s, &IdNames::new())
@@ -699,6 +725,7 @@ impl PyCOCO {
     /// Returns a dict with ``"errors"``, ``"warnings"``, and ``"summary"`` keys.
     #[pyo3(signature = (dt=None))]
     fn healthcheck(slf: &Bound<'_, Self>, dt: Option<&Bound<'_, PyCOCO>>) -> PyResult<Py<PyAny>> {
+        goes(slf.py(), "COCO.healthcheck()", "Dataset.healthcheck()")?;
         // `dt` may be `slf` itself, so each is read back on its own borrow.
         let gt = Self::synced(slf)?;
         let report = match dt {
@@ -724,6 +751,7 @@ impl PyCOCO {
         area_rng: Option<[f64; 2]>,
         drop_empty_images: bool,
     ) -> PyResult<PyCOCO> {
+        goes(py, "COCO.filter()", "Dataset.filter()")?;
         let inner = self.live.get(py)?;
         let result = inner.filter(
             cat_ids.as_deref(),
@@ -741,6 +769,7 @@ impl PyCOCO {
     /// Raises `ValueError` if the taxonomies differ.
     #[classmethod]
     fn merge(cls: &Bound<'_, PyType>, datasets: Vec<Bound<'_, PyCOCO>>) -> PyResult<PyCOCO> {
+        goes(cls.py(), "COCO.merge()", "Dataset.concat()")?;
         // One object may be listed twice, so each is read back on its own borrow.
         let datasets = datasets
             .iter()
@@ -766,6 +795,7 @@ impl PyCOCO {
         test_frac: Option<f64>,
         seed: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Py<PyAny>> {
+        goes(py, "COCO.split()", "Dataset.split()")?;
         let seed = seed.map_or(Ok(42), |seed| convert::count_arg(seed, "seed"))?;
         let inner = self.live.get(py)?;
         let (train_ds, val_ds, test_ds) =
@@ -797,6 +827,7 @@ impl PyCOCO {
         frac: Option<f64>,
         seed: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<PyCOCO> {
+        goes(py, "COCO.sample()", "Dataset.sample()")?;
         let n = n.map(|n| convert::count_arg(n, "n")).transpose()?;
         let seed = seed.map_or(Ok(42), |seed| convert::count_arg(seed, "seed"))?;
         let inner = self.live.get(py)?;
@@ -806,6 +837,7 @@ impl PyCOCO {
 
     /// Serialize the dataset to a COCO-format JSON file.
     fn save(&mut self, py: Python<'_>, path: &str) -> PyResult<()> {
+        goes(py, "COCO.save()", "Dataset.save()")?;
         let inner = self.live.get(py)?;
         hotcoco_core::report::save_json(&inner.dataset, Path::new(path)).map_err(to_pyerr)
     }
@@ -829,13 +861,9 @@ impl PyCOCO {
     ) -> PyResult<Vec<u64>> {
         // pycocotools' spellings, accepted here and not on `get_ann_ids`:
         // `areaRng=[]` for no filter, `iscrowd=0`/`1` for the flag.
-        self.get_ann_ids(
-            py,
-            Some(imgIds),
-            Some(catIds),
-            areaRng.and_then(|r| r.0),
-            iscrowd.map(|f| f.0),
-        )
+        let (area_rng, iscrowd) = (areaRng.and_then(|r| r.0), iscrowd.map(|f| f.0));
+        let inner = self.live.get(py)?;
+        Ok(inner.get_ann_ids(&imgIds.0, &catIds.0, area_rng, iscrowd))
     }
 
     #[allow(non_snake_case)]
@@ -848,7 +876,10 @@ impl PyCOCO {
         supNms: NameList,
         catIds: IdList,
     ) -> PyResult<Vec<u64>> {
-        self.get_cat_ids(py, catNms, supNms, Some(catIds))
+        let inner = self.live.get(py)?;
+        let cat_nms: Vec<&str> = catNms.0.iter().map(String::as_str).collect();
+        let sup_nms: Vec<&str> = supNms.0.iter().map(String::as_str).collect();
+        Ok(inner.get_cat_ids(&cat_nms, &sup_nms, &catIds.0))
     }
 
     #[allow(non_snake_case)]
@@ -860,24 +891,44 @@ impl PyCOCO {
         imgIds: IdList,
         catIds: IdList,
     ) -> PyResult<Vec<u64>> {
-        self.get_img_ids(py, Some(imgIds), Some(catIds))
+        let inner = self.live.get(py)?;
+        Ok(inner.get_img_ids(&imgIds.0, &catIds.0))
     }
 
     #[pyo3(name = "loadAnns")]
     fn load_anns_camel(&mut self, py: Python<'_>, ids: IdList) -> PyResult<Py<PyAny>> {
-        self.load_anns(py, Some(ids))
+        self.annotations(py, Some(ids))
     }
 
     #[pyo3(name = "loadCats")]
     fn load_cats_camel(&mut self, py: Python<'_>, ids: IdList) -> PyResult<Py<PyAny>> {
-        self.load_cats(py, Some(ids))
+        self.categories(py, Some(ids))
     }
 
     #[pyo3(name = "loadImgs")]
     fn load_imgs_camel(&mut self, py: Python<'_>, ids: IdList) -> PyResult<Py<PyAny>> {
-        self.load_imgs(py, Some(ids))
+        self.images(py, Some(ids))
     }
 
+    /// Load detection results into a new COCO object.
+    ///
+    /// Accepts three input formats:
+    ///
+    /// - **str** — path to a JSON file containing a list of detection dicts.
+    /// - **list[dict]** — detection dicts already in memory.
+    /// - **numpy.ndarray** — any integer or float dtype, shape ``(N, 6)`` or ``(N, 7)``,
+    ///   with columns ``[image_id, x, y, w, h, score]`` or
+    ///   ``[image_id, x, y, w, h, score, category_id]``.
+    ///   Matches pycocotools ``loadNumpyAnnotations`` convention.
+    ///
+    /// ``segmentation``, with an array only: a list of ``N`` RLE or polygon
+    /// entries, one per row, for segm evaluation without a dict per detection.
+    /// Each row has a box, so its ``area`` is the box's, as for a dict that has
+    /// a ``bbox``; :meth:`update_anns` can replace it with the mask's.
+    ///
+    /// Returns a new ``COCO`` object containing the detections, with images and
+    /// categories copied from the ground truth. Missing fields (``area``,
+    /// ``segmentation``) are computed automatically.
     #[pyo3(name = "loadRes", signature = (res, *, segmentation=None))]
     fn load_res_camel(
         &mut self,
@@ -885,12 +936,48 @@ impl PyCOCO {
         res: &Bound<'_, PyAny>,
         segmentation: Option<&Bound<'_, PyList>>,
     ) -> PyResult<PyCOCO> {
-        self.load_res(py, res, segmentation)
+        if segmentation.is_some() {
+            goes(py, "loadRes(segmentation=)", "Predictions(masks=)")?;
+        }
+        let inner = self.live.get(py)?;
+        // An array of boxes alone stays the columns it is, its records built
+        // only when something reads them; with masks, the records hold them.
+        // So does a results file of boxes alone.
+        if segmentation.is_none() {
+            let columns = match res.extract::<String>() {
+                // The file is read once, whichever way it loads.
+                Ok(path) => match hotcoco_core::DetectionColumns::from_results_file(
+                    Arc::clone(&inner),
+                    Path::new(&path),
+                )
+                .map_err(to_pyerr)?
+                {
+                    hotcoco_core::ResultsFile::Columns(columns) => Some(columns),
+                    hotcoco_core::ResultsFile::Records(coco) => {
+                        warn_on_load(py, coco.load_warnings())?;
+                        return Ok(self.derived(coco));
+                    }
+                },
+                Err(_) => columns_from_array(&inner, res, "load_res")?,
+            };
+            if let Some(columns) = columns {
+                warn_on_load(py, columns.load_warnings())?;
+                return Ok(self.derived_live(live::LiveDataset::columns(Arc::new(columns))));
+            }
+        }
+        Self::load_res_core(&inner, res, segmentation).map(|inner| self.derived(inner))
     }
 
     #[pyo3(name = "annToRLE")]
     fn ann_to_rle_camel(&mut self, py: Python<'_>, ann: &Bound<'_, PyDict>) -> PyResult<Py<PyAny>> {
-        self.ann_to_rle(py, ann)
+        let inner = self.live.get(py)?;
+        let annotation = py_to_annotation(ann)?;
+        match inner.ann_to_rle(&annotation) {
+            Some(rle) => rle_to_coco_py(py, &rle),
+            None => Err(pyo3::exceptions::PyValueError::new_err(
+                "Could not convert annotation to RLE (image not found?)",
+            )),
+        }
     }
 
     #[pyo3(name = "annToMask")]
@@ -899,7 +986,17 @@ impl PyCOCO {
         py: Python<'py>,
         ann: &Bound<'py, PyDict>,
     ) -> PyResult<Py<PyArray2<u8>>> {
-        self.ann_to_mask(py, ann)
+        let inner = self.live.get(py)?;
+        let annotation = py_to_annotation(ann)?;
+        let rle = inner.ann_to_rle(&annotation).ok_or_else(|| {
+            pyo3::exceptions::PyValueError::new_err(
+                "Could not convert annotation to RLE (image not found?)",
+            )
+        })?;
+        let row_major = hotcoco_core::mask::decode_rows(&rle);
+        let flat = numpy::PyArray1::from_vec(py, row_major);
+        let arr = flat.reshape([rle.h as usize, rle.w as usize])?;
+        Ok(arr.unbind())
     }
 
     /// Convert this dataset to YOLO label format.
@@ -940,6 +1037,7 @@ impl PyCOCO {
     /// >>> print(stats)
     /// {'images': 5000, 'annotations': 36335, 'skipped_crowd': 446, 'skipped_no_bbox': 0}
     fn to_yolo<'py>(slf: &Bound<'py, Self>, output_dir: &str) -> PyResult<Bound<'py, PyDict>> {
+        goes(slf.py(), "COCO.to_yolo()", "Dataset.to_yolo()")?;
         let inner = Self::synced(slf)?;
         formats::write_yolo(slf.py(), &inner.dataset, Path::new(output_dir))
     }
@@ -984,6 +1082,7 @@ impl PyCOCO {
         yolo_dir: &str,
         images_dir: Option<&str>,
     ) -> PyResult<PyCOCO> {
+        goes(cls.py(), "COCO.from_yolo()", "Dataset.from_yolo()")?;
         let dataset = formats::read_yolo(cls.py(), Path::new(yolo_dir), images_dir.map(Path::new))?;
         PyCOCO::without_image_dir(cls.py(), dataset)
     }
@@ -1010,6 +1109,7 @@ impl PyCOCO {
     /// >>> print(stats)
     /// {'images': 5000, 'annotations': 36781, 'crowd_as_difficult': 446, 'skipped_no_bbox': 0}
     fn to_voc<'py>(slf: &Bound<'py, Self>, output_dir: &str) -> PyResult<Bound<'py, PyDict>> {
+        goes(slf.py(), "COCO.to_voc()", "Dataset.to_voc()")?;
         let inner = Self::synced(slf)?;
         formats::write_voc(slf.py(), &inner.dataset, Path::new(output_dir))
     }
@@ -1049,6 +1149,7 @@ impl PyCOCO {
     /// >>> coco.save("voc2012_as_coco.json")
     #[classmethod]
     fn from_voc(cls: &Bound<'_, PyType>, voc_dir: &str) -> PyResult<PyCOCO> {
+        goes(cls.py(), "COCO.from_voc()", "Dataset.from_voc()")?;
         let dataset = formats::read_voc(cls.py(), Path::new(voc_dir))?;
         PyCOCO::without_image_dir(cls.py(), dataset)
     }
@@ -1077,6 +1178,7 @@ impl PyCOCO {
     /// >>> print(stats)
     /// {'images': 5000, 'boxes': 446, 'polygons': 41420, 'skipped_no_geometry': 0, 'skipped_degenerate': 0}
     fn to_cvat<'py>(slf: &Bound<'py, Self>, output_path: &str) -> PyResult<Bound<'py, PyDict>> {
+        goes(slf.py(), "COCO.to_cvat()", "Dataset.to_cvat()")?;
         let inner = Self::synced(slf)?;
         formats::write_cvat(slf.py(), &inner.dataset, Path::new(output_path))
     }
@@ -1119,6 +1221,7 @@ impl PyCOCO {
     /// >>> coco.save("cvat_as_coco.json")
     #[classmethod]
     fn from_cvat(cls: &Bound<'_, PyType>, cvat_path: &str) -> PyResult<PyCOCO> {
+        goes(cls.py(), "COCO.from_cvat()", "Dataset.from_cvat()")?;
         let dataset = formats::read_cvat(cls.py(), Path::new(cvat_path))?;
         PyCOCO::without_image_dir(cls.py(), dataset)
     }
@@ -1149,6 +1252,7 @@ impl PyCOCO {
     /// >>> print(stats)
     /// {'images': 458, 'annotations': 18211, 'skipped_no_obb': 0}
     fn to_dota<'py>(slf: &Bound<'py, Self>, output_dir: &str) -> PyResult<Bound<'py, PyDict>> {
+        goes(slf.py(), "COCO.to_dota()", "Dataset.to_dota()")?;
         let inner = Self::synced(slf)?;
         formats::write_dota(slf.py(), &inner.dataset, Path::new(output_dir))
     }
@@ -1191,6 +1295,7 @@ impl PyCOCO {
         images_dir: Option<&str>,
         categories: Option<Vec<String>>,
     ) -> PyResult<PyCOCO> {
+        goes(cls.py(), "COCO.from_dota()", "Dataset.from_dota()")?;
         let dataset = formats::read_dota(
             cls.py(),
             Path::new(label_dir),
@@ -1232,6 +1337,7 @@ impl PyCOCO {
     /// >>> coco = COCO("instances_val2017.json")
     /// >>> stats = coco.to_oid("boxes.csv")
     fn to_oid<'py>(slf: &Bound<'py, Self>, output_csv: &str) -> PyResult<Bound<'py, PyDict>> {
+        goes(slf.py(), "COCO.to_oid()", "Dataset.to_oid()")?;
         let inner = Self::synced(slf)?;
         formats::write_oid(slf.py(), &inner.dataset, Path::new(output_csv))
     }
@@ -1286,6 +1392,7 @@ impl PyCOCO {
         class_descriptions: Option<&str>,
         images_dir: Option<&str>,
     ) -> PyResult<PyCOCO> {
+        goes(cls.py(), "COCO.from_oid()", "Dataset.from_oid()")?;
         let dataset = formats::read_oid(
             cls.py(),
             Path::new(csv_path),
@@ -1329,6 +1436,7 @@ impl PyCOCO {
         csv_path: &str,
         class_descriptions: Option<&str>,
     ) -> PyResult<PyCOCO> {
+        goes(py, "COCO.load_res_oid()", "Predictions.from_oid()")?;
         let inner = self.live.get(py)?;
         let anns = hotcoco_core::convert::oid_results_to_anns(
             &inner.dataset,
@@ -1361,12 +1469,13 @@ impl PyCOCO {
     /// last call. Raises ``ValueError`` naming the record and the field for a
     /// dict that cannot be read.
     fn create_index(&mut self, py: Python<'_>) -> PyResult<()> {
+        goes(py, "COCO.create_index()", "createIndex()")?;
         self.live.reindex(py)
     }
 
     #[pyo3(name = "createIndex")]
     fn create_index_camel(&mut self, py: Python<'_>) -> PyResult<()> {
-        self.create_index(py)
+        self.live.reindex(py)
     }
 
     /// Edit annotations that are already loaded, matched by ``id``, keeping
@@ -1419,6 +1528,11 @@ impl PyCOCO {
         ids: Option<&Bound<'_, PyAny>>,
         area: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<()> {
+        goes(
+            py,
+            "COCO.update_anns()",
+            "the `area` argument of Annotations and Predictions",
+        )?;
         match (anns, ids) {
             (Some(_), Some(_)) => Err(pyo3::exceptions::PyTypeError::new_err(
                 "update_anns: pass either a list of dicts or ids= with columns, not both",
@@ -1477,6 +1591,11 @@ impl PyCOCO {
     /// An empty list means the load was clean.
     #[getter]
     fn load_warnings(&mut self, py: Python<'_>) -> PyResult<Vec<String>> {
+        goes(
+            py,
+            "COCO.load_warnings",
+            "warnings.catch_warnings() around the load, which gives each as a DatasetWarning",
+        )?;
         self.live.load_warnings(py)
     }
 
@@ -1542,6 +1661,11 @@ impl PyCOCO {
     /// ``self.img_ann_map = self.imgToAnns`` and a read-only property would
     /// refuse that.
     fn __getattr__(&mut self, py: Python<'_>, name: &str) -> PyResult<Py<PyAny>> {
+        match name {
+            "img_ann_map" if !self.lvis => goes(py, "COCO.img_ann_map", "imgToAnns")?,
+            "cat_img_map" if !self.lvis => goes(py, "COCO.cat_img_map", "catToImgs")?,
+            _ => {}
+        }
         let which = match name {
             "imgToAnns" | "img_ann_map" => live::IndexMap::ImageToAnns,
             "catToImgs" | "cat_img_map" => live::IndexMap::CategoryToImages,
@@ -1874,6 +1998,24 @@ itself is a live object: assigning to its attributes configures the run."]
 #[derive(Clone)]
 struct PyParams {
     inner: hotcoco_core::Params,
+    /// Whether these are an LVIS evaluator's. The snake_case names are lvis-api's own,
+    /// so they stay on it.
+    lvis: bool,
+}
+
+impl PyParams {
+    fn of(inner: hotcoco_core::Params, mode: hotcoco_core::EvalMode) -> Self {
+        let lvis = mode == hotcoco_core::EvalMode::Lvis;
+        PyParams { inner, lvis }
+    }
+
+    /// Warns that a snake_case spelling goes away, unless it is lvis-api's here.
+    fn snake_case(&self, py: Python<'_>, old: &str, instead: &str) -> PyResult<()> {
+        if self.lvis {
+            return Ok(());
+        }
+        goes(py, &format!("Params.{old}"), instead)
+    }
 }
 
 #[pymethods]
@@ -1884,6 +2026,7 @@ impl PyParams {
         let iou = parse_iou_type(iou_type)?;
         Ok(PyParams {
             inner: hotcoco_core::Params::new(iou),
+            lvis: false,
         })
     }
 
@@ -1909,6 +2052,7 @@ impl PyParams {
         state.set_item("use_cats", p.use_cats)?;
         state.set_item("kpt_oks_sigmas", &p.kpt_oks_sigmas)?;
         state.set_item("expand_dt", p.expand_dt)?;
+        state.set_item("lvis", this.lvis)?;
         Ok((slf.get_type(), (p.iou_type.to_string(),), state)
             .into_pyobject(py)?
             .into_any())
@@ -1927,6 +2071,7 @@ impl PyParams {
             }
             Ok(())
         }
+        field(state, "lvis", &mut self.lvis)?;
         let p = &mut self.inner;
         field(state, "img_ids", &mut p.img_ids)?;
         field(state, "cat_ids", &mut p.cat_ids)?;
@@ -1947,63 +2092,67 @@ impl PyParams {
         Ok(())
     }
 
-    #[getter]
-    fn iou_type(&self) -> String {
+    // ---- pycocotools' names ----
+    #[getter(iouType)]
+    fn iou_type_camel(&self) -> String {
         self.inner.iou_type.to_string()
     }
-
-    #[setter]
-    fn set_iou_type(&mut self, val: &str) -> PyResult<()> {
+    #[setter(iouType)]
+    fn set_iou_type_camel(&mut self, val: &str) -> PyResult<()> {
         self.inner.iou_type = parse_iou_type(val)?;
         Ok(())
     }
-
-    #[getter]
-    fn img_ids(&self) -> Vec<u64> {
+    #[getter(imgIds)]
+    fn img_ids_camel(&self) -> Vec<u64> {
         self.inner.img_ids.clone()
     }
-    #[setter]
-    fn set_img_ids(&mut self, val: Vec<u64>) {
+    #[setter(imgIds)]
+    fn set_img_ids_camel(&mut self, val: Vec<u64>) {
         self.inner.img_ids = val;
     }
-    #[getter]
-    fn cat_ids(&self) -> Vec<u64> {
+    #[getter(catIds)]
+    fn cat_ids_camel(&self) -> Vec<u64> {
         self.inner.cat_ids.clone()
     }
-    #[setter]
-    fn set_cat_ids(&mut self, val: Vec<u64>) {
+    #[setter(catIds)]
+    fn set_cat_ids_camel(&mut self, val: Vec<u64>) {
         self.inner.cat_ids = val;
     }
-    #[getter]
-    fn iou_thrs(&self) -> Vec<f64> {
-        self.inner.iou_thrs.clone()
+    /// pycocotools' name and type: a numpy ``float64`` array, so
+    /// ``np.where(0.5 == params.iouThrs)`` works. ``iou_thrs`` is the list.
+    /// Read-only, since it is a copy: an edit in place would change nothing.
+    #[getter(iouThrs)]
+    fn iou_thrs_camel<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, numpy::PyArray1<f64>>> {
+        read_only_array(py, &self.inner.iou_thrs)
     }
-    #[setter]
-    fn set_iou_thrs(&mut self, val: Vec<f64>) {
+    #[setter(iouThrs)]
+    fn set_iou_thrs_camel(&mut self, val: Vec<f64>) {
         self.inner.iou_thrs = val;
     }
-    #[getter]
-    fn rec_thrs(&self) -> Vec<f64> {
-        self.inner.rec_thrs.clone()
+    /// pycocotools' name and type: a numpy ``float64`` array. ``rec_thrs`` is
+    /// the list. Read-only, as ``iouThrs`` is.
+    #[getter(recThrs)]
+    fn rec_thrs_camel<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, numpy::PyArray1<f64>>> {
+        read_only_array(py, &self.inner.rec_thrs)
     }
-    #[setter]
-    fn set_rec_thrs(&mut self, val: Vec<f64>) {
+    #[setter(recThrs)]
+    fn set_rec_thrs_camel(&mut self, val: Vec<f64>) {
         self.inner.rec_thrs = val;
     }
-    #[getter]
-    fn max_dets(&self) -> Vec<usize> {
+    #[getter(maxDets)]
+    fn max_dets_camel(&self) -> Vec<usize> {
         self.inner.max_dets.clone()
     }
-    #[setter]
-    fn set_max_dets(&mut self, val: Vec<usize>) {
+    #[setter(maxDets)]
+    fn set_max_dets_camel(&mut self, val: Vec<usize>) {
         self.inner.max_dets = val;
     }
-    #[getter]
-    fn area_rng(&self) -> Vec<[f64; 2]> {
+    #[getter(areaRng)]
+    fn area_rng_camel(&self) -> Vec<[f64; 2]> {
         self.inner.area_ranges.iter().map(|ar| ar.range).collect()
     }
-    #[setter]
-    fn set_area_rng(&mut self, val: Vec<[f64; 2]>) {
+    #[setter(areaRng)]
+    fn set_area_rng_camel(&mut self, val: Vec<[f64; 2]>) {
         // Preserve existing labels when lengths match; otherwise use empty string labels.
         let existing: Vec<String> = self
             .inner
@@ -2020,16 +2169,16 @@ impl PyParams {
             })
             .collect();
     }
-    #[getter]
-    fn area_rng_lbl(&self) -> Vec<String> {
+    #[getter(areaRngLbl)]
+    fn area_rng_lbl_camel(&self) -> Vec<String> {
         self.inner
             .area_ranges
             .iter()
             .map(|ar| ar.label.clone())
             .collect()
     }
-    #[setter]
-    fn set_area_rng_lbl(&mut self, val: Vec<String>) {
+    #[setter(areaRngLbl)]
+    fn set_area_rng_lbl_camel(&mut self, val: Vec<String>) {
         // Preserve existing ranges when lengths match; otherwise use zero ranges.
         let existing: Vec<[f64; 2]> = self.inner.area_ranges.iter().map(|ar| ar.range).collect();
         self.inner.area_ranges = val
@@ -2041,22 +2190,25 @@ impl PyParams {
             })
             .collect();
     }
-    #[getter]
-    fn use_cats(&self) -> bool {
+    #[getter(useCats)]
+    fn use_cats_camel(&self) -> bool {
         self.inner.use_cats
     }
-    #[setter]
-    fn set_use_cats(&mut self, val: &Bound<'_, PyAny>) -> PyResult<()> {
+    #[setter(useCats)]
+    fn set_use_cats_camel(&mut self, val: &Bound<'_, PyAny>) -> PyResult<()> {
         self.inner.use_cats = convert::extract_flag(val)?;
         Ok(())
     }
     #[getter]
-    fn expand_dt(&self) -> bool {
-        self.inner.expand_dt
+    fn expand_dt(&self, py: Python<'_>) -> PyResult<bool> {
+        goes(py, "Params.expand_dt", "DetectionEval(expand_dt=)")?;
+        Ok(self.inner.expand_dt)
     }
     #[setter]
-    fn set_expand_dt(&mut self, val: bool) {
+    fn set_expand_dt(&mut self, py: Python<'_>, val: bool) -> PyResult<()> {
+        goes(py, "Params.expand_dt", "DetectionEval(expand_dt=)")?;
         self.inner.expand_dt = val;
+        Ok(())
     }
     #[getter]
     fn kpt_oks_sigmas(&self) -> Vec<f64> {
@@ -2067,85 +2219,105 @@ impl PyParams {
         self.inner.kpt_oks_sigmas = val;
     }
 
-    // ---- camelCase aliases for pycocotools compatibility ----
+    // ---- lvis-api's names, which go away on other evaluators' params ----
     // PyO3 doesn't support macros or multiple #[getter] attrs on one method,
-    // so each alias forwards manually.
-    #[getter(iouType)]
-    fn iou_type_camel(&self) -> String {
-        self.iou_type()
+    // so each forwards by hand.
+    #[getter]
+    fn iou_type(&self, py: Python<'_>) -> PyResult<String> {
+        self.snake_case(py, "iou_type", "iouType")?;
+        Ok(self.iou_type_camel())
     }
-    #[setter(iouType)]
-    fn set_iou_type_camel(&mut self, val: &str) -> PyResult<()> {
-        self.set_iou_type(val)
+    #[setter]
+    fn set_iou_type(&mut self, py: Python<'_>, val: &str) -> PyResult<()> {
+        self.snake_case(py, "iou_type", "iouType")?;
+        self.set_iou_type_camel(val)
     }
-    #[getter(imgIds)]
-    fn img_ids_camel(&self) -> Vec<u64> {
-        self.img_ids()
+    #[getter]
+    fn img_ids(&self, py: Python<'_>) -> PyResult<Vec<u64>> {
+        self.snake_case(py, "img_ids", "imgIds")?;
+        Ok(self.img_ids_camel())
     }
-    #[setter(imgIds)]
-    fn set_img_ids_camel(&mut self, val: Vec<u64>) {
-        self.set_img_ids(val);
+    #[setter]
+    fn set_img_ids(&mut self, py: Python<'_>, val: Vec<u64>) -> PyResult<()> {
+        self.snake_case(py, "img_ids", "imgIds")?;
+        self.set_img_ids_camel(val);
+        Ok(())
     }
-    #[getter(catIds)]
-    fn cat_ids_camel(&self) -> Vec<u64> {
-        self.cat_ids()
+    #[getter]
+    fn cat_ids(&self, py: Python<'_>) -> PyResult<Vec<u64>> {
+        self.snake_case(py, "cat_ids", "catIds")?;
+        Ok(self.cat_ids_camel())
     }
-    #[setter(catIds)]
-    fn set_cat_ids_camel(&mut self, val: Vec<u64>) {
-        self.set_cat_ids(val);
+    #[setter]
+    fn set_cat_ids(&mut self, py: Python<'_>, val: Vec<u64>) -> PyResult<()> {
+        self.snake_case(py, "cat_ids", "catIds")?;
+        self.set_cat_ids_camel(val);
+        Ok(())
     }
-    /// pycocotools' name and type: a numpy ``float64`` array, so
-    /// ``np.where(0.5 == params.iouThrs)`` works. ``iou_thrs`` is the list.
-    /// Read-only, since it is a copy: an edit in place would change nothing.
-    #[getter(iouThrs)]
-    fn iou_thrs_camel<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, numpy::PyArray1<f64>>> {
-        read_only_array(py, &self.inner.iou_thrs)
+    #[getter]
+    fn iou_thrs(&self, py: Python<'_>) -> PyResult<Vec<f64>> {
+        self.snake_case(py, "iou_thrs", "iouThrs")?;
+        Ok(self.inner.iou_thrs.clone())
     }
-    #[setter(iouThrs)]
-    fn set_iou_thrs_camel(&mut self, val: Vec<f64>) {
-        self.set_iou_thrs(val);
+    #[setter]
+    fn set_iou_thrs(&mut self, py: Python<'_>, val: Vec<f64>) -> PyResult<()> {
+        self.snake_case(py, "iou_thrs", "iouThrs")?;
+        self.set_iou_thrs_camel(val);
+        Ok(())
     }
-    /// pycocotools' name and type: a numpy ``float64`` array. ``rec_thrs`` is
-    /// the list. Read-only, as ``iouThrs`` is.
-    #[getter(recThrs)]
-    fn rec_thrs_camel<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, numpy::PyArray1<f64>>> {
-        read_only_array(py, &self.inner.rec_thrs)
+    #[getter]
+    fn rec_thrs(&self, py: Python<'_>) -> PyResult<Vec<f64>> {
+        self.snake_case(py, "rec_thrs", "recThrs")?;
+        Ok(self.inner.rec_thrs.clone())
     }
-    #[setter(recThrs)]
-    fn set_rec_thrs_camel(&mut self, val: Vec<f64>) {
-        self.set_rec_thrs(val);
+    #[setter]
+    fn set_rec_thrs(&mut self, py: Python<'_>, val: Vec<f64>) -> PyResult<()> {
+        self.snake_case(py, "rec_thrs", "recThrs")?;
+        self.set_rec_thrs_camel(val);
+        Ok(())
     }
-    #[getter(maxDets)]
-    fn max_dets_camel(&self) -> Vec<usize> {
-        self.max_dets()
+    #[getter]
+    fn max_dets(&self, py: Python<'_>) -> PyResult<Vec<usize>> {
+        self.snake_case(py, "max_dets", "maxDets")?;
+        Ok(self.max_dets_camel())
     }
-    #[setter(maxDets)]
-    fn set_max_dets_camel(&mut self, val: Vec<usize>) {
-        self.set_max_dets(val);
+    #[setter]
+    fn set_max_dets(&mut self, py: Python<'_>, val: Vec<usize>) -> PyResult<()> {
+        self.snake_case(py, "max_dets", "maxDets")?;
+        self.set_max_dets_camel(val);
+        Ok(())
     }
-    #[getter(areaRng)]
-    fn area_rng_camel(&self) -> Vec<[f64; 2]> {
-        self.area_rng()
+    #[getter]
+    fn area_rng(&self, py: Python<'_>) -> PyResult<Vec<[f64; 2]>> {
+        self.snake_case(py, "area_rng", "areaRng")?;
+        Ok(self.area_rng_camel())
     }
-    #[setter(areaRng)]
-    fn set_area_rng_camel(&mut self, val: Vec<[f64; 2]>) {
-        self.set_area_rng(val);
+    #[setter]
+    fn set_area_rng(&mut self, py: Python<'_>, val: Vec<[f64; 2]>) -> PyResult<()> {
+        self.snake_case(py, "area_rng", "areaRng")?;
+        self.set_area_rng_camel(val);
+        Ok(())
     }
-    #[getter(areaRngLbl)]
-    fn area_rng_lbl_camel(&self) -> Vec<String> {
-        self.area_rng_lbl()
+    #[getter]
+    fn area_rng_lbl(&self, py: Python<'_>) -> PyResult<Vec<String>> {
+        self.snake_case(py, "area_rng_lbl", "areaRngLbl")?;
+        Ok(self.area_rng_lbl_camel())
     }
-    #[setter(areaRngLbl)]
-    fn set_area_rng_lbl_camel(&mut self, val: Vec<String>) {
-        self.set_area_rng_lbl(val);
+    #[setter]
+    fn set_area_rng_lbl(&mut self, py: Python<'_>, val: Vec<String>) -> PyResult<()> {
+        self.snake_case(py, "area_rng_lbl", "areaRngLbl")?;
+        self.set_area_rng_lbl_camel(val);
+        Ok(())
     }
-    #[getter(useCats)]
-    fn use_cats_camel(&self) -> bool {
-        self.use_cats()
+    #[getter]
+    fn use_cats(&self, py: Python<'_>) -> PyResult<bool> {
+        self.snake_case(py, "use_cats", "useCats")?;
+        Ok(self.use_cats_camel())
     }
-    #[setter(useCats)]
-    fn set_use_cats_camel(&mut self, val: &Bound<'_, PyAny>) -> PyResult<()> {
-        self.set_use_cats(val)
+    #[setter]
+    fn set_use_cats(&mut self, py: Python<'_>, val: &Bound<'_, PyAny>) -> PyResult<()> {
+        self.snake_case(py, "use_cats", "useCats")?;
+        self.set_use_cats_camel(val)
     }
 }
 
@@ -2331,12 +2503,7 @@ impl PyCOCOeval {
     /// Wrap a core evaluator: a fresh `params` object mirroring its state and
     /// no cached `.eval`. The one place the cache-reset invariant is spelled.
     fn from_inner(py: Python<'_>, inner: hotcoco_core::COCOeval) -> PyResult<Self> {
-        let params = Py::new(
-            py,
-            PyParams {
-                inner: inner.params.clone(),
-            },
-        )?;
+        let params = Py::new(py, PyParams::of(inner.params.clone(), inner.eval_mode))?;
         Ok(PyCOCOeval {
             inner,
             params,
@@ -2368,6 +2535,25 @@ impl PyCOCOeval {
             .inner
             .clone_from(&self.inner.params);
         out
+    }
+
+    fn is_lvis(&self) -> bool {
+        self.inner.eval_mode == hotcoco_core::EvalMode::Lvis
+    }
+
+    /// Warns that one of lvis-api's names goes away, unless this is its evaluator.
+    fn lvis_name(&self, py: Python<'_>, old: &str, instead: &str) -> PyResult<()> {
+        if self.is_lvis() {
+            return Ok(());
+        }
+        goes(py, old, instead)
+    }
+
+    /// One of the evaluator's datasets, sharing its data.
+    fn dataset(&self, coco: &Arc<hotcoco_core::COCO>) -> PyCOCO {
+        let mut dataset = PyCOCO::shared(Arc::clone(coco));
+        dataset.lvis = self.is_lvis();
+        dataset
     }
 
     /// Why the last `accumulate()` does not describe the current run, when
@@ -2443,6 +2629,18 @@ impl PyCOCOeval {
             ));
         }
 
+        let py = coco_gt.py();
+        if lvis_style {
+            goes(py, "COCOeval(lvis_style=True)", "LVISEval()")?;
+        }
+        if oid_style || hierarchy.is_some() {
+            goes(
+                py,
+                "COCOeval(oid_style=, hierarchy=)",
+                "DetectionEval(protocol=\"openimages\")",
+            )?;
+        }
+
         let iou = parse_iou_type(&iou_type)?;
         // Each dataset is read back on its own borrow: `COCOeval(coco, coco)` is
         // one object twice.
@@ -2453,7 +2651,7 @@ impl PyCOCOeval {
         if !oid_style && !lvis_style {
             if let Some(columns) = PyCOCO::pending_columns(&coco_dt) {
                 let inner = hotcoco_core::COCOeval::new_columns(gt, columns, iou);
-                return Python::attach(|py| Self::from_inner(py, inner));
+                return Self::from_inner(py, inner);
             }
         }
         let dt = PyCOCO::synced(&coco_dt)?;
@@ -2470,7 +2668,7 @@ impl PyCOCOeval {
         } else {
             hotcoco_core::COCOeval::new(gt, dt, iou)
         };
-        Python::attach(|py| Self::from_inner(py, inner))
+        Self::from_inner(py, inner)
     }
 
     fn evaluate(&mut self, py: Python<'_>) -> PyResult<()> {
@@ -2579,6 +2777,11 @@ Use this instead of ``summarize()`` when you need to capture or restyle the outp
 ...     print(line)
 "]
     fn summary_lines(&mut self, py: Python<'_>) -> PyResult<Vec<String>> {
+        goes(
+            py,
+            "COCOeval.summary_lines()",
+            "str() of the Report from DetectionEval.compute()",
+        )?;
         self.assigned_stats = None;
         if self.inner.accumulated().is_none() {
             warn::<CallOrderWarning>(
@@ -2603,6 +2806,11 @@ Use this instead of ``summarize()`` when you need to capture or restyle the outp
 Equivalent to calling the three methods in sequence. Primarily used with
 LVIS pipelines (Detectron2, MMDetection) that expect a single ``run()`` call."]
     fn run(slf: &Bound<'_, Self>) -> PyResult<()> {
+        slf.borrow().lvis_name(
+            slf.py(),
+            "COCOeval.run()",
+            "evaluate(), accumulate(), and summarize()",
+        )?;
         // The binding's own three steps, not the core `run()`, which prints
         // with `println!` — see `print_lines`. Looked up on the object, so a
         // subclass's override of a step runs, as it does under lvis-api's
@@ -2618,12 +2826,14 @@ LVIS pipelines (Detectron2, MMDetection) that expect a single ``run()`` call."]
 
 Returns an empty list when not in OID mode or before ``evaluate()`` is called.
 Use this to distinguish expanded ancestor categories from the model's native classes."]
-    fn virtual_cat_names(&self) -> Vec<String> {
-        self.inner
+    fn virtual_cat_names(&self, py: Python<'_>) -> PyResult<Vec<String>> {
+        goes(py, "COCOeval.virtual_cat_names", "Report.per_class")?;
+        Ok(self
+            .inner
             .hierarchy
             .as_ref()
             .map(|h| h.virtual_names.values().cloned().collect())
-            .unwrap_or_default()
+            .unwrap_or_default())
     }
 
     #[doc = "Metric key names in canonical display order for this evaluation mode.
@@ -2634,10 +2844,11 @@ Standard COCO bbox/segm returns 12 keys, keypoints 10, LVIS 13.
 >>> ev.metric_keys()
 ['AP', 'AP50', 'AP75', 'APs', 'APm', 'APl', 'AR1', 'AR10', 'AR100', 'ARs', 'ARm', 'ARl']
 "]
-    fn metric_keys(&mut self, py: Python<'_>) -> Vec<String> {
-        self.with_params(py, |ev| {
+    fn metric_keys(&mut self, py: Python<'_>) -> PyResult<Vec<String>> {
+        goes(py, "COCOeval.metric_keys()", "Report.metrics")?;
+        Ok(self.with_params(py, |ev| {
             ev.metric_keys().into_iter().map(String::from).collect()
-        })
+        }))
     }
 
     #[doc = "The definition behind every metric key, in the same order as ``metric_keys()``.
@@ -2667,6 +2878,11 @@ Returns
 list of dict
     One dict per metric key, in canonical display order."]
     fn metric_defs(&mut self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        goes(
+            py,
+            "COCOeval.metric_defs()",
+            "Report.metrics and Report.params",
+        )?;
         let defs = self.with_params(py, |ev| ev.metric_defs());
         let list = PyList::empty(py);
         for d in defs {
@@ -2702,6 +2918,7 @@ per_class : bool
         prefix: Option<&str>,
         per_class: bool,
     ) -> PyResult<Py<PyAny>> {
+        self.lvis_name(py, "COCOeval.get_results()", "DetectionEval.compute()")?;
         let (results, refused) = self.with_params(py, |ev| {
             (
                 ev.get_results(prefix, per_class),
@@ -2726,6 +2943,7 @@ For LVIS it is lvis-api's ``print_results()`` table, line for line; otherwise on
 ``KEY = value`` line per metric. Must be called after ``summarize()`` (or
 ``run()``)."]
     fn print_results(&mut self, py: Python<'_>) -> PyResult<()> {
+        self.lvis_name(py, "COCOeval.print_results()", "summarize()")?;
         // Through Python's `print`, not the core `print_results` — see `print_lines`.
         // Through `with_params`, so a params edit since `accumulate()` retires
         // the summary here as it does in `get_results()`.
@@ -2785,6 +3003,7 @@ Returns
 dict
     Metrics, breakdowns, curves, provenance, and parameters."]
     fn report(&mut self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        goes(py, "COCOeval.report()", "DetectionEval.compute()")?;
         let report = self.with_params(py, |ev| ev.report()).map_err(to_pyerr)?;
         serde_to_py(py, &report.legacy_value().map_err(to_pyerr)?)
     }
@@ -2808,6 +3027,7 @@ Returns
 str
     ``'parity_verified'`` or ``'extension'``."]
     fn provenance(&mut self, py: Python<'_>) -> PyResult<String> {
+        goes(py, "COCOeval.provenance()", "Report.provenance")?;
         // Through `with_params`, so `ev.params.iouThrs = [...]` is visible here.
         // Reading `self.inner` directly returned `parity_verified` for a run that
         // was about to be an extension — the same defect `with_params` was
@@ -2826,9 +3046,10 @@ Returns
 -------
 bool
     ``True`` only when ``provenance()`` is ``'parity_verified'``."]
-    fn is_benchmark_standard(&mut self, py: Python<'_>) -> bool {
+    fn is_benchmark_standard(&mut self, py: Python<'_>) -> PyResult<bool> {
+        goes(py, "COCOeval.is_benchmark_standard()", "Report.provenance")?;
         // Through `with_params` for the same reason as `provenance()`.
-        self.with_params(py, |ev| ev.provenance().is_benchmark_standard())
+        Ok(self.with_params(py, |ev| ev.provenance().is_benchmark_standard()))
     }
 
     #[doc = "Ways this run's parameters depart from the reference configuration.
@@ -2853,8 +3074,9 @@ Examples
 >>> ev.run()
 >>> ev.reference_deviations()
 ['iou_thrs differ from default (0.50:0.05:0.95). ...']"]
-    fn reference_deviations(&mut self, py: Python<'_>) -> Vec<String> {
-        self.with_params(py, |ev| ev.reference_deviations())
+    fn reference_deviations(&mut self, py: Python<'_>) -> PyResult<Vec<String>> {
+        goes(py, "COCOeval.reference_deviations()", "Report.deviations")?;
+        Ok(self.with_params(py, |ev| ev.reference_deviations()))
     }
 
     #[doc = "Return evaluation results as a dict.
@@ -2881,6 +3103,7 @@ dict
     Serializable evaluation results."]
     #[pyo3(signature = (per_class=false))]
     fn results(&mut self, py: Python<'_>, per_class: bool) -> PyResult<Py<PyAny>> {
+        goes(py, "COCOeval.results()", "DetectionEval.compute()")?;
         let results = self
             .with_params(py, |ev| ev.results(per_class))
             .map_err(to_pyerr)?;
@@ -2908,6 +3131,7 @@ Example
 "]
     #[pyo3(signature = (path, per_class=false))]
     fn save_results(&mut self, py: Python<'_>, path: &str, per_class: bool) -> PyResult<()> {
+        goes(py, "COCOeval.save_results()", "Report.save()")?;
         let results = self
             .with_params(py, |ev| ev.results(per_class))
             .map_err(to_pyerr)?;
@@ -2946,6 +3170,7 @@ Examples
 >>> ev.f_scores(beta=2.0)   # recall-weighted"]
     #[pyo3(signature = (beta = 1.0))]
     fn f_scores(&mut self, py: Python<'_>, beta: f64) -> PyResult<Py<PyAny>> {
+        goes(py, "COCOeval.f_scores()", "DetectionEval.f_scores()")?;
         // NaN, zero, a negative, and infinity would each come back as a
         // score under a key like `FNaN` or `F-1`.
         if !(beta.is_finite() && beta > 0.0) {
@@ -2973,28 +3198,32 @@ Examples
     /// without copying it. Assigning to its ``dataset`` or calling its
     /// ``update_anns`` never reaches the evaluator; to evaluate against
     /// different ground truth, construct a new ``COCOeval``.
-    #[getter]
-    fn coco_gt(&self) -> PyCOCO {
-        PyCOCO::shared(Arc::clone(self.inner.coco_gt()))
-    }
-
     #[getter(cocoGt)]
     fn coco_gt_camel(&self) -> PyCOCO {
-        self.coco_gt()
+        self.dataset(self.inner.coco_gt())
+    }
+
+    /// ``cocoGt`` by another name.
+    #[getter]
+    fn coco_gt(&self, py: Python<'_>) -> PyResult<PyCOCO> {
+        goes(py, "COCOeval.coco_gt", "cocoGt")?;
+        Ok(self.coco_gt_camel())
     }
 
     /// The detection dataset this evaluator was built from.
     ///
     /// Each access returns a new object sharing the evaluator's data — see
-    /// ``coco_gt``.
-    #[getter]
-    fn coco_dt(&self) -> PyCOCO {
-        PyCOCO::shared(Arc::clone(self.inner.coco_dt()))
-    }
-
+    /// ``cocoGt``.
     #[getter(cocoDt)]
     fn coco_dt_camel(&self) -> PyCOCO {
-        self.coco_dt()
+        self.dataset(self.inner.coco_dt())
+    }
+
+    /// ``cocoDt`` by another name.
+    #[getter]
+    fn coco_dt(&self, py: Python<'_>) -> PyResult<PyCOCO> {
+        goes(py, "COCOeval.coco_dt", "cocoDt")?;
+        Ok(self.coco_dt_camel())
     }
 
     /// Pickle and ``copy.deepcopy``: the datasets and the ``params`` each step
@@ -3010,11 +3239,12 @@ Examples
                  it holds match results and no datasets to repeat the run on",
             )
         })?;
-        let params_obj = |p: hotcoco_core::Params| Py::new(py, PyParams { inner: p });
+        let mode = this.inner.eval_mode;
+        let params_obj = |p: hotcoco_core::Params| Py::new(py, PyParams::of(p, mode));
         let state = PyDict::new(py);
         state.set_item(
             "mode",
-            match this.inner.eval_mode {
+            match mode {
                 hotcoco_core::EvalMode::Coco => "coco",
                 hotcoco_core::EvalMode::Lvis => "lvis",
                 hotcoco_core::EvalMode::OpenImages => "oid",
@@ -3112,7 +3342,7 @@ Examples
             }
             if let Some(current) = params_at("params")? {
                 inner.params.clone_from(&current);
-                this.params.borrow_mut(py).inner = current;
+                *this.params.borrow_mut(py) = PyParams::of(current, inner.eval_mode);
             }
             this.eval_cache = None;
             this.eval_params = accumulated.map(|_| this.params.clone_ref(py));
@@ -3144,12 +3374,7 @@ Examples
     #[setter]
     fn set_params(&mut self, py: Python<'_>, params: &PyParams) -> PyResult<()> {
         self.inner.params = params.inner.clone();
-        self.params = Py::new(
-            py,
-            PyParams {
-                inner: params.inner.clone(),
-            },
-        )?;
+        self.params = Py::new(py, PyParams::of(params.inner.clone(), self.inner.eval_mode))?;
         // Deliberately does not invalidate `eval_cache`: `eval['params']` holds
         // the object `accumulate()` ran with (`eval_params`), as pycocotools
         // does, so a reassigned `params` only takes effect on the next
@@ -3186,6 +3411,11 @@ Examples
     /// ``evalImgs`` holds the same dicts in pycocotools' layout.
     #[getter]
     fn eval_imgs(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        self.lvis_name(
+            py,
+            "COCOeval.eval_imgs",
+            "evalImgs, which has None where there is nothing",
+        )?;
         eval_imgs_to_py(py, self.inner.eval_imgs().iter().map(Option::as_ref))
     }
 
@@ -3250,12 +3480,9 @@ Examples
             // `accumulate()` and `run()` always set `eval_params`; this only
             // covers a future mutation path that forgets to, with the params
             // the accumulation recorded.
-            (None, Some(eval)) => Py::new(
-                py,
-                PyParams {
-                    inner: eval.params.clone(),
-                },
-            )?,
+            (None, Some(eval)) => {
+                Py::new(py, PyParams::of(eval.params.clone(), self.inner.eval_mode))?
+            }
             // Nothing accumulated: `accumulated_eval_to_py` returns `None`.
             (None, None) => self.params.clone_ref(py),
         };
@@ -3313,6 +3540,11 @@ Example
         max_det: Option<usize>,
         min_score: Option<f64>,
     ) -> PyResult<Py<PyAny>> {
+        goes(
+            py,
+            "COCOeval.confusion_matrix()",
+            "DetectionEval.confusion_matrix()",
+        )?;
         let cm = self
             .with_params(py, |ev| {
                 py.detach(|| ev.confusion_matrix(iou_thr, max_det, min_score))
@@ -3360,6 +3592,7 @@ Example\n\
 "]
     #[pyo3(signature = (pos_thr=0.5, bg_thr=0.1))]
     fn tide_errors(&mut self, py: Python<'_>, pos_thr: f64, bg_thr: f64) -> PyResult<Py<PyAny>> {
+        goes(py, "COCOeval.tide_errors()", "DetectionEval.tide_errors()")?;
         let te = self
             .with_params(py, |ev| py.detach(|| ev.tide_errors(pos_thr, bg_thr)))
             .map_err(to_pyerr)?;
@@ -3408,6 +3641,7 @@ Example\n\
         n_bins: usize,
         iou_threshold: f64,
     ) -> PyResult<Py<PyAny>> {
+        goes(py, "COCOeval.calibration()", "DetectionEval.calibration()")?;
         let cal = self
             .with_params(py, |ev| py.detach(|| ev.calibration(n_bins, iou_threshold)))
             .map_err(to_pyerr)?;
@@ -3425,6 +3659,7 @@ Example\n\
     /// Returns a dict with one entry per slice plus ``"_overall"``.
     #[pyo3(signature = (slices))]
     fn slice_by(&mut self, py: Python<'_>, slices: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
+        goes(py, "COCOeval.slice_by()", "DetectionEval.slice_by()")?;
         use std::collections::HashMap;
 
         // If slices is callable, group images by return value
@@ -3506,6 +3741,11 @@ Example\n\
         iou_thr: f64,
         score_thr: f64,
     ) -> PyResult<Py<PyAny>> {
+        goes(
+            py,
+            "COCOeval.image_diagnostics()",
+            "DetectionEval.image_diagnostics()",
+        )?;
         let diag = self
             .with_params(py, |ev| {
                 py.detach(|| ev.image_diagnostics(iou_thr, score_thr))
@@ -3998,6 +4238,7 @@ fn compare(
     // call made too early, a `RuntimeError`, as for `tide_errors()`.
     let (result, missing, names) =
         if let (Ok(a), Ok(b)) = (eval_a.cast::<PyCOCOeval>(), eval_b.cast::<PyCOCOeval>()) {
+            goes(py, "compare() on two COCOeval", "it on two DetectionEval")?;
             let (a, b) = (a.borrow(), b.borrow());
             let (a, b) = (&a.inner, &b.inner);
             let result = py.detach(|| hotcoco_core::compare(a, b, &opts));
@@ -4028,6 +4269,7 @@ fn hotcoco(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     // The version of the binary that is loaded, not of whatever metadata sits beside it.
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;
     m.add_class::<PyCOCO>()?;
+    m.add_class::<PyLvis>()?;
     m.add_class::<PyCOCOeval>()?;
     m.add_class::<PyStreamingEval>()?;
     m.add_class::<PyParams>()?;
@@ -4053,6 +4295,7 @@ fn hotcoco(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("ConversionWarning", py.get_type::<ConversionWarning>())?;
     m.add("DatasetWarning", py.get_type::<DatasetWarning>())?;
     m.add("DropInWarning", py.get_type::<DropInWarning>())?;
+    m.add("HotcocoDeprecationWarning", old_names::category(py)?)?;
 
     // The functional layer — metric functions and matching kernels, callable
     // without a COCOeval. `__init__.py` also registers these in sys.modules so
@@ -4069,10 +4312,9 @@ fn hotcoco(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     let tracking_mod = tracking::register(py)?;
     m.add_submodule(&tracking_mod)?;
 
-    // mask submodule — the pycocotools.mask mirror. `bbox_iou` is the
-    // primitive object itself, not a second binding of the kernel.
+    // mask submodule — the pycocotools.mask mirror.
     let mask_mod = PyModule::new(py, "mask")?;
-    mask_mod.add("bbox_iou", primitives_mod.getattr("bbox_iou")?)?;
+    mask_mod.add_function(wrap_pyfunction!(mask::bbox_iou, &mask_mod)?)?;
     mask_mod.add_function(wrap_pyfunction!(mask::encode, &mask_mod)?)?;
     mask_mod.add_function(wrap_pyfunction!(mask::decode, &mask_mod)?)?;
     mask_mod.add_function(wrap_pyfunction!(mask::area, &mask_mod)?)?;

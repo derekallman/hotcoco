@@ -17,6 +17,7 @@ import operator as _operator
 
 from .hotcoco import (  # noqa: F401
     COCO,
+    LVIS,
     Annotations,
     CallOrderWarning,
     Class,
@@ -27,6 +28,7 @@ from .hotcoco import (  # noqa: F401
     DatasetWarning,
     DropInWarning,
     Hierarchy,
+    HotcocoDeprecationWarning,
     HotcocoWarning,
     Image,
     Masks,
@@ -43,10 +45,11 @@ from .hotcoco import (  # noqa: F401
 )
 
 # `COCO` is the Rust class itself, `browse()` included (a Rust method that
-# forwards to `hotcoco.browse.browse_coco`). Do not wrap it in a Python
-# subclass: every dataset the Rust core returns — `split()`, `filter()`,
-# `load_res()`, `sample()`, `merge()` — is constructed as the base class, so a
-# subclass's methods vanish from derived datasets.
+# forwards to `hotcoco.browse.browse_coco`), and `LVIS` a Rust subclass that adds
+# no method. Do not wrap `COCO` in a Python subclass: every dataset the Rust core
+# returns — `split()`, `filter()`, `loadRes()`, `sample()`, `merge()` — is
+# constructed as the base class, so a subclass's methods vanish from derived
+# datasets.
 
 
 class LVISeval:
@@ -58,10 +61,10 @@ class LVISeval:
 
     Parameters
     ----------
-    gt : COCO
-        Ground-truth COCO object loaded from an LVIS annotation file.
-    dt : COCO
-        Detection results COCO object, for example from ``gt.load_res(...)``.
+    gt : LVIS or COCO
+        Ground truth loaded from an LVIS annotation file.
+    dt : LVIS or COCO
+        Detection results, for example from ``LVISResults(gt, ...)``.
     iou_type : str
         One of ``"bbox"``, ``"segm"``, or ``"keypoints"``.
     """
@@ -77,21 +80,18 @@ class LVISeval:
 # satisfies the import it promises to.
 LVISEval = LVISeval
 
-# lvis-api uses LVIS as the dataset class name, not COCO.
-LVIS = COCO
-
 
 class LVISResults:
     """Drop-in replacement for lvis-api LVISResults.
 
-    ``LVISResults(lvis_gt, predictions, max_dets=300)`` returns a ``COCO``
+    ``LVISResults(lvis_gt, predictions, max_dets=300)`` returns an ``LVIS``
     object holding each image's ``max_dets`` highest-scoring detections across
     every category, ties in results-file order — lvis-api's per-image cap.
     ``max_dets=-1`` keeps every detection, as in lvis-api.
 
     ``LVISeval`` evaluates the result as is, as lvis-api's ``LVISEval`` takes
     an ``LVISResults`` unchanged, so ``max_dets=1000`` or ``-1`` holds through
-    evaluation. A plain ``load_res`` result passed to ``LVISeval`` gets the
+    evaluation. A plain ``loadRes`` result passed to ``LVISeval`` gets the
     default 300-per-image cap instead, like a path or list passed to lvis-api.
 
     ``max_dets=None`` keeps every detection too, and an integral float such as
@@ -139,6 +139,7 @@ __all__ = [
     "DatasetWarning",
     "DropInWarning",
     "Hierarchy",
+    "HotcocoDeprecationWarning",
     "HotcocoWarning",
     "Image",
     "LVIS",

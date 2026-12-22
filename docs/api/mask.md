@@ -28,9 +28,8 @@ too: `bimask=` for `mask`, `rleObjs=` for `rle` and `rles`, `pyiscrowd=` for
 `iscrowd`, and `pyobj=` for `seg`. Pass one name or the other; both is a
 `TypeError`.
 
-The functions that have a camelCase name in `pycocotools.mask` are available
-under both spellings; everything else has one. camelCase aliases: see the
-[alias table](../getting-started/migration.md#method-naming).
+The snake_case names of `toBbox`, `frPyObjects`, `frPoly`, and `frBbox` go away in
+2.0; see [Method naming](../getting-started/migration.md#method-naming).
 
 ---
 
@@ -347,9 +346,10 @@ pycocotools.
 
 ### `bbox_iou`
 
-Compute pairwise IoU between two lists of bounding boxes. This is the same
-object as [`primitives.bbox_iou`](primitives.md#bbox_iou), which owns its
-reference; it has no pycocotools counterpart.
+Compute pairwise IoU between two lists of bounding boxes. The same as
+[`primitives.bbox_iou`](primitives.md#bbox_iou), which owns its reference. It has no
+pycocotools counterpart, so in Python it
+[goes away in 2.0](../getting-started/stability.md#names-that-go-away-in-20).
 
 === "Python"
 

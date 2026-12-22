@@ -41,6 +41,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   It and `Dataset.from_oid` keep the file's ids, such as the label `"/m/0cmf2"`; `to_oid`
   writes them back, and `Classes.with_oid_hierarchy` finds a class by them. In Rust,
   `convert::{oid_to_dataset, oid_to_predictions, dataset_to_oid}`.
+- **The names that go away in 2.0 warn**: a new `HotcocoDeprecationWarning`, also a
+  `DeprecationWarning`, says what to use instead. They are what hotcoco added to `COCO`,
+  `COCOeval`, `Params`, and `mask`, and the panoptic and semantic readers that `compute()`
+  replaces; no pycocotools or lvis-api name warns. The list is in the docs, under
+  [Stability and versions](https://derekallman.github.io/hotcoco/getting-started/stability/#names-that-go-away-in-20).
 
 ### Changed
 
@@ -51,6 +56,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - **`DetectionEval` holds on to the dataset and predictions** of a run that is one
   `update` of a whole `Dataset`, for the analyses: about 70 bytes a box beside the
   matches. A pickle it wrote in 1.7 is refused with an error.
+- **`LVIS` is a class of its own**, a `COCO` that keeps lvis-api's names, and
+  `LVISResults` gives one. `LVIS is COCO` was true, and a `COCO` is no longer an instance
+  of `LVIS`.
 
 ### Fixed
 

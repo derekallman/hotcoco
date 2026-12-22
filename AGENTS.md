@@ -96,6 +96,11 @@ one malformed value through every path and fails on any disagreement.
   one kind never silences another. `tests/test_warning_categories.py` counts the
   `warn` calls per file, fails on one that names the base, and fails on a warning
   raised any other way, so a new one needs a row there.
+- **A name that goes away in 2.0 calls `goes` first** (`old_names.rs`), which names it and
+  what to use, and says nothing to hotcoco's own Python code. The camelCase or native
+  method holds the body, so it never warns itself. `tests/test_old_names.py` compares every
+  public name with pycocotools' and lvis-api's: a name hotcoco adds to a shim needs a row
+  there, and one that warns is in the tables under `docs/getting-started/`.
 - **A call made before the step it needs raises `Error::InvalidState`** (see
   [Input errors](#input-errors)). `CallOrderWarning` is only for the pipeline methods
   that already return an empty result instead, which callers rely on; a new method

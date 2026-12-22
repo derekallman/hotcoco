@@ -924,9 +924,9 @@ def test_classes_that_share_a_name_warn_once_at_load(tmp_path):
         legacy = hotcoco.COCOeval(coco, coco.loadRes(copy.deepcopy(RECORDS)), "bbox")
         legacy.evaluate()
         legacy.accumulate()
-        legacy.summary_lines()
-        want = {k: (None if v == -1.0 else v) for k, v in zip(legacy.metric_keys(), legacy.stats)}
-        assert ev.compute().metrics == want
+    legacy.summary_lines()
+    want = {k: (None if v == -1.0 else v) for k, v in zip(legacy.metric_keys(), legacy.stats)}
+    assert ev.compute().metrics == want
 
 
 def test_predictions_warn_once_at_load(tmp_path):

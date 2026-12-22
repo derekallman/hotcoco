@@ -223,6 +223,7 @@ def test_the_same_reader_answers_after(family, name, tmp_path):
     step(ev)
     with warnings.catch_warnings():
         warnings.simplefilter("error")
+        warnings.simplefilter("ignore", hotcoco.HotcocoDeprecationWarning)
         _read(ev, name, tmp_path)
 
 

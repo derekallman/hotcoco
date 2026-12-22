@@ -11,9 +11,9 @@ are planned; a version number is assigned when one is ready to ship.
 
 ## Near term
 
-- **2.0: one native API** — `Predictions` loading Open Images results and framework
-  outputs, and the pycocotools and lvis-api surfaces rebuilt on them. The hotcoco
-  extras on those surfaces warn for a release, then go; see
+- **2.0: one native API** — `Predictions` loading framework outputs, and the
+  pycocotools and lvis-api surfaces rebuilt on `Dataset` and `Predictions`, with their
+  references' names and no others. The names that go away warn until then; see
   [Stability and versions](https://derekallman.github.io/hotcoco/getting-started/stability/).
 
 - **HTML evaluation report** — one self-contained HTML file per eval run:

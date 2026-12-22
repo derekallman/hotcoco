@@ -37,23 +37,49 @@ How the patch works, where to call it, and per-framework notes are in [Framework
 
 ## Method naming
 
-Both camelCase and snake_case names are supported:
+Use pycocotools' camelCase names. hotcoco also has a snake_case copy of each, which goes
+away in 2.0 and gives a [`HotcocoDeprecationWarning`](../guide/results.md#filtering-the-warnings)
+until then. On `LVIS`, and on the evaluator `LVISEval` makes, the snake_case names that
+lvis-api has stay, and don't warn.
 
-| pycocotools (camelCase) | hotcoco (snake_case) | Notes |
-|------------------------|----------------------|-------|
-| `getAnnIds()` | `get_ann_ids()` | Both work; only `getAnnIds` takes `iscrowd=0`/`1` and `areaRng=[]` |
-| `getCatIds()` | `get_cat_ids()` | Both work |
-| `getImgIds()` | `get_img_ids()` | Both work |
-| `loadAnns()` | `load_anns()` | Both work |
-| `loadCats()` | `load_cats()` | Both work |
-| `loadImgs()` | `load_imgs()` | Both work |
-| `loadRes()` | `load_res()` | Both work |
-| `annToRLE()` | `ann_to_rle()` | Both work |
-| `annToMask()` | `ann_to_mask()` | Both work |
+| On | Use | Goes away in 2.0 |
+|---|---|---|
+| `COCO` | `getAnnIds()` | `get_ann_ids()` |
+| `COCO` | `getCatIds()` | `get_cat_ids()` |
+| `COCO` | `getImgIds()` | `get_img_ids()` |
+| `COCO` | `loadAnns()` | `load_anns()` |
+| `COCO` | `loadCats()` | `load_cats()` |
+| `COCO` | `loadImgs()` | `load_imgs()` |
+| `COCO` | `loadRes()` | `load_res()` |
+| `COCO` | `annToRLE()` | `ann_to_rle()` |
+| `COCO` | `annToMask()` | `ann_to_mask()` |
+| `COCO` | `createIndex()` | `create_index()` |
+| `COCO` | `imgToAnns` | `img_ann_map` |
+| `COCO` | `catToImgs` | `cat_img_map` |
+| `COCOeval` | `cocoGt` | `coco_gt` |
+| `COCOeval` | `cocoDt` | `coco_dt` |
+| `COCOeval` | `evalImgs` | `eval_imgs` |
+| `Params` | `imgIds` | `img_ids` |
+| `Params` | `catIds` | `cat_ids` |
+| `Params` | `iouThrs` | `iou_thrs` |
+| `Params` | `recThrs` | `rec_thrs` |
+| `Params` | `maxDets` | `max_dets` |
+| `Params` | `areaRng` | `area_rng` |
+| `Params` | `areaRngLbl` | `area_rng_lbl` |
+| `Params` | `useCats` | `use_cats` |
+| `Params` | `iouType` | `iou_type` |
+| `mask` | `toBbox()` | `to_bbox()` |
+| `mask` | `frPoly()` | `fr_poly()` |
+| `mask` | `frBbox()` | `fr_bbox()` |
+| `mask` | `frPyObjects()` | `fr_py_objects()` |
 
-The same applies to `Params` properties: `maxDets` / `max_dets`, `catIds` / `cat_ids`, `imgIds` / `img_ids`, `iouThrs` / `iou_thrs`, `recThrs` / `rec_thrs`, `areaRng` / `area_rng`, `areaRngLbl` / `area_rng_lbl`, `useCats` / `use_cats`. OKS sigmas have one spelling, `kpt_oks_sigmas` — pycocotools also spells that attribute in snake_case.
+Three differ in more than the name: `getAnnIds` also takes `iscrowd=0`/`1` and
+`areaRng=[]`, `iouThrs` and `recThrs` are numpy arrays where `iou_thrs` and `rec_thrs`
+are lists, and `evalImgs` has `None` where a category, area range, and image have nothing,
+as in pycocotools, where `eval_imgs` leaves those out. OKS sigmas have one spelling, `kpt_oks_sigmas`: pycocotools has it in snake_case.
 
-And `mask` functions: `toBbox` / `to_bbox`, `frPoly` / `fr_poly`, `frBbox` / `fr_bbox`, `frPyObjects` / `fr_py_objects`.
+The other names that go away are in
+[Names that go away in 2.0](stability.md#names-that-go-away-in-20).
 
 ## Return types
 

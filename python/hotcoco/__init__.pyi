@@ -453,6 +453,9 @@ class DatasetWarning(HotcocoWarning):
 class DropInWarning(HotcocoWarning):
     """A drop-in shim could not take over everything, such as ``init_as_pycocotools()`` after the real import."""
 
+class HotcocoDeprecationWarning(HotcocoWarning, DeprecationWarning):
+    """The call uses a name that goes away in hotcoco 2.0; the message says what to use instead."""
+
 # ---------------------------------------------------------------------------
 # Report
 # ---------------------------------------------------------------------------
@@ -816,12 +819,15 @@ class LVISeval:
     def __new__(cls, gt: COCO, dt: COCO, iou_type: str = "segm") -> COCOeval: ...
 
 # lvis-api spells it `LVISEval` (capital E); Detectron2 and MMDetection import
-# that spelling. `LVIS` is lvis-api's dataset class name.
+# that spelling.
 LVISEval = LVISeval
-LVIS = COCO
+
+class LVIS(COCO):
+    """lvis-api's dataset class: a ``COCO`` with lvis-api's names, such as
+    ``get_ann_ids`` and ``load_anns``. ``LVISResults`` makes one too."""
 
 class LVISResults:
-    """Drop-in for lvis-api ``LVISResults`` — ``lvis_gt.load_res(results)`` capped
+    """Drop-in for lvis-api ``LVISResults`` — ``lvis_gt.loadRes(results)`` capped
     to each image's ``max_dets`` highest-scoring detections (``-1`` or ``None``
     keeps all; an integral float is that integer).
 
@@ -829,7 +835,7 @@ class LVISResults:
 
     def __new__(
         cls, lvis_gt: COCO, results: str | list[dict[str, Any]] | npt.NDArray[Any], max_dets: int | float | None = 300
-    ) -> COCO: ...
+    ) -> LVIS: ...
 
 # ---------------------------------------------------------------------------
 # torchvision drop-in surface

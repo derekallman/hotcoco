@@ -379,7 +379,9 @@ class TestPrimitivesStayStrict:
             coco.get_ann_ids(area_rng=[])
 
     def test_mask_bbox_iou_is_the_primitive(self):
-        assert hotcoco.mask.bbox_iou is primitives.bbox_iou
+        dt, gt = [[0, 0, 4, 4], [2, 2, 4, 4]], [[0, 0, 4, 4], [1, 1, 2, 2]]
+        got = hotcoco.mask.bbox_iou(dt, gt, [False, True])
+        assert np.array_equal(got, primitives.bbox_iou(dt, gt, [False, True])) and got.dtype == np.float64
 
 
 # ---------------------------------------------------------------------------
@@ -646,7 +648,9 @@ class TestGuardsWarn:
         ev = COCOeval(gt, tiny_dt(gt), "bbox")
         with warnings.catch_warnings():
             warnings.simplefilter("error")
-            ev.run()
+            ev.evaluate()
+            ev.accumulate()
+            ev.summarize()
 
 
 # ---------------------------------------------------------------------------
@@ -750,11 +754,11 @@ class TestLoadWarnings:
         gt = COCO(tiny_dataset())
         dets = [{"image_id": 1, "category_id": 1, "bbox": [60, 60, 90, 90], "score": 0.9}]
         with pytest.warns(hotcoco.DatasetWarning, match=r"1 of 1 detection boxes .* \[x1, y1, x2, y2\]"):
-            gt.load_res(dets)
+            gt.loadRes(dets)
         # The same box as [x, y, w, h] fits, and a clean load says nothing.
         with warnings.catch_warnings():
             warnings.simplefilter("error")
-            res = gt.load_res([{**dets[0], "bbox": [60, 60, 30, 30]}])
+            res = gt.loadRes([{**dets[0], "bbox": [60, 60, 30, 30]}])
         assert res.load_warnings == []
 
 

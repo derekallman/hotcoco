@@ -21,7 +21,7 @@ import warnings
 import numpy as np
 import pytest
 from helpers import torchmetrics_dataset
-from hotcoco import COCO, COCOeval, mask
+from hotcoco import COCO, COCOeval, HotcocoDeprecationWarning, mask
 from pycocotools.coco import COCO as PyCOCO
 from pycocotools.cocoeval import COCOeval as PyCOCOeval
 
@@ -263,6 +263,7 @@ class TestTheReadBackKeepsTheRest:
         gt, _ = both()
         with warnings.catch_warnings(record=True) as seen:
             warnings.simplefilter("always")
+            warnings.simplefilter("ignore", HotcocoDeprecationWarning)
             dt = gt.load_res([{"image_id": 0, "category_id": 99, "bbox": [1.0, 1.0, 2.0, 2.0], "score": 0.5}])
             assert any("category_id 99" in w for w in dt.load_warnings)
             emitted = len(seen)
