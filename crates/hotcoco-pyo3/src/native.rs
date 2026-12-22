@@ -8,22 +8,22 @@
 use std::sync::Arc;
 
 use pyo3::prelude::*;
-use pyo3::types::{PyBytes, PyDict, PyList};
+use pyo3::types::{PyBytes, PyDict, PyList, PyMapping};
 
 use hotcoco_core::data::{Annotations, Classes, Dataset, ObjectColumns, Predictions};
 use hotcoco_core::detection::ImageUpdate;
-use hotcoco_core::{BoxFormat, Category, DetectionEval, EvalMode, IouType};
+use hotcoco_core::{BoxFormat, Category, DetectionEval, Error, EvalMode, IouType};
 
 use crate::convert::{
-    as_array, boxes_arg, dict_list, extract_int, f64_vec, flag_vec, keypoints_arg, py_to_category,
-    record_list, type_name, with_context,
+    as_array, boxes_arg, dict_list, extract_int, f64_vec, flag_vec, keypoints_arg, map_to_dict,
+    py_to_category, record_list, type_name, with_context,
 };
 use crate::data::{
-    Keywords, PyAnnotations, PyClasses, PyDataset, PyImage, PyMasks, PyPredictions, labels_arg,
-    masks_arg,
+    Keywords, PyAnnotations, PyClasses, PyDataset, PyImage, PyMasks, PyPredictions, ids_arg,
+    labels_arg, masks_arg,
 };
 use crate::report::PyReport;
-use crate::{to_pyerr, warn_on_load};
+use crate::{analyses, to_pyerr, warn_on_load};
 
 /// The `classes=` argument: a `Classes`, or a list of category records.
 fn classes_arg(obj: &Bound<'_, PyAny>) -> PyResult<Vec<Category>> {
@@ -318,6 +318,12 @@ batch, and read the result with ``compute()``, a ``Report``. Each update
 is matched as it arrives and only the matches are kept, so the numbers are the
 same however the data was batched, and the same as ``COCOeval``'s.
 
+``f_scores()``, ``calibration()``, ``slice_by()``, and
+``detection.compare()`` read the matches, so they work after any update.
+``confusion_matrix()``, ``tide_errors()``, and ``image_diagnostics()`` read
+the boxes and masks: they work after one update of a whole ``Dataset``, which
+the evaluator holds on to, and after a loop with ``keep_inputs=True``.
+
 Parameters
 ----------
 geometry : str
@@ -344,6 +350,10 @@ area_ranges : dict or None, default None
     ``medium``, and ``large``.
 use_cats : bool, default True
     Match within each category. ``False`` pools every category.
+keep_inputs : bool, default False
+    Keep every update's ground truth and predictions, for the analyses that
+    read boxes and masks. They stay in memory, and in a pickle of the
+    evaluator. One update of a whole ``Dataset`` does not need it.
 
 Example
 -------
@@ -367,22 +377,26 @@ image::
 "]
 #[pyclass(name = "DetectionEval", module = "hotcoco.detection")]
 pub(crate) struct PyDetectionEval {
-    inner: DetectionEval,
+    pub(crate) inner: DetectionEval,
 }
 
 #[pymethods]
 impl PyDetectionEval {
     #[new]
     #[pyo3(
-        signature = (geometry, *, protocol="coco", classes=None, use_cats=true, **kwargs),
+        signature = (
+            geometry, *, protocol="coco", classes=None, use_cats=true, keep_inputs=false, **kwargs
+        ),
         text_signature = "(geometry, *, protocol='coco', classes=None, iou_thrs=None, \
-                          rec_thrs=None, max_dets=None, area_ranges=None, use_cats=True)"
+                          rec_thrs=None, max_dets=None, area_ranges=None, use_cats=True, \
+                          keep_inputs=False)"
     )]
     fn new(
         geometry: &str,
         protocol: &str,
         classes: Option<&Bound<'_, PyAny>>,
         use_cats: bool,
+        keep_inputs: bool,
         kwargs: Option<&Bound<'_, PyDict>>,
     ) -> PyResult<Self> {
         let axes = ["iou_thrs", "rec_thrs", "max_dets", "area_ranges"];
@@ -427,7 +441,9 @@ impl PyDetectionEval {
         params.use_cats = use_cats;
         let categories = classes.map(classes_arg).transpose()?;
         let inner = DetectionEval::new(params, mode, categories).map_err(to_pyerr)?;
-        Ok(PyDetectionEval { inner })
+        Ok(PyDetectionEval {
+            inner: inner.keep_inputs(keep_inputs),
+        })
     }
 
     /// Match ground truth against predictions and keep the matches.
@@ -537,8 +553,8 @@ impl PyDetectionEval {
     /// are numbered after this one's and every image is kept, so the ranks
     /// must have been fed different images.
     ///
-    /// Raises ``ValueError`` when the two differ in configuration or
-    /// categories, and ``RuntimeError`` when the images of one carry ids and
+    /// Raises ``ValueError`` when the two differ in configuration,
+    /// ``keep_inputs`` included, or categories, and ``RuntimeError`` when the images of one carry ids and
     /// the other numbered its own by position: pass ``image_ids`` when
     /// evaluating across processes. This evaluator is then as it was.
     fn merge(slf: &Bound<'_, Self>, other: &Bound<'_, PyDetectionEval>) -> PyResult<()> {
@@ -559,6 +575,263 @@ impl PyDetectionEval {
         let inner = &self.inner;
         let report = py.detach(|| inner.compute()).map_err(to_pyerr)?;
         PyReport::computed(py, &report)
+    }
+
+    #[doc = "F-beta scores: the best F-beta over the confidence thresholds,
+averaged over the classes.
+
+Works after any update.
+
+Parameters
+----------
+beta : float, default 1.0
+    Below 1 weights precision more, above 1 recall.
+
+Returns
+-------
+dict[str, float or None]
+    ``{\"F1\": ..., \"F1_50\": ..., \"F1_75\": ...}``, with the ``beta`` in the
+    key for another one, such as ``F0.5_50``. ``None`` for a score that was
+    not computed, such as one at an IoU threshold not in ``iou_thrs``.
+
+Raises ``ValueError`` for a ``beta`` that is not a positive number, and
+``RuntimeError`` before the first update."]
+    #[pyo3(signature = (beta=1.0))]
+    fn f_scores<'py>(&self, py: Python<'py>, beta: f64) -> PyResult<Bound<'py, PyDict>> {
+        let inner = &self.inner;
+        let scores = py.detach(|| inner.f_scores(beta)).map_err(to_pyerr)?;
+        map_to_dict(py, scores)
+    }
+
+    #[doc = "How well the scores predict whether a detection is right.
+
+Works after any update.
+
+Parameters
+----------
+n_bins : int, default 10
+    Confidence bins, of equal width.
+iou_threshold : float, default 0.5
+    What makes a detection right. One of the evaluator's ``iou_thrs``.
+
+Returns
+-------
+dict
+    ``ece`` and ``mce``, the mean and the largest gap between confidence and
+    accuracy; ``bins``, a list of dicts with ``bin_lower``, ``bin_upper``,
+    ``avg_confidence``, ``avg_accuracy``, and ``count``; ``per_category``,
+    class name to ECE; and ``iou_threshold``, ``n_bins``, and
+    ``num_detections``.
+
+Raises ``ValueError`` for an ``iou_threshold`` that was not evaluated or an
+``n_bins`` of 0, and ``RuntimeError`` before the first update."]
+    #[pyo3(signature = (n_bins=10, iou_threshold=0.5))]
+    fn calibration<'py>(
+        &self,
+        py: Python<'py>,
+        n_bins: usize,
+        iou_threshold: f64,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let inner = &self.inner;
+        let result = py
+            .detach(|| inner.calibration(n_bins, iou_threshold))
+            .map_err(to_pyerr)?;
+        analyses::calibration(py, &result, |id| inner.category_name(id))
+    }
+
+    #[doc = "A ``Report`` per slice of the images: by weather, camera, or site.
+
+Works after any update. Each report is what ``compute()`` returns for an
+evaluator given only the slice's images. Slices may share images and leave
+some out.
+
+Parameters
+----------
+slices : dict of str to list of int
+    The image ids of each slice, by its name. In a loop that gave no ids, an
+    image is numbered from 1 in the order it was given.
+
+Returns
+-------
+dict[str, Report]
+    In the order of ``slices``.
+
+Raises ``KeyError`` for an image no update held, naming the slice, and
+``RuntimeError`` before the first update.
+
+Example
+-------
+::
+
+    reports = ev.slice_by({\"day\": day_ids, \"night\": night_ids})
+    print(reports[\"night\"].metrics[\"AP\"])
+"]
+    fn slice_by<'py>(
+        &self,
+        py: Python<'py>,
+        slices: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let given = slices.cast::<PyMapping>().map_err(|_| {
+            pyo3::exceptions::PyTypeError::new_err(format!(
+                "slices must be a dict of a name to its image ids, got {}",
+                type_name(slices)
+            ))
+        })?;
+        let slices = (given.items()?.iter())
+            .map(|item| {
+                let (name, ids): (Bound<'_, PyAny>, Bound<'_, PyAny>) = item.extract()?;
+                let name: String = name.extract().map_err(|_| {
+                    pyo3::exceptions::PyTypeError::new_err(format!(
+                        "a slice is named by a str, got {}",
+                        type_name(&name)
+                    ))
+                })?;
+                let ids = ids_arg(&ids, &format!("slice {name:?}"), false)?;
+                Ok((name, ids))
+            })
+            .collect::<PyResult<Vec<_>>>()?;
+        let inner = &self.inner;
+        let reports = py.detach(|| inner.slice_by(&slices)).map_err(|e| match e {
+            // The one thing wrong a slice can hold here: an image that is
+            // not known, which is a `KeyError` as an unknown class is.
+            Error::InvalidInput(why) => pyo3::exceptions::PyKeyError::new_err(why),
+            other => to_pyerr(other),
+        })?;
+        let dict = PyDict::new(py);
+        // The deviations are the configuration's, so every slice has the
+        // same ones: warned of once.
+        for (at, (name, report)) in reports.iter().enumerate() {
+            let report = if at == 0 {
+                PyReport::computed(py, report)?
+            } else {
+                PyReport::from_report(py, report)?
+            };
+            dict.set_item(name, Py::new(py, report)?)?;
+        }
+        Ok(dict)
+    }
+
+    #[doc = "Which classes are taken for which.
+
+Every detection of an image is matched against every ground truth on it,
+whatever their classes. Call it any time after one update of a whole
+``Dataset``, or with ``keep_inputs=True``.
+
+Parameters
+----------
+iou_thr : float, default 0.5
+    IoU a detection needs to match.
+max_det : int or None, default None
+    Detections per image, highest scores first. Default: the largest of the
+    evaluator's ``max_dets``.
+min_score : float or None, default None
+    Leave out detections scored below this, before ``max_det`` counts.
+
+Returns
+-------
+dict
+    ``matrix``, a ``uint64`` array of shape ``(K + 1, K + 1)`` with ground
+    truth in rows and predictions in columns, where the last row holds false
+    positives and the last column misses; ``normalized``, each row divided by
+    its sum; ``cat_ids`` and ``cat_names`` of the first ``K`` rows and
+    columns; ``num_cats``; and ``iou_thr``.
+
+Raises ``RuntimeError`` before the first update, and when the evaluator did
+not keep what its updates were given."]
+    #[pyo3(signature = (iou_thr=0.5, max_det=None, min_score=None))]
+    fn confusion_matrix<'py>(
+        &self,
+        py: Python<'py>,
+        iou_thr: f64,
+        max_det: Option<usize>,
+        min_score: Option<f64>,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let inner = &self.inner;
+        let matrix = py
+            .detach(|| inner.confusion_matrix(iou_thr, max_det, min_score))
+            .map_err(to_pyerr)?;
+        analyses::confusion(py, matrix)
+    }
+
+    #[doc = "Where the lost AP goes, by kind of error (TIDE).
+
+Call it any time after one update of a whole ``Dataset``, or with
+``keep_inputs=True``.
+
+Parameters
+----------
+pos_thr : float, default 0.5
+    IoU a detection needs to match.
+bg_thr : float, default 0.1
+    IoU below which a detection is on background.
+
+Returns
+-------
+dict
+    ``delta_ap``, the AP gained by fixing each kind of error: ``Cls``,
+    ``Loc``, ``Both``, ``Dupe``, ``Bkg``, ``Miss``, and the overall ``FP``
+    and ``FN``; ``counts`` of the first six; ``ap_base``, the AP at
+    ``pos_thr``; ``pos_thr``; and ``bg_thr``.
+
+Raises ``ValueError`` with ``use_cats=False``, and ``RuntimeError`` before
+the first update and when the evaluator did not keep what its updates were
+given."]
+    #[pyo3(signature = (pos_thr=0.5, bg_thr=0.1))]
+    fn tide_errors<'py>(
+        &self,
+        py: Python<'py>,
+        pos_thr: f64,
+        bg_thr: f64,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let inner = &self.inner;
+        let errors = py
+            .detach(|| inner.tide_errors(pos_thr, bg_thr))
+            .map_err(to_pyerr)?;
+        analyses::tide(py, &errors)
+    }
+
+    #[doc = "What became of each object and detection, a score per image, and likely
+label errors.
+
+Call it any time after one update of a whole ``Dataset``, or with
+``keep_inputs=True``.
+
+Parameters
+----------
+iou_thr : float, default 0.5
+    IoU a detection needs to match: the nearest of the evaluator's
+    ``iou_thrs``.
+score_thr : float, default 0.5
+    Score a detection needs to be evidence of a label error.
+
+Returns
+-------
+dict
+    ``dt_status``, detection id to ``\"tp\"`` or ``\"fp\"``; ``gt_status``,
+    annotation id to ``\"matched\"`` or ``\"fn\"``; ``dt_match`` and
+    ``gt_match``, each id to the other's; ``img_summary``, image id to a
+    dict of ``tp``, ``fp``, ``fn``, ``f1``, ``ap``, and ``error_profile``;
+    ``label_errors``, a list of dicts, highest score first; ``iou_thr``; and
+    ``score_thr``.
+
+    A detection's id is its row number over every update, from 1. An
+    annotation's is its ``Dataset``'s, or its row number too when the ground
+    truth was given image by image or two datasets share an id.
+
+Raises ``RuntimeError`` before the first update, and when the evaluator did
+not keep what its updates were given."]
+    #[pyo3(signature = (iou_thr=0.5, score_thr=0.5))]
+    fn image_diagnostics<'py>(
+        &self,
+        py: Python<'py>,
+        iou_thr: f64,
+        score_thr: f64,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let inner = &self.inner;
+        let found = py
+            .detach(|| inner.image_diagnostics(iou_thr, score_thr))
+            .map_err(to_pyerr)?;
+        analyses::diagnostics(py, &found, score_thr, |id| inner.category_name(id))
     }
 
     /// What is matched: ``\"box\"``, ``\"mask\"``, ``\"keypoints\"``, or

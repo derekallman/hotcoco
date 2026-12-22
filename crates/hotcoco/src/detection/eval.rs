@@ -5,12 +5,15 @@
 //! with [`compute`](DetectionEval::compute). [`update`](DetectionEval::update)
 //! takes a ground truth and predictions paired by image id, a whole dataset
 //! or a part of one; [`update_images`](DetectionEval::update_images) takes a
-//! validation loop's batch, image by image, paired by position. Each update is matched
-//! as it arrives and only the matches are kept, on [`StreamingEval`]'s
+//! validation loop's batch, image by image, paired by position. Each update is
+//! matched as it arrives and its matches are kept, on [`StreamingEval`]'s
 //! engine, so a run's numbers are the same however it was batched, and the
-//! same as [`COCOeval`]'s over the same data.
+//! same as [`COCOeval`]'s over the same data. Its inputs are kept too for a
+//! run that is one whole file, and for any other on request: see
+//! [`keep_inputs`](DetectionEval::keep_inputs).
 
 use std::borrow::Cow;
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
@@ -24,8 +27,12 @@ use crate::report::EvalReport;
 use crate::types::{self, Category, placeholder_cat_name};
 
 use super::dets::{DtSource, reads_columns};
+use super::inputs::{Inputs, InputsState, Kept};
 use super::streaming::{ParamsState, mismatch, params_mismatch};
-use super::{EvalMode, StreamingEval};
+use super::{
+    COCOeval, CalibrationResult, CompareOpts, ComparisonResult, ConfusionMatrix, EvalMode,
+    ImageDiagnostics, StreamingEval, TideErrors, compare,
+};
 
 /// Detection evaluation: AP and AR over boxes, masks, keypoints, or oriented
 /// boxes, by the COCO or LVIS protocol.
@@ -62,6 +69,8 @@ pub struct DetectionEval {
     updated: bool,
     /// Where the image ids so far came from.
     ids: ImageIds,
+    /// What the updates were given, where it is kept.
+    kept: Kept,
 }
 
 /// Where an evaluator's image ids come from. One evaluator has one source:
@@ -296,7 +305,45 @@ impl DetectionEval {
             inferred: false,
             updated: false,
             ids: ImageIds::Unset,
+            kept: Kept::default(),
         })
+    }
+
+    /// Whether to keep what every update is given, for
+    /// [`tide_errors`](Self::tide_errors),
+    /// [`confusion_matrix`](Self::confusion_matrix), and
+    /// [`image_diagnostics`](Self::image_diagnostics), which read the boxes
+    /// and masks and not the matches. Off by default.
+    ///
+    /// A run that is one [`update`](Self::update) of a whole dataset needs
+    /// no such setting: the caller has loaded the data anyway, and the
+    /// evaluator shares it. A loop's batches stay in memory with this on, are
+    /// written by [`to_bytes`](Self::to_bytes), and are joined by
+    /// [`merge`](Self::merge).
+    ///
+    /// Set it before the first update: it says nothing of an earlier one.
+    #[must_use]
+    pub fn keep_inputs(mut self, keep: bool) -> Self {
+        self.kept = Kept::new(keep);
+        if self.updated {
+            self.kept.push(None);
+        }
+        self
+    }
+
+    /// The name of class `id`, or a placeholder built from the id for one
+    /// without a name or not known: what an analysis that gives class ids is
+    /// shown with.
+    pub fn category_name(&self, id: u64) -> String {
+        self.stream
+            .as_ref()
+            .map_or_else(|| placeholder_cat_name(id), |s| s.category_name(id))
+    }
+
+    /// Whether every update's inputs are kept: see
+    /// [`keep_inputs`](Self::keep_inputs).
+    pub fn keeps_inputs(&self) -> bool {
+        self.kept.always()
     }
 
     /// The configuration as constructed.
@@ -318,7 +365,7 @@ impl DetectionEval {
     /// Match the images of `gt` against `pred` and keep the matches.
     ///
     /// Every image of `gt` is evaluated, those without annotations
-    /// included, as [`COCOeval`](super::COCOeval) evaluates every image of
+    /// included, as [`COCOeval`] evaluates every image of
     /// its ground truth. A prediction on an image `gt` lacks is dropped with
     /// a warning, as `load_res` warns. An image seen again replaces its
     /// earlier result. Returns the warnings pairing `pred` with `gt` gave.
@@ -327,7 +374,7 @@ impl DetectionEval {
     ///
     /// [`Error::UnknownCategoryIds`] for an annotation or prediction in a
     /// category outside the fixed list, and the errors
-    /// [`COCOeval::evaluate`](super::COCOeval::evaluate) checks for. A
+    /// [`COCOeval::evaluate`] checks for. A
     /// rejected update leaves the evaluator as it was.
     ///
     /// `Error::InvalidInput` when a side that has rows has none with the
@@ -403,7 +450,7 @@ impl DetectionEval {
             pred.check_mask_sizes(|id| gt.image_size(id))?;
             off_size = gt.mask_size_note();
         }
-        let mut warnings = self.apply(&gt, pred)?;
+        let mut warnings = self.apply(&gt, pred, true)?;
         warnings.extend(off_size);
         self.ids = ImageIds::Given;
         Ok(warnings)
@@ -595,14 +642,20 @@ impl DetectionEval {
         }
         let pred = Arc::new(data::Predictions::stacked(&parts, &image_of)?).to_engine_shared()?;
         let gt = GtSource::Records(Arc::new(COCO::from_dataset(records)));
-        warnings.extend(self.apply(&gt, Cow::Owned(pred))?);
+        warnings.extend(self.apply(&gt, Cow::Owned(pred), false)?);
         self.ids = source;
         Ok(warnings)
     }
 
     /// [`update`](Self::update), once the caller has settled where the image
-    /// ids come from.
-    fn apply(&mut self, gt: &GtSource, pred: Cow<'_, Predictions>) -> Result<Vec<String>> {
+    /// ids come from. `whole` says the update is a dataset and its
+    /// predictions, not a batch given image by image.
+    fn apply(
+        &mut self,
+        gt: &GtSource,
+        pred: Cow<'_, Predictions>,
+        whole: bool,
+    ) -> Result<Vec<String>> {
         let created = self.stream.is_none();
         if created {
             let categories = gt.categories().to_vec();
@@ -613,7 +666,7 @@ impl DetectionEval {
                 categories,
             )?);
         }
-        let result = self.update_stream(gt, pred);
+        let result = self.update_stream(gt, pred, whole);
         if result.is_err() && created {
             self.stream = None;
             self.inferred = false;
@@ -632,7 +685,12 @@ impl DetectionEval {
         })
     }
 
-    fn update_stream(&mut self, gt: &GtSource, pred: Cow<'_, Predictions>) -> Result<Vec<String>> {
+    fn update_stream(
+        &mut self,
+        gt: &GtSource,
+        pred: Cow<'_, Predictions>,
+        whole: bool,
+    ) -> Result<Vec<String>> {
         let refill = self.params.cat_ids.is_empty();
         let stream = self.stream.as_mut().expect("update() made the stream");
         let labels = gt.labels().chain(pred.category_ids());
@@ -650,7 +708,7 @@ impl DetectionEval {
             });
             stream.add_categories(named.collect(), refill);
         }
-        let result = Self::match_update(stream, gt, pred);
+        let result = Self::match_update(stream, &mut self.kept, gt, pred, whole);
         if let (Err(_), Some(undo)) = (&result, undo) {
             stream.restore_category_state(undo);
         }
@@ -659,8 +717,10 @@ impl DetectionEval {
 
     fn match_update(
         stream: &mut StreamingEval,
+        kept: &mut Kept,
         gt: &GtSource,
         pred: Cow<'_, Predictions>,
+        whole: bool,
     ) -> Result<Vec<String>> {
         let ids = stream.image_scope(gt.image_ids());
         let (dt, warnings) = match pred.columns_for(gt) {
@@ -680,7 +740,10 @@ impl DetectionEval {
             }
         };
         if !ids.is_empty() {
+            let inputs = (kept.wants(whole))
+                .then(|| Inputs::new(gt.clone(), dt.clone(), ids.clone(), !whole));
             stream.match_batch(gt.clone(), dt, ids)?;
+            kept.push(inputs);
         }
 
         Ok(warnings)
@@ -698,17 +761,20 @@ impl DetectionEval {
     ///
     /// # Errors
     ///
-    /// Both must have the same protocol and params, and, once each has seen
-    /// data, the same categories; inferred categories are joined. A mismatch
-    /// is an error naming what differs. `Error::InvalidState` when one
-    /// evaluator's images carry ids and the other's were counted. `self` is
-    /// then as it was.
+    /// Both must have the same protocol, params, and
+    /// [`keep_inputs`](Self::keep_inputs), and, once each has seen data, the
+    /// same categories; inferred categories are joined. A mismatch is an error
+    /// naming what differs. `Error::InvalidState` when one evaluator's images
+    /// carry ids and the other's were counted. `self` is then as it was.
     pub fn merge(&mut self, other: DetectionEval) -> Result<()> {
         if self.eval_mode != other.eval_mode {
             return Err(mismatch("eval_mode"));
         }
         if let Some(field) = params_mismatch(&self.params, &other.params) {
             return Err(mismatch(&format!("params.{field}")));
+        }
+        if self.kept.always() != other.kept.always() {
+            return Err(mismatch("keep_inputs"));
         }
         let (ids, offset) = match (self.ids, other.ids) {
             (ours, ImageIds::Unset) => (ours, 0),
@@ -742,19 +808,13 @@ impl DetectionEval {
             self.inferred = other.inferred;
             self.updated |= other.updated;
             self.ids = ids;
+            self.kept.merge(other.kept, offset);
             return Ok(());
         };
         if self.inferred && other.inferred {
             let refill = self.params.cat_ids.is_empty();
-            let missing = |from: &StreamingEval, into: &StreamingEval| -> Vec<Category> {
-                let ids = into.unknown_ids(from.categories().iter().map(|c| c.id));
-                from.categories()
-                    .iter()
-                    .filter(|c| ids.binary_search(&c.id).is_ok())
-                    .cloned()
-                    .collect()
-            };
-            let (to_ours, to_theirs) = (missing(&theirs, ours), missing(ours, &theirs));
+            let to_ours = missing_categories(&theirs, ours);
+            let to_theirs = missing_categories(ours, &theirs);
             let undo = ours.category_state();
             ours.add_categories(to_ours, refill);
             theirs.add_categories(to_theirs, refill);
@@ -767,6 +827,7 @@ impl DetectionEval {
         }
         self.updated |= other.updated;
         self.ids = ids;
+        self.kept.merge(other.kept, offset);
         Ok(())
     }
 
@@ -779,18 +840,235 @@ impl DetectionEval {
     /// `Error::InvalidState` before the first successful update: there is
     /// nothing to evaluate.
     pub fn compute(&self) -> Result<EvalReport> {
-        let stream = match (&self.stream, self.updated) {
-            (Some(stream), true) => stream,
-            _ => {
-                return Err(Error::InvalidState(
-                    "compute() before any update(): there is nothing to evaluate yet".into(),
-                ));
-            }
-        };
-        let mut ev = stream.finalized();
+        let mut ev = self.matched("compute()")?.finalized();
         ev.accumulate();
         ev.summarize_lines();
         ev.report()
+    }
+
+    /// The matches so far, for `method`, which reads them.
+    fn matched(&self, method: &str) -> Result<&StreamingEval> {
+        self.matched_of(method, "")
+    }
+
+    /// [`matched`](Self::matched), with `of` saying whose they are.
+    fn matched_of(&self, method: &str, of: &str) -> Result<&StreamingEval> {
+        match (&self.stream, self.updated) {
+            (Some(stream), true) => Ok(stream),
+            _ => Err(Error::InvalidState(format!(
+                "{method} before any update(){of}: there is nothing to evaluate yet"
+            ))),
+        }
+    }
+
+    /// F-beta scores of every update so far, under the names and by the rule
+    /// of [`COCOeval::f_scores`]: `F1`, `F1_50`, and `F1_75` for a `beta` of 1.
+    /// `None` for one that was not computed, such as `F1_50` on a grid without
+    /// 0.5.
+    ///
+    /// # Errors
+    ///
+    /// `Error::InvalidInput` for a `beta` that is not a positive, finite
+    /// number, and `Error::InvalidState` before the first successful update.
+    pub fn f_scores(&self, beta: f64) -> Result<BTreeMap<String, Option<f64>>> {
+        if !(beta.is_finite() && beta > 0.0) {
+            return Err(Error::InvalidInput(format!(
+                "beta must be a positive number, got {beta}"
+            )));
+        }
+        let mut ev = self.matched("f_scores()")?.finalized();
+        ev.accumulate();
+        let scores = ev.f_scores(beta).into_iter();
+        Ok(scores
+            .map(|(name, score)| (name, crate::metrics::computed(score)))
+            .collect())
+    }
+
+    /// How well the scores of every update so far predict whether a detection
+    /// is correct: the result of [`COCOeval::calibration`] over the same data.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`COCOeval::calibration`], and `Error::InvalidState` before
+    /// the first successful update.
+    pub fn calibration(&self, n_bins: usize, iou_threshold: f64) -> Result<CalibrationResult> {
+        self.matched("calibration()")?
+            .finalized()
+            .calibration(n_bins, iou_threshold)
+    }
+
+    /// One report per slice, a named list of image ids, in the order given:
+    /// what [`compute`](Self::compute) returns for an evaluator fed only those
+    /// images. Nothing is matched again. Slices may share images, and need not
+    /// cover them all. Images given without ids are numbered from 1 in the
+    /// order they arrived.
+    ///
+    /// # Errors
+    ///
+    /// `Error::InvalidInput` for a slice that names an image no update held,
+    /// and `Error::InvalidState` before the first successful update.
+    pub fn slice_by(&self, slices: &[(String, Vec<u64>)]) -> Result<Vec<(String, EvalReport)>> {
+        let stream = self.matched("slice_by()")?;
+        for (name, ids) in slices {
+            let unknown = stream.unseen_images(ids.iter().copied());
+            if !unknown.is_empty() {
+                return Err(Error::InvalidInput(format!(
+                    "slice {name:?}: image id(s) {unknown:?} are in no update so far"
+                )));
+            }
+        }
+        stream.finalized().slice_reports(slices)
+    }
+
+    /// `new` against this evaluator, the baseline, over the images both have
+    /// seen: [`compare`](super::compare()), whose deltas are `new` minus the
+    /// baseline.
+    ///
+    /// Classes an evaluator inferred from its labels are joined with the
+    /// other's: a class only one model predicted has no ground truth, so it
+    /// is in no mean.
+    ///
+    /// # Errors
+    ///
+    /// `Error::InvalidState` when either has had no successful update.
+    /// `Error::InvalidInput` when the two differ in configuration or in the
+    /// classes they were given, when they share no image, and when images
+    /// cannot be paired: those of one carry ids and the other's were counted,
+    /// or both were counted and one has more.
+    pub fn compare(&self, new: &DetectionEval, opts: &CompareOpts) -> Result<ComparisonResult> {
+        let ours = self.matched_of("compare()", " of the baseline")?;
+        let theirs = new.matched_of("compare()", " of the new evaluator")?;
+        let unpaired = |why: String| Err(Error::InvalidInput(format!("cannot compare: {why}")));
+        match (self.ids, new.ids) {
+            (ImageIds::Counted { count: a }, ImageIds::Counted { count: b }) if a != b => {
+                return unpaired(format!(
+                    "the images of both were numbered by position, and one has {a} images and \
+                     the other {b}. Feed both the same images in the same order, or give every \
+                     item image ids"
+                ));
+            }
+            (ImageIds::Given, ImageIds::Counted { .. })
+            | (ImageIds::Counted { .. }, ImageIds::Given) => {
+                return unpaired(
+                    "the images of one carry ids and the other numbered its images by position. \
+                     Give every item image ids"
+                        .into(),
+                );
+            }
+            _ => {}
+        }
+        let to_ours = missing_categories(theirs, ours);
+        let to_theirs = missing_categories(ours, theirs);
+        for (side, inferred, missing) in [
+            ("the baseline", self.inferred, &to_ours),
+            ("the new evaluator", new.inferred, &to_theirs),
+        ] {
+            if !inferred && !missing.is_empty() {
+                let ids: Vec<u64> = missing.iter().map(|c| c.id).collect();
+                return unpaired(format!(
+                    "{side} was not given the classes {ids:?}, which the other has, and a mean \
+                     over other classes is another metric. Give both the same classes"
+                ));
+            }
+        }
+        compare(
+            &ours.finalized_with(to_ours, self.params.cat_ids.is_empty()),
+            &theirs.finalized_with(to_theirs, new.params.cat_ids.is_empty()),
+            opts,
+        )
+    }
+
+    /// Which classes are taken for which: [`COCOeval::confusion_matrix`]'s
+    /// matrix over the same data, matched across classes. `max_det` is the
+    /// largest cap of the configuration when `None`.
+    ///
+    /// Callable any time, with any thresholds, while the evaluator has what
+    /// its updates were given: after one [`update`](Self::update) of a
+    /// dataset, or with [`keep_inputs`](Self::keep_inputs) on.
+    ///
+    /// # Errors
+    ///
+    /// `Error::InvalidInput` for an `iou_thr` of NaN. `Error::InvalidState`
+    /// before the first successful update, and when the inputs were not kept.
+    pub fn confusion_matrix(
+        &self,
+        iou_thr: f64,
+        max_det: Option<usize>,
+        min_score: Option<f64>,
+    ) -> Result<ConfusionMatrix> {
+        let (stream, ev) = self.with_inputs("confusion_matrix()")?;
+        let mut matrix = ev.confusion_matrix(iou_thr, max_det, min_score)?;
+        // The evaluator's class list, which the caller may have given, names
+        // the classes, not the dataset's.
+        let ids = matrix.cat_ids.iter();
+        matrix.cat_names = ids.map(|&id| stream.category_name(id)).collect();
+        Ok(matrix)
+    }
+
+    /// Where the lost AP goes, by kind of error: [`COCOeval::tide_errors`]
+    /// over the same data. Callable when
+    /// [`confusion_matrix`](Self::confusion_matrix) is.
+    ///
+    /// # Errors
+    ///
+    /// `Error::InvalidInput` for an evaluator that pools its classes, and the
+    /// `Error::InvalidState` of [`confusion_matrix`](Self::confusion_matrix).
+    pub fn tide_errors(&self, pos_thr: f64, bg_thr: f64) -> Result<TideErrors> {
+        if !self.params.use_cats {
+            return Err(Error::InvalidInput(
+                "tide_errors() sorts errors by class, and this evaluator pools the classes: \
+                 build it with use_cats on"
+                    .into(),
+            ));
+        }
+        self.evaluated("tide_errors()")?
+            .tide_errors(pos_thr, bg_thr)
+    }
+
+    /// What became of each annotation and detection, a score per image, and
+    /// likely label errors: [`COCOeval::image_diagnostics`] over the same
+    /// data. Callable when [`confusion_matrix`](Self::confusion_matrix) is.
+    ///
+    /// A detection's id is its row number over every update, from 1, as
+    /// `load_res` numbers a results file. An annotation's is its dataset's;
+    /// in a run fed image by image, or when two updates share an id, it is the
+    /// row number too.
+    ///
+    /// # Errors
+    ///
+    /// The `Error::InvalidState` of [`confusion_matrix`](Self::confusion_matrix).
+    pub fn image_diagnostics(&self, iou_thr: f64, score_thr: f64) -> Result<ImageDiagnostics> {
+        self.evaluated("image_diagnostics()")?
+            .image_diagnostics(iou_thr, score_thr)
+    }
+
+    /// A batch evaluator over what the updates were given, for `method`,
+    /// which reads it, with the matches so far.
+    fn with_inputs(&self, method: &str) -> Result<(&StreamingEval, COCOeval)> {
+        let stream = self.matched(method)?;
+        let Some((gt, dt)) = self.kept.joined(stream.categories()) else {
+            let why = if self.kept.always() {
+                "does not have those of every update(): either keep_inputs was turned on after \
+                 the first, or the evaluator was restored from a state that could not hold an \
+                 infinite score or coordinate"
+            } else {
+                "kept only the matches: build it with keep_inputs on to keep what every \
+                 update() is given"
+            };
+            return Err(Error::InvalidState(format!(
+                "{method} reads the boxes and masks, and this evaluator {why}"
+            )));
+        };
+        let ev = COCOeval::with_mode(gt, dt, stream.params().clone(), self.eval_mode, None);
+        Ok((stream, ev))
+    }
+
+    /// [`with_inputs`](Self::with_inputs), matched again: the analyses read
+    /// full per-image records, which the matches kept here are not.
+    fn evaluated(&self, method: &str) -> Result<COCOeval> {
+        let (_, mut ev) = self.with_inputs(method)?;
+        ev.evaluate()?;
+        Ok(ev)
     }
 
     /// The evaluator's state as bytes, for [`from_bytes`](Self::from_bytes)
@@ -803,6 +1081,8 @@ impl DetectionEval {
             inferred: self.inferred,
             updated: self.updated,
             ids: self.ids,
+            keep_inputs: self.kept.always(),
+            inputs: self.kept.state(),
         })
         .expect("a header of plain data serializes");
         let mut out = Vec::new();
@@ -857,8 +1137,19 @@ impl DetectionEval {
             inferred: header.inferred,
             updated: header.updated,
             ids: header.ids,
+            kept: Kept::restored(header.keep_inputs, header.inputs)?,
         })
     }
+}
+
+/// The categories of `from` that `into` lacks.
+fn missing_categories(from: &StreamingEval, into: &StreamingEval) -> Vec<Category> {
+    let ids = into.unknown_ids(from.categories().iter().map(|c| c.id));
+    from.categories()
+        .iter()
+        .filter(|c| ids.binary_search(&c.id).is_ok())
+        .cloned()
+        .collect()
 }
 
 /// Whether `record` has the geometry a run of `iou_type` reads.
@@ -942,7 +1233,8 @@ fn check_params(params: &Params) -> Result<()> {
 const MAGIC: &[u8; 4] = b"HCDE";
 /// Bumped whenever the bytes `to_bytes` writes change meaning.
 /// 2: where the image ids come from, and how many were counted.
-const VERSION: u32 = 2;
+/// 3: what the updates were given, for an evaluator that keeps it.
+const VERSION: u32 = 3;
 
 #[derive(Serialize, Deserialize)]
 struct Header {
@@ -951,6 +1243,8 @@ struct Header {
     inferred: bool,
     updated: bool,
     ids: ImageIds,
+    keep_inputs: bool,
+    inputs: Option<Vec<InputsState>>,
 }
 
 fn mode_name(mode: EvalMode) -> &'static str {

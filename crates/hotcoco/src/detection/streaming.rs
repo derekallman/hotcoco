@@ -45,14 +45,14 @@ use super::{COCOeval, EvalMode};
 /// # What the finalized evaluator supports
 ///
 /// `accumulate()`, `summarize()`, `report()`, `results()`, `f_scores()`,
-/// `slice_by()`, and [`compare`](super::compare) read the lean cells,
-/// `params`, and category names, and work as they do on a batch evaluator.
+/// `calibration()`, `slice_by()`, and [`compare`](super::compare) read the lean
+/// cells, `params`, and category names, and work as they do on a batch evaluator.
 ///
 /// [`COCOeval::eval_imgs`] and [`COCOeval::iou_matrices`] are empty, and
-/// `confusion_matrix()`, `tide_errors()`, `calibration()`, and
-/// `image_diagnostics()` return [`Error::InvalidState`](crate::Error::InvalidState):
-/// they read the datasets, which a streamed evaluator does not keep. Build a
-/// batch [`COCOeval`] for those.
+/// `confusion_matrix()`, `tide_errors()`, and `image_diagnostics()` return
+/// [`Error::InvalidState`](crate::Error::InvalidState): they read the datasets,
+/// which a streamed evaluator does not keep. Build a batch [`COCOeval`] for
+/// those.
 ///
 /// # Restrictions
 ///
@@ -231,6 +231,16 @@ impl StreamingEval {
     /// The categories the evaluator was built with, or has added.
     pub(super) fn categories(&self) -> &[Category] {
         &self.categories.dataset.categories
+    }
+
+    /// The configuration, with `cat_ids` filled from the categories.
+    pub(super) fn params(&self) -> &Params {
+        &self.params
+    }
+
+    /// The name of category `id`, by [`COCO::cat_name`]'s rule.
+    pub(super) fn category_name(&self, id: u64) -> String {
+        self.categories.cat_name(id)
     }
 
     /// The images of `ids` this evaluator evaluates, sorted and without
@@ -633,6 +643,16 @@ impl StreamingEval {
         )
     }
 
+    /// Those of `ids` that are no image seen so far, sorted and without
+    /// duplicates.
+    pub(super) fn unseen_images(&self, ids: impl IntoIterator<Item = u64>) -> Vec<u64> {
+        super::sorted_unique(
+            ids.into_iter()
+                .filter(|id| !self.images.contains_key(id))
+                .collect(),
+        )
+    }
+
     /// Assemble every image seen so far into a [`COCOeval`] ready for
     /// `accumulate()` → `summarize()` → `report()`.
     ///
@@ -660,6 +680,26 @@ impl StreamingEval {
             self.params.clone(),
             self.eval_mode,
             self.categories.clone(),
+            &self.images,
+            self.live_cells(),
+        )
+    }
+
+    /// [`finalized`](Self::finalized), as if the evaluator had
+    /// [added](Self::add_categories) `more` categories first.
+    pub(super) fn finalized_with(&self, more: Vec<Category>, refill_cat_ids: bool) -> COCOeval {
+        let mut named = StreamingEval {
+            params: self.params.clone(),
+            eval_mode: self.eval_mode,
+            categories: self.categories.clone(),
+            batches: Vec::new(),
+            images: BTreeMap::new(),
+        };
+        named.add_categories(more, refill_cat_ids);
+        Self::finalized_from(
+            named.params,
+            self.eval_mode,
+            named.categories,
             &self.images,
             self.live_cells(),
         )

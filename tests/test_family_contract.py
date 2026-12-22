@@ -98,7 +98,15 @@ RESULT_READERS = {
     "panoptic": ["stats", "results", "report", "summarize", "summary_lines", "eval_imgs"],
     "semantic": ["stats", "results", "report", "summarize", "summary_lines"],
     "tracking": ["compute", "sequence_curves"],
-    "detection-native": ["compute"],
+    "detection-native": [
+        "compute",
+        "f_scores",
+        "calibration",
+        "slice_by",
+        "confusion_matrix",
+        "tide_errors",
+        "image_diagnostics",
+    ],
 }
 RESULT_READERS["semantic"].append("compute")
 
@@ -175,6 +183,8 @@ def _read(ev, name, tmp_path):
         return member(str(tmp_path / "results.json"))
     if name == "sequence_curves":
         return member("seq")
+    if name == "slice_by":
+        return member({"all": [1]})
     return member()
 
 

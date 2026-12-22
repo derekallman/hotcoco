@@ -231,7 +231,8 @@ impl COCOeval {
     ///
     /// # Errors
     ///
-    /// [`COCO::check_scores`](crate::COCO::check_scores)'s, the check `evaluate()`
+    /// An [`Error::InvalidInput`](crate::Error::InvalidInput) for an `iou_thr`
+    /// of NaN. [`COCO::check_scores`](crate::COCO::check_scores)'s, the check `evaluate()`
     /// runs first: detections are ranked by score here too, so one with no score
     /// or a NaN one is refused rather than ranked as 0. An
     /// [`Error::InvalidState`](crate::Error::InvalidState) on the evaluator
@@ -244,6 +245,12 @@ impl COCOeval {
         max_det: Option<usize>,
         min_score: Option<f64>,
     ) -> crate::error::Result<ConfusionMatrix> {
+        // No IoU is at or above NaN, so every pair would read as unmatched.
+        if iou_thr.is_nan() {
+            return Err(crate::error::Error::InvalidInput(
+                "iou_thr must be a number, got nan".into(),
+            ));
+        }
         self.needs_datasets("confusion_matrix()")?;
         // Columns were checked by `load_res`, as in `check_inputs`.
         if !self.dt.is_columns() {

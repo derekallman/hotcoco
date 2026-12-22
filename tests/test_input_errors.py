@@ -1162,6 +1162,22 @@ def test_an_analysis_argument_that_is_no_number_is_a_value_error():
     with pytest.raises(ValueError, match="iou_thr"):
         ev.confusion_matrix(iou_thr=math.nan)
 
+    native = detection.DetectionEval("box")
+    native.update(
+        Dataset.from_dict({"images": IMAGES, "annotations": [GT], "categories": CATS}), Predictions.from_records([DT])
+    )
+    with pytest.raises(ValueError, match="confidence"):
+        detection.compare(native, native, n_bootstrap=10, confidence=math.nan)
+    for beta in (math.nan, 0, -1, math.inf):
+        with pytest.raises(ValueError, match="beta"):
+            native.f_scores(beta)
+    with pytest.raises(ValueError, match="n_bins"):
+        native.calibration(n_bins=0)
+    with pytest.raises(ValueError, match="iou_thr"):
+        native.calibration(iou_threshold=0.52)
+    with pytest.raises(ValueError, match="iou_thr"):
+        native.confusion_matrix(iou_thr=math.nan)
+
 
 def test_a_converter_names_the_file_it_could_not_read(tmp_path):
     """The message was the bare OS error, and a file that is not CVAT XML —

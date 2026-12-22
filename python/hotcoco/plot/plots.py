@@ -663,11 +663,11 @@ def reliability_diagram(
     Parameters
     ----------
     cal_or_eval : dict or COCOeval
-        Either the output of ``ev.calibration()`` (a dict) or a ``COCOeval``
-        instance (must have ``evaluate()`` called). If a ``COCOeval`` is
-        passed, ``calibration()`` is called automatically.
+        Either the output of ``ev.calibration()`` (a dict), or the evaluator
+        to call it on: a ``COCOeval`` after ``evaluate()``, or a
+        ``DetectionEval`` after an update.
     n_bins : int
-        Number of bins (only used when ``cal_or_eval`` is a COCOeval).
+        Number of bins (only used when ``cal_or_eval`` is an evaluator).
     iou_threshold : float
         IoU threshold (only used when ``cal_or_eval`` is a COCOeval).
     theme : str
@@ -837,14 +837,15 @@ def comparison_bar(
     name_a = compare_result.get("name_a", "Model A")
     name_b = compare_result.get("name_b", "Model B")
 
-    keys = compare_result.get("metric_keys")
-    if keys:
-        keys = [k for k in keys if metrics_a.get(k, -1) >= 0 or metrics_b.get(k, -1) >= 0]
-    else:
-        keys = sorted(k for k in metrics_a if metrics_a[k] >= 0 or metrics_b.get(k, -1) >= 0)
+    # Not computed is -1 between two COCOeval and None between two DetectionEval.
+    def computed(metrics, key):
+        value = metrics.get(key)
+        return value is not None and value >= 0
 
-    vals_a = np.array([max(metrics_a.get(k, 0), 0) for k in keys])
-    vals_b = np.array([max(metrics_b.get(k, 0), 0) for k in keys])
+    keys = compare_result.get("metric_keys") or sorted(metrics_a)
+    keys = [k for k in keys if computed(metrics_a, k) or computed(metrics_b, k)]
+    vals_a = np.array([metrics_a[k] if computed(metrics_a, k) else 0 for k in keys])
+    vals_b = np.array([metrics_b[k] if computed(metrics_b, k) else 0 for k in keys])
 
     x = np.arange(len(keys))
     bar_width = 0.35
@@ -858,8 +859,8 @@ def comparison_bar(
         # Error bars from bootstrap CIs (on delta, applied to model B bars)
         yerr_b = None
         if ci:
-            lo = np.array([ci[k]["lower"] if k in ci else 0 for k in keys])
-            hi = np.array([ci[k]["upper"] if k in ci else 0 for k in keys])
+            lo = np.array([ci[k]["lower"] if ci.get(k) else 0 for k in keys])
+            hi = np.array([ci[k]["upper"] if ci.get(k) else 0 for k in keys])
             # CI is on delta (B-A), center is vals_b, so asymmetric error
             yerr_b = np.array([vals_b - (vals_a + lo), vals_a + hi - vals_b])
             yerr_b = np.clip(yerr_b, 0, None)
@@ -916,7 +917,8 @@ def category_deltas(
     """
     mpl, _, _ = _import_mpl()
 
-    cats = compare_result.get("per_category", [])
+    # A class that only one DetectionEval computed has no delta to draw.
+    cats = [c for c in compare_result.get("per_category", []) if c["delta"] is not None]
     if not cats:
         raise ValueError("No per-category data in compare result.")
 

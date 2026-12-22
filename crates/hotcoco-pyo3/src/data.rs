@@ -200,10 +200,10 @@ pub(crate) fn labels_arg(obj: &Bound<'_, PyAny>, name: &str) -> PyResult<Vec<u64
     int64_column(u64_vec(obj, name)?, name)
 }
 
-/// The ids a `filter` keyword names: one id, or a list, an array, or any
+/// The ids a `filter` keyword or a slice names: one id, or a list, an array, or any
 /// other iterable of them, such as a set or a generator. With `classes`, a
 /// `Classes` is taken too and means its labels.
-fn ids_arg(obj: &Bound<'_, PyAny>, name: &str, classes: bool) -> PyResult<Vec<u64>> {
+pub(crate) fn ids_arg(obj: &Bound<'_, PyAny>, name: &str, classes: bool) -> PyResult<Vec<u64>> {
     if let Ok(given) = obj.cast::<PyClasses>() {
         if classes {
             return Ok(given.get().inner.ids());

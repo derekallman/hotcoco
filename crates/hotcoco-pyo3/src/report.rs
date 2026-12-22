@@ -53,7 +53,7 @@ pub(crate) struct PyReport {
 
 impl PyReport {
     /// The Python containers for `report`.
-    fn from_report(py: Python<'_>, report: &EvalReport) -> PyResult<Self> {
+    pub(crate) fn from_report(py: Python<'_>, report: &EvalReport) -> PyResult<Self> {
         let metrics = PyDict::new(py);
         for (name, value) in &report.metrics {
             metrics.set_item(name, *value)?;

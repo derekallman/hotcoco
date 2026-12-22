@@ -18,8 +18,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - **`Dataset` reads and writes YOLO, Pascal VOC, CVAT, DOTA, and Open Images**, with
   the `from_*` and `to_*` methods `COCO` has: the same data, from a `str` or a `Path`.
   `Dataset.from_dota` takes `classes=` where `COCO.from_dota` takes `categories=`.
+- **The analyses are on `DetectionEval`**: `f_scores`, `calibration`, `slice_by`,
+  `confusion_matrix`, `tide_errors`, and `image_diagnostics`, any time after an update
+  and equal to `COCOeval`'s; `compare` takes two of them. The last three read boxes and
+  masks, so a loop's evaluator needs `keep_inputs=True`. `slice_by` gives a `Report`
+  per slice, and "not computed" is `None`.
 
 ### Changed
+
+- **`StreamingEval.finalize().calibration()` works**: it reads the matches a stream
+  keeps. It raised `RuntimeError`.
+- **`DetectionEval` holds on to the dataset and predictions** of a run that is one
+  `update` of a whole `Dataset`, for the analyses: about 70 bytes a box beside the
+  matches. A pickle it wrote in 1.7 is refused with an error.
 
 ### Fixed
 

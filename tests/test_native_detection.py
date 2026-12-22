@@ -12,6 +12,7 @@ import copy
 import json
 import pickle
 import random
+import types
 import warnings
 
 import hotcoco
@@ -1201,3 +1202,191 @@ def test_a_warning_on_the_native_path_names_no_method_of_the_shim():
         detection.DetectionEval("box").update(gt, stray)
     assert caught and all("load_res" not in str(w.message) for w in caught)
     assert any("image_id 77" in str(w.message) for w in caught)
+
+
+# --- The analyses ---------------------------------------------------------------
+
+
+def plain(value):
+    """``value`` with its arrays as lists, so that ``==`` compares the whole."""
+    return {k: v.tolist() if isinstance(v, np.ndarray) else v for k, v in value.items()}
+
+
+def batch_run(gt, dets, geometry="box", **kwargs):
+    """``COCOeval`` over the records, run."""
+    coco = COCO(copy.deepcopy(gt))
+    iou_type = {"box": "bbox", "mask": "segm"}[geometry]
+    ev = COCOeval(coco, coco.loadRes(copy.deepcopy(dets)), iou_type, **kwargs)
+    ev.evaluate()
+    ev.accumulate()
+    ev.summary_lines()
+    return ev
+
+
+def analyses(ev):
+    """Every analysis both evaluators have under one name, at its defaults and
+    away from them."""
+    return {
+        "calibration": ev.calibration(),
+        "calibration, 5 bins": ev.calibration(n_bins=5, iou_threshold=0.75),
+        "f_scores": ev.f_scores(),
+        "f_scores, 0.5": ev.f_scores(beta=0.5),
+        "confusion": plain(ev.confusion_matrix()),
+        "confusion, 0.7": plain(ev.confusion_matrix(iou_thr=0.7, max_det=3, min_score=0.3)),
+        "tide": ev.tide_errors(),
+        "tide, 0.6": ev.tide_errors(pos_thr=0.6, bg_thr=0.2),
+        "diagnostics": ev.image_diagnostics(),
+        "diagnostics, 0.75": ev.image_diagnostics(iou_thr=0.75, score_thr=0.2),
+    }
+
+
+@pytest.mark.parametrize("how", ["whole", "datasets", "images", "pickled", "merged"])
+@pytest.mark.parametrize("geometry", ["box", "mask"])
+def test_the_analyses_are_cocoevals(geometry, how):
+    gt, dets = box_case(80) if geometry == "box" else mask_case(81)
+    # A detection's id is its row, so the records go in the order fed.
+    dets.sort(key=lambda d: d["image_id"])
+    ids = [i["id"] for i in gt["images"]]
+    chunks = [set(ids[:5]), set(ids[5:9]), set(ids[9:])]
+    classes = Dataset.from_dict(gt).classes
+
+    def fresh(keep_inputs=True):
+        return detection.DetectionEval(geometry, classes=classes, keep_inputs=keep_inputs)
+
+    ev = fresh(keep_inputs=how != "whole")
+    if how == "whole":
+        ev.update(Dataset.from_dict(gt), Predictions.from_records(dets))
+    elif how == "images":
+        fed_in_batches(ev, *per_image(gt, dets, "dicts", geometry), 4)
+    else:
+        for part in batches(gt, dets, chunks):
+            shard = fresh() if how == "merged" else ev
+            shard.update(*part)
+            if how == "merged":
+                ev.merge(pickle.loads(pickle.dumps(shard)))
+    if how == "pickled":
+        ev = pickle.loads(pickle.dumps(ev))
+
+    got, want = analyses(ev), analyses(batch_run(gt, dets, geometry))
+    assert want["diagnostics"]["label_errors"] and want["tide"]["counts"]["Bkg"]
+    for name in want:
+        assert got[name] == want[name], name
+
+
+def test_a_loop_says_at_once_that_an_analysis_needs_its_inputs():
+    """After one batch as after the last, so a short trial run fails too."""
+    gt, dets = box_case(82)
+    ev = detection.DetectionEval("box", classes=Dataset.from_dict(gt).classes)
+    fed_in_batches(ev, *per_image(gt, dets, "dicts"), 30)
+    for call in (ev.confusion_matrix, ev.tide_errors, ev.image_diagnostics):
+        with pytest.raises(RuntimeError, match="keep_inputs"):
+            call()
+    assert ev.calibration()["num_detections"] and ev.f_scores()["F1"]
+
+    whole = detection.DetectionEval("box")
+    whole.update(Dataset.from_dict(gt), Predictions.from_records(dets))
+    assert whole.confusion_matrix()["matrix"].sum()
+    with pytest.raises(RuntimeError, match="keep_inputs"):
+        pickle.loads(pickle.dumps(whole)).confusion_matrix()
+    with pytest.raises(ValueError, match="keep_inputs"):
+        whole.merge(detection.DetectionEval("box", keep_inputs=True))
+    whole.update(Dataset.from_dict(gt), Predictions.from_records(dets))
+    with pytest.raises(RuntimeError, match="keep_inputs"):
+        whole.confusion_matrix()
+
+
+@pytest.mark.parametrize("spell", [list, set, tuple, np.array, iter])
+def test_a_slice_is_the_run_over_its_images(spell):
+    gt, dets = box_case(83)
+    ev = detection.DetectionEval("box")
+    ds, pred = Dataset.from_dict(gt), Predictions.from_records(dets)
+    ev.update(ds, pred)
+    slices = {"late": list(range(16, 31)), "early": list(range(1, 21))}
+    reports = ev.slice_by({name: spell(ids) for name, ids in slices.items()})
+    assert list(reports) == ["late", "early"]
+    for name, ids in slices.items():
+        alone = detection.DetectionEval("box", classes=ds.classes)
+        alone.update(ds.filter(image_ids=ids), pred.filter(image_ids=ids))
+        assert type(reports[name]) is hotcoco.Report
+        assert reports[name].to_dict() == alone.compute().to_dict()
+    assert reports["late"].metrics != reports["early"].metrics
+    assert ev.slice_by({}) == {}
+    assert list(ev.slice_by(types.MappingProxyType(slices))) == ["late", "early"]
+
+
+def test_a_slice_names_what_is_wrong_with_it():
+    gt, dets = box_case(84)
+    ev = detection.DetectionEval("box", iou_thrs=[0.5])
+    ev.update(Dataset.from_dict(gt), Predictions.from_records(dets))
+    with pytest.raises(KeyError, match=r"night.*99"):
+        ev.slice_by({"day": [1], "night": [2, 99]})
+    with pytest.raises(ValueError, match="night"):
+        ev.slice_by({"night": [-1]})
+    for bad, match in (([1, 2], "dict"), (lambda image: "day", "dict"), ({1: [1]}, "str"), ({"day": "1"}, "day")):
+        with pytest.raises(TypeError, match=match):
+            ev.slice_by(bad)  # type: ignore[arg-type]
+    # The deviation is the configuration's, so it is said once.
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        reports = ev.slice_by({"a": [1], "b": [2]})
+    assert [w.category for w in caught] == [hotcoco.ReferenceDeviationWarning]
+    assert all(report.deviations for report in reports.values())
+    # Not computed is None, never -1.
+    assert ev.f_scores()["F1_75"] is None
+
+
+def test_compare_takes_two_of_either_evaluator():
+    gt, dets = box_case(85)
+    for ann in gt["annotations"]:
+        ann["area"] = 5000.0
+    other = random_detections(gt, 86)
+
+    def native(dets):
+        ev = detection.DetectionEval("box", classes=gt["categories"])
+        ev.update(Dataset.from_dict(gt), Predictions.from_records(dets))
+        return ev
+
+    old = hotcoco.compare(batch_run(gt, dets), batch_run(gt, other), n_bootstrap=20)
+    new = detection.compare(native(dets), native(other), n_bootstrap=20)
+    assert list(new) == list(old)
+    assert old["metrics_a"]["APs"] == -1.0 and old["deltas"]["APs"] == 0.0
+    for side in ("metrics_a", "metrics_b"):
+        assert new[side] == {k: None if v == -1.0 else v for k, v in old[side].items()}
+    for table in ("deltas", "ci"):
+        assert new[table]["APs"] is None
+        assert {k: v for k, v in new[table].items() if v is not None} == {
+            k: v for k, v in old[table].items() if old["metrics_a"][k] != -1.0
+        }
+    assert new["deltas"]["AP"] != 0.0
+    assert new["per_category"] == old["per_category"]
+    assert (new["num_images"], new["n_bootstrap"]) == (30, 20)
+    assert detection.compare(native(dets), native(other))["ci"] is None
+
+    pytest.importorskip("matplotlib").use("Agg")
+    from hotcoco import plot
+
+    for draw in (plot.comparison_bar, plot.category_deltas):
+        bars = [[(p.get_width(), p.get_height()) for p in draw(result)[1].patches] for result in (old, new)]
+        assert bars[0] == bars[1] != []
+    one_sided = [{"cat_name": "a", "delta": None}, {"cat_name": "b", "delta": 0.1}]
+    assert len(plot.category_deltas({"per_category": one_sided})[1].patches) == 1
+
+    for a, b in ((native(dets), batch_run(gt, dets)), (native(dets), None), ("a", "b")):
+        with pytest.raises(TypeError, match="two DetectionEval or two COCOeval"):
+            detection.compare(a, b)  # type: ignore[call-overload]
+    with pytest.raises(RuntimeError, match="baseline"):
+        detection.compare(detection.DetectionEval("box"), native(dets))
+    with pytest.raises(ValueError, match="iou_thrs"):
+        detection.compare(native(dets), _fed(gt, dets, iou_thrs=[0.5]))
+
+
+def _fed(gt, dets, **kwargs):
+    ev = detection.DetectionEval("box", classes=gt["categories"], **kwargs)
+    ev.update(Dataset.from_dict(gt), Predictions.from_records(dets))
+    return ev
+
+
+def test_an_evaluator_that_pools_its_classes_has_no_tide_errors():
+    gt, dets = box_case(87)
+    with pytest.raises(ValueError, match="use_cats"):
+        _fed(gt, dets, use_cats=False).tide_errors()

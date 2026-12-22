@@ -8,6 +8,7 @@ use pyo3::types::{PyBytes, PyDict, PyList, PyString, PyTuple, PyType};
 
 use hotcoco_core::Annotation;
 
+mod analyses;
 mod convert;
 mod data;
 mod formats;
@@ -182,10 +183,9 @@ fn freq_group_name(group: hotcoco_core::FreqGroup) -> &'static str {
 }
 
 use convert::{
-    AreaRng, Flag, IdList, NameList, annotation_to_py, category_to_py, confusion_counts_to_py,
-    dataset_stats_to_py, dict_list, image_to_py, map_to_dict, merge_ann_dict_checked,
-    py_to_annotation, py_to_category, py_to_dataset, py_to_image, py_to_record, rle_to_coco_py,
-    shaped_array,
+    AreaRng, Flag, IdList, NameList, annotation_to_py, category_to_py, dataset_stats_to_py,
+    dict_list, image_to_py, map_to_dict, merge_ann_dict_checked, py_to_annotation, py_to_category,
+    py_to_dataset, py_to_image, py_to_record, rle_to_coco_py, shaped_array,
 };
 
 // ---------------------------------------------------------------------------
@@ -3302,33 +3302,12 @@ Example
         max_det: Option<usize>,
         min_score: Option<f64>,
     ) -> PyResult<Py<PyAny>> {
-        // No IoU is at or above NaN, so every pair read as unmatched.
-        if iou_thr.is_nan() {
-            return Err(pyo3::exceptions::PyValueError::new_err(
-                "iou_thr must be a number, got nan",
-            ));
-        }
         let cm = self
             .with_params(py, |ev| {
                 py.detach(|| ev.confusion_matrix(iou_thr, max_det, min_score))
             })
             .map_err(to_pyerr)?;
-        let k = cm.num_cats + 1;
-
-        // normalized: Vec<f64> → numpy float64, reshaped to (k, k)
-        let norm_arr = shaped_array(py, cm.normalized(), [k, k])?;
-
-        let matrix_arr = confusion_counts_to_py(py, cm.matrix, k)?;
-
-        let dict = PyDict::new(py);
-        dict.set_item("matrix", matrix_arr)?;
-        dict.set_item("normalized", norm_arr)?;
-        dict.set_item("cat_ids", cm.cat_ids)?;
-        dict.set_item("cat_names", cm.cat_names)?;
-        dict.set_item("num_cats", cm.num_cats)?;
-        dict.set_item("iou_thr", cm.iou_thr)?;
-
-        Ok(dict.into_any().unbind())
+        Ok(analyses::confusion(py, cm)?.into_any().unbind())
     }
 
     #[doc = "Decompose detection errors into TIDE error types.\n\
@@ -3372,19 +3351,7 @@ Example\n\
             .with_params(py, |ev| py.detach(|| ev.tide_errors(pos_thr, bg_thr)))
             .map_err(to_pyerr)?;
 
-        // `TideErrors` uses `BTreeMap`, so iteration is already key-ordered and
-        // the dict comes out byte-stable without sorting here.
-        let delta_ap = map_to_dict(py, &te.delta_ap)?;
-        let counts = map_to_dict(py, &te.counts)?;
-
-        let dict = PyDict::new(py);
-        dict.set_item("delta_ap", delta_ap)?;
-        dict.set_item("counts", counts)?;
-        dict.set_item("ap_base", te.ap_base)?;
-        dict.set_item("pos_thr", te.pos_thr)?;
-        dict.set_item("bg_thr", te.bg_thr)?;
-
-        Ok(dict.into_any().unbind())
+        Ok(analyses::tide(py, &te)?.into_any().unbind())
     }
 
     #[doc = "Compute confidence calibration metrics.\n\
@@ -3432,31 +3399,10 @@ Example\n\
             .with_params(py, |ev| py.detach(|| ev.calibration(n_bins, iou_threshold)))
             .map_err(to_pyerr)?;
 
-        let bins_list = PyList::empty(py);
-        for b in &cal.bins {
-            bins_list.append(convert::calibration_bin_to_py(py, b)?)?;
-        }
-
-        // Map category IDs to names for per_category. Through `COCO::cat_name`,
-        // so an id the ground truth does not carry gets the same fallback name
-        // here as in `image_diagnostics` and the confusion matrix.
-        let per_cat = map_to_dict(
-            py,
-            cal.per_category
-                .iter()
-                .map(|(&cat_id, &ece)| (self.inner.coco_gt().cat_name(cat_id), ece)),
-        )?;
-
-        let dict = PyDict::new(py);
-        dict.set_item("ece", cal.ece)?;
-        dict.set_item("mce", cal.mce)?;
-        dict.set_item("bins", bins_list)?;
-        dict.set_item("per_category", per_cat)?;
-        dict.set_item("iou_threshold", cal.iou_threshold)?;
-        dict.set_item("n_bins", cal.n_bins)?;
-        dict.set_item("num_detections", cal.num_detections)?;
-
-        Ok(dict.into_any().unbind())
+        // Through `COCO::cat_name`, so an id the ground truth does not carry
+        // gets the same fallback name on every surface.
+        let name = |id| self.inner.coco_gt().cat_name(id);
+        Ok(analyses::calibration(py, &cal, name)?.into_any().unbind())
     }
 
     /// Re-accumulate metrics for named image subsets without recomputing IoU.
@@ -3553,107 +3499,10 @@ Example\n\
             })
             .map_err(to_pyerr)?;
 
-        // dt_status: {ann_id: "tp" | "fp"}
-        let dt_status = PyDict::new(py);
-        for (&id, status) in &diag.annotations.dt_status {
-            let s = match status {
-                hotcoco_core::DtStatus::Tp => "tp",
-                hotcoco_core::DtStatus::Fp => "fp",
-            };
-            dt_status.set_item(id, s)?;
-        }
-
-        // gt_status: {ann_id: "matched" | "fn"}
-        let gt_status = PyDict::new(py);
-        for (&id, status) in &diag.annotations.gt_status {
-            let s = match status {
-                hotcoco_core::GtStatus::Matched => "matched",
-                hotcoco_core::GtStatus::Fn => "fn",
-            };
-            gt_status.set_item(id, s)?;
-        }
-
-        // dt_match / gt_match: {id: id}
-        let dt_match = PyDict::new(py);
-        for (&dt_id, &gt_id) in &diag.annotations.dt_match {
-            dt_match.set_item(dt_id, gt_id)?;
-        }
-        let gt_match = PyDict::new(py);
-        for (&gt_id, &dt_id) in &diag.annotations.gt_match {
-            gt_match.set_item(gt_id, dt_id)?;
-        }
-
-        // img_summary: {img_id: {tp, fp, fn, f1, ap, error_profile}}
-        let img_summary = PyDict::new(py);
-        for (&img_id, summary) in &diag.images {
-            let d = PyDict::new(py);
-            d.set_item("tp", summary.tp)?;
-            d.set_item("fp", summary.fp)?;
-            d.set_item("fn", summary.fn_count)?;
-            d.set_item("f1", summary.f1)?;
-            d.set_item("ap", summary.ap)?;
-            let profile = match summary.error_profile {
-                hotcoco_core::ErrorProfile::Perfect => "perfect",
-                hotcoco_core::ErrorProfile::FpHeavy => "fp_heavy",
-                hotcoco_core::ErrorProfile::FnHeavy => "fn_heavy",
-                hotcoco_core::ErrorProfile::Mixed => "mixed",
-            };
-            d.set_item("error_profile", profile)?;
-            img_summary.set_item(img_id, d)?;
-        }
-
-        // label_errors: [{image_id, dt_id, dt_score, dt_category, gt_id, gt_category, iou, type}]
-        let label_errors = PyList::empty(py);
-        for le in &diag.label_errors {
-            let d = PyDict::new(py);
-            d.set_item("image_id", le.image_id)?;
-            d.set_item("dt_id", le.dt_id)?;
-            d.set_item("dt_score", le.dt_score)?;
-
-            // Category names for display, through the one owner of the
-            // unknown-id fallback so every surface spells it the same way.
-            d.set_item(
-                "dt_category",
-                self.inner.coco_gt().cat_name(le.dt_category_id),
-            )?;
-            d.set_item("dt_category_id", le.dt_category_id)?;
-
-            match le.gt_id {
-                Some(gt_id) => {
-                    d.set_item("gt_id", gt_id)?;
-                    let gt_cat_name = le
-                        .gt_category_id
-                        .map(|cid| self.inner.coco_gt().cat_name(cid));
-                    d.set_item("gt_category", gt_cat_name)?;
-                    d.set_item("gt_category_id", le.gt_category_id)?;
-                }
-                None => {
-                    d.set_item("gt_id", py.None())?;
-                    d.set_item("gt_category", py.None())?;
-                    d.set_item("gt_category_id", py.None())?;
-                }
-            }
-
-            d.set_item("iou", le.iou)?;
-            let error_type = match le.error_type {
-                hotcoco_core::LabelErrorType::WrongLabel => "wrong_label",
-                hotcoco_core::LabelErrorType::MissingAnnotation => "missing_annotation",
-            };
-            d.set_item("type", error_type)?;
-            label_errors.append(d)?;
-        }
-
-        let result = PyDict::new(py);
-        result.set_item("dt_status", dt_status)?;
-        result.set_item("gt_status", gt_status)?;
-        result.set_item("dt_match", dt_match)?;
-        result.set_item("gt_match", gt_match)?;
-        result.set_item("img_summary", img_summary)?;
-        result.set_item("label_errors", label_errors)?;
-        result.set_item("iou_thr", diag.iou_thr)?;
-        result.set_item("score_thr", score_thr)?;
-
-        Ok(result.into_any().unbind())
+        let name = |id| self.inner.coco_gt().cat_name(id);
+        Ok(analyses::diagnostics(py, &diag, score_thr, name)?
+            .into_any()
+            .unbind())
     }
 }
 
@@ -4086,16 +3935,19 @@ fn init_as_lvis(py: Python<'_>) -> PyResult<()> {
 
 /// Compare two model evaluations on the same dataset.
 ///
-/// Both evaluators must have had ``evaluate()`` called. Returns a dict with
-/// metric deltas, per-category AP deltas, and optional bootstrap confidence
-/// intervals on the summary metric deltas.
+/// Takes two ``detection.DetectionEval`` that have been updated, or two
+/// ``COCOeval`` after ``evaluate()``. Returns a dict with metric deltas,
+/// per-category AP deltas, and optional bootstrap confidence intervals on the
+/// summary metric deltas. A metric one side did not compute is ``None`` between
+/// two ``DetectionEval``, as are its delta and interval; between two
+/// ``COCOeval`` it is ``-1.0``, and its delta is ``0.0``.
 ///
 /// Parameters
 /// ----------
-/// eval_a : COCOeval
+/// eval_a : DetectionEval or COCOeval
 ///     First model evaluation (the "baseline").
-/// eval_b : COCOeval
-///     Second model evaluation (the "improved").
+/// eval_b : DetectionEval or COCOeval
+///     Second model evaluation (the "improved"), of the same type.
 /// n_bootstrap : int
 ///     Number of bootstrap samples for confidence intervals (0 = disabled).
 /// seed : int
@@ -4115,8 +3967,8 @@ fn init_as_lvis(py: Python<'_>) -> PyResult<()> {
 )]
 fn compare(
     py: Python<'_>,
-    eval_a: &PyCOCOeval,
-    eval_b: &PyCOCOeval,
+    eval_a: &Bound<'_, PyAny>,
+    eval_b: &Bound<'_, PyAny>,
     n_bootstrap: usize,
     seed: u64,
     confidence: f64,
@@ -4129,53 +3981,31 @@ fn compare(
     // Mismatched parameter catalogs (iou_thrs, rec_thrs, max_dets, area
     // ranges) are bad input, a `ValueError`; an input not yet evaluated is a
     // call made too early, a `RuntimeError`, as for `tide_errors()`.
-    let result = py
-        .detach(|| hotcoco_core::compare(&eval_a.inner, &eval_b.inner, &opts))
-        .map_err(to_pyerr)?;
-
-    let metrics_a = map_to_dict(py, &result.metrics_a)?;
-    let metrics_b = map_to_dict(py, &result.metrics_b)?;
-    let deltas = map_to_dict(py, &result.deltas)?;
-
-    let ci = match &result.ci {
-        Some(ci_map) => {
-            let d = PyDict::new(py);
-            for (k, ci) in ci_map {
-                let ci_dict = PyDict::new(py);
-                ci_dict.set_item("lower", ci.lower)?;
-                ci_dict.set_item("upper", ci.upper)?;
-                ci_dict.set_item("confidence", ci.confidence)?;
-                ci_dict.set_item("prob_positive", ci.prob_positive)?;
-                ci_dict.set_item("std_err", ci.std_err)?;
-                d.set_item(k, ci_dict)?;
-            }
-            d.into_any().unbind()
-        }
-        None => py.None(),
-    };
-
-    let per_cat_list = PyList::empty(py);
-    for cat in &result.per_category {
-        let d = PyDict::new(py);
-        d.set_item("cat_id", cat.cat_id)?;
-        d.set_item("cat_name", &cat.cat_name)?;
-        d.set_item("ap_a", cat.ap_a)?;
-        d.set_item("ap_b", cat.ap_b)?;
-        d.set_item("delta", cat.delta)?;
-        per_cat_list.append(d)?;
-    }
-
-    let dict = PyDict::new(py);
-    dict.set_item("metric_keys", &result.metric_keys)?;
-    dict.set_item("metrics_a", metrics_a)?;
-    dict.set_item("metrics_b", metrics_b)?;
-    dict.set_item("deltas", deltas)?;
-    dict.set_item("ci", ci)?;
-    dict.set_item("per_category", per_cat_list)?;
-    dict.set_item("n_bootstrap", result.n_bootstrap)?;
-    dict.set_item("num_images", result.num_images)?;
-
-    Ok(dict.into_any().unbind())
+    let (result, missing) =
+        if let (Ok(a), Ok(b)) = (eval_a.cast::<PyCOCOeval>(), eval_b.cast::<PyCOCOeval>()) {
+            let (a, b) = (a.borrow(), b.borrow());
+            let (a, b) = (&a.inner, &b.inner);
+            let result = py.detach(|| hotcoco_core::compare(a, b, &opts));
+            (result, analyses::Missing::Sentinel)
+        } else if let (Ok(a), Ok(b)) = (
+            eval_a.cast::<native::PyDetectionEval>(),
+            eval_b.cast::<native::PyDetectionEval>(),
+        ) {
+            let (a, b) = (a.borrow(), b.borrow());
+            let (a, b) = (&a.inner, &b.inner);
+            let result = py.detach(|| a.compare(b, &opts));
+            (result, analyses::Missing::None)
+        } else {
+            return Err(pyo3::exceptions::PyTypeError::new_err(format!(
+                "compare() takes two DetectionEval or two COCOeval, got {} and {}",
+                convert::type_name(eval_a),
+                convert::type_name(eval_b)
+            )));
+        };
+    let result = result.map_err(to_pyerr)?;
+    Ok(analyses::comparison(py, &result, missing)?
+        .into_any()
+        .unbind())
 }
 
 #[pymodule]

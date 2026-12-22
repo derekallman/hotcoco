@@ -3,6 +3,7 @@ use std::collections::{BTreeMap, HashMap};
 use serde::Serialize;
 
 use super::COCOeval;
+use super::matching::CellRef;
 use crate::metrics::calibration::{calibration_curve, calibration_error, scores_in_unit_interval};
 
 // Private for the same reason as `BootstrapCI` in `compare.rs`.
@@ -45,8 +46,10 @@ impl COCOeval {
     /// Compute confidence calibration metrics.
     ///
     /// Requires [`evaluate`](COCOeval::evaluate) to have been called first.
-    /// Iterates all per-image evaluation results and buckets detections by
-    /// confidence score, computing accuracy (fraction of TPs) per bin.
+    /// Buckets the matched detections by confidence score and computes accuracy
+    /// (fraction of TPs) per bin. It reads the match results and no dataset, so
+    /// the evaluator [`StreamingEval::finalize`](super::StreamingEval::finalize)
+    /// returns answers too.
     ///
     /// This is the detection adapter over
     /// [`metrics::calibration`](crate::metrics::calibration): it decides which
@@ -73,12 +76,11 @@ impl COCOeval {
         n_bins: usize,
         iou_threshold: f64,
     ) -> crate::error::Result<CalibrationResult> {
-        self.needs_datasets("calibration()")?;
-        if !self.evaluated() {
+        let Some(inputs) = self.eval_inputs.as_ref() else {
             return Err(crate::error::Error::InvalidState(
                 "calibration() requires evaluate() to be called first".into(),
             ));
-        }
+        };
 
         if n_bins == 0 {
             // No bin holds no detection, and the error over none is 0.0:
@@ -104,38 +106,37 @@ impl COCOeval {
         let mut all: ScoredOutcomes = (Vec::new(), Vec::new());
         let mut per_cat: HashMap<u64, ScoredOutcomes> = HashMap::new();
 
-        // `default_cells` owns the (area = "all", default max_det) predicate that
-        // TIDE and per-image diagnostics also select on.
-        for eval_img in self.default_cells() {
-            let matched = eval_img.dt_matched.row(t_idx);
-            let ignored = eval_img.dt_ignore.row(t_idx);
-            debug_assert_eq!(matched.len(), eval_img.dt_scores.len());
-            debug_assert_eq!(ignored.len(), eval_img.dt_scores.len());
-            let n = matched
-                .len()
-                .min(ignored.len())
-                .min(eval_img.dt_scores.len());
-
-            // A cell with no detection that counts — ground truth only, or every
-            // detection ignored — creates no entry. A category whose cells are
+        // The "all" area range of the run `evaluate()` made, each cell cut at that
+        // run's largest cap: the cells `default_cells` selects for TIDE and
+        // per-image diagnostics, read here without their records. A run with no
+        // area range matched nothing in any.
+        let area = inputs.params.all_area_idx();
+        let pairs = if inputs.params.area_ranges.is_empty() {
+            0
+        } else {
+            self.cells.len()
+        };
+        for pair in 0..pairs {
+            let block = self.cells.block(CellRef::new(pair, area));
+            let scores = self.cells.scores(pair);
+            let ignored = |d: usize| block.ignore(d, t_idx..t_idx + 1) != 0;
+            // A pair with no detection that counts (ground truth only, or every
+            // detection ignored) creates no entry. A category whose pairs are
             // all like that has no calibration error to report, and an entry
             // over empty arrays would report a perfect 0.0 for it.
-            if !ignored[..n].contains(&false) {
+            if (0..scores.len()).all(ignored) {
                 continue;
             }
-            // Resolved once per image rather than once per detection — the entry
-            // is the same for every detection in an eval_img, and on COCO val that
-            // is ~500K hash lookups collapsed to ~20K.
-            // A pooled (`use_cats` off) cell belongs to no category: it counts
-            // toward the whole, and `per_category` stays empty.
-            let mut cat = (eval_img.category_id != super::POOLED_CAT)
-                .then(|| per_cat.entry(eval_img.category_id).or_default());
-
-            for d in 0..n {
-                if ignored[d] {
+            // Looked up once per pair rather than once per detection. A pooled
+            // (`use_cats` off) pair belongs to no category: it counts toward the
+            // whole, and `per_category` stays empty.
+            let (_, cat_id) = self.cells.ids(pair);
+            let mut cat = (cat_id != super::POOLED_CAT).then(|| per_cat.entry(cat_id).or_default());
+            for (d, &score) in scores.iter().enumerate() {
+                if ignored(d) {
                     continue;
                 }
-                let (score, correct) = (eval_img.dt_scores[d], matched[d]);
+                let correct = block.matched(d, t_idx..t_idx + 1) != 0;
                 if let Some(cat) = cat.as_mut() {
                     cat.0.push(score);
                     cat.1.push(correct);

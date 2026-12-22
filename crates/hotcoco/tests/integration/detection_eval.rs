@@ -10,7 +10,8 @@ use hotcoco::error::Error;
 use hotcoco::params::IouType;
 use hotcoco::types::{Annotation, Category, Dataset, Image, Segmentation};
 use hotcoco::{
-    BoxDetections, BoxFormat, COCO, COCOeval, DetectionEval, EvalMode, EvalReport, Predictions,
+    BoxDetections, BoxFormat, COCO, COCOeval, CompareOpts, DetectionEval, EvalMode, EvalReport,
+    Predictions, compare,
 };
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
@@ -1641,4 +1642,649 @@ fn predictions_that_lend_their_keypoints_are_the_run_over_their_records() {
             assert_same_report(&by_image.compute().unwrap(), &want);
         }
     }
+}
+
+// --- The analyses that read the matches ---
+
+/// The batch evaluator over `gt` and `dets`, evaluated and accumulated.
+fn batch_eval(gt: &COCO, dets: &[Annotation], mode: EvalMode, img_ids: &[u64]) -> COCOeval {
+    let dt = gt.load_res_anns(dets.to_vec()).unwrap();
+    let mut ev = match mode {
+        EvalMode::Coco => COCOeval::new(gt.clone(), dt, IouType::Bbox),
+        EvalMode::Lvis => COCOeval::new_lvis(gt.clone(), dt, IouType::Bbox),
+        EvalMode::OpenImages => unreachable!(),
+    };
+    ev.params.img_ids = img_ids.to_vec();
+    ev.evaluate().unwrap();
+    ev.accumulate();
+    ev.summarize_lines();
+    ev
+}
+
+/// `gt` and `dets` fed in two batches, the later images first.
+fn fed(gt: &COCO, dets: &[Annotation], mode: EvalMode) -> DetectionEval {
+    let chunks: Vec<Vec<u64>> = vec![(21..=40).collect(), (1..=20).collect()];
+    let mut ev = with_categories(gt, mode);
+    for (part, chunk) in split(gt, &chunks).iter().zip(&chunks) {
+        ev.update(part, &on_images(dets, chunk)).unwrap();
+    }
+    ev
+}
+
+fn json(value: impl serde::Serialize) -> serde_json::Value {
+    serde_json::to_value(value).unwrap()
+}
+
+#[test]
+fn the_analyses_of_the_matches_are_the_batch_evaluators() {
+    for mode in [EvalMode::Coco, EvalMode::Lvis] {
+        let gt = ground_truth(31);
+        let (first, second) = (detections(&gt, 32, 500), detections(&gt, 33, 500));
+        let (ev, batch) = (fed(&gt, &first, mode), batch_eval(&gt, &first, mode, &[]));
+
+        for beta in [1.0, 0.5] {
+            let want = batch.f_scores(beta);
+            assert!(want.values().any(|&v| v > 0.0), "{want:?}");
+            assert_eq!(
+                json(ev.f_scores(beta).unwrap()),
+                json(
+                    want.iter()
+                        .map(|(k, &v)| (k, hotcoco::metrics::computed(v)))
+                        .collect::<std::collections::BTreeMap<_, _>>()
+                )
+            );
+        }
+
+        for (n_bins, thr) in [(10, 0.5), (4, 0.75)] {
+            let want = batch.calibration(n_bins, thr).unwrap();
+            assert!(want.ece > 0.0 && want.per_category.len() > 1);
+            assert_eq!(json(ev.calibration(n_bins, thr).unwrap()), json(want));
+        }
+
+        // A slice is the run over its images alone, and slices may overlap.
+        let slices: Vec<(String, Vec<u64>)> = vec![
+            ("late".into(), (25..=40).collect()),
+            ("early".into(), (1..=30).rev().collect()),
+            ("bare".into(), vec![40]),
+            ("none".into(), vec![]),
+        ];
+        let reports = ev.slice_by(&slices).unwrap();
+        assert!(
+            reports
+                .iter()
+                .map(|(name, _)| name)
+                .eq(slices.iter().map(|(name, _)| name)),
+            "in the order given"
+        );
+        for ((name, report), (_, ids)) in reports.iter().zip(&slices).take(3) {
+            let want = batch_eval(&gt, &first, mode, ids).report().unwrap();
+            assert_eq!(json(report), json(want), "{name}");
+        }
+        assert!(reports[3].1.metrics.values().all(Option::is_none));
+        assert_ne!(reports[0].1.metrics["AP"], reports[1].1.metrics["AP"]);
+
+        let opts = CompareOpts {
+            n_bootstrap: 20,
+            ..Default::default()
+        };
+        let got = ev.compare(&fed(&gt, &second, mode), &opts).unwrap();
+        let want = compare(&batch, &batch_eval(&gt, &second, mode, &[]), &opts).unwrap();
+        assert_ne!(want.deltas["AP"], 0.0);
+        assert_eq!(json(got), json(want));
+    }
+}
+
+/// Calibration counts what the per-image records say: the detections of the
+/// "all" area range under the largest cap, without those ignored for matching a
+/// crowd region or, in LVIS, for a class the image does not label in full.
+#[test]
+fn calibration_counts_the_detections_that_are_not_ignored() {
+    use hotcoco::metrics::calibration::{calibration_curve, calibration_error};
+    for mode in [EvalMode::Coco, EvalMode::Lvis] {
+        let gt = ground_truth(34);
+        let ev = batch_eval(&gt, &detections(&gt, 35, 800), mode, &[]);
+        let all = ev.params.area_ranges[0].range;
+        let (mut scores, mut correct, mut ignored) = (Vec::new(), Vec::new(), 0);
+        for cell in ev.eval_imgs().iter().flatten() {
+            if cell.area_rng != all {
+                continue;
+            }
+            for d in 0..cell.dt_scores.len() {
+                if cell.dt_ignore.row(0)[d] {
+                    ignored += 1;
+                } else {
+                    scores.push(cell.dt_scores[d]);
+                    correct.push(cell.dt_matched.row(0)[d]);
+                }
+            }
+        }
+        assert!(ignored > 0 && correct.contains(&true) && correct.contains(&false));
+        let got = ev.calibration(10, 0.5).unwrap();
+        assert_eq!(got.num_detections, scores.len());
+        let bins = calibration_curve(&scores, &correct, 10);
+        assert_eq!(json(&got.bins), json(&bins));
+        assert_eq!((got.ece, got.mce), calibration_error(&bins));
+    }
+}
+
+#[test]
+fn the_analyses_name_what_they_cannot_read() {
+    let gt = ground_truth(41);
+    let dets = detections(&gt, 42, 300);
+    let (blank, ev) = (
+        native(IouType::Bbox, EvalMode::Coco),
+        fed(&gt, &dets, EvalMode::Coco),
+    );
+    let opts = CompareOpts::default();
+
+    let state = |e: Error| match e {
+        Error::InvalidState(msg) => msg,
+        other => panic!("{other:?}"),
+    };
+    let input = |e: Error| match e {
+        Error::InvalidInput(msg) => msg,
+        other => panic!("{other:?}"),
+    };
+    for (msg, name) in [
+        (state(blank.f_scores(1.0).unwrap_err()), "f_scores()"),
+        (
+            state(blank.calibration(10, 0.5).unwrap_err()),
+            "calibration()",
+        ),
+        (state(blank.slice_by(&[]).unwrap_err()), "slice_by()"),
+        (
+            state(blank.compare(&ev, &opts).unwrap_err()),
+            "of the baseline",
+        ),
+        (state(ev.compare(&blank, &opts).unwrap_err()), "of the new"),
+    ] {
+        assert!(
+            msg.contains(name) && msg.contains("before any update()"),
+            "{msg}"
+        );
+    }
+
+    for beta in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+        assert!(input(ev.f_scores(beta).unwrap_err()).contains("beta"));
+    }
+    assert!(input(ev.calibration(0, 0.5).unwrap_err()).contains("n_bins"));
+    assert!(input(ev.calibration(10, 0.52).unwrap_err()).contains("iou_thr"));
+
+    let msg = input(
+        ev.slice_by(&[("day".into(), vec![41, 1, 0, 41])])
+            .unwrap_err(),
+    );
+    assert!(msg.contains("day") && msg.contains("[0, 41]"), "{msg}");
+}
+
+/// A class only one model predicts has no ground truth, so joining the
+/// classes two evaluators inferred moves no metric. Classes that were given
+/// are held to.
+#[test]
+fn compare_joins_inferred_classes_and_holds_to_given_ones() {
+    let mut gt = ground_truth(51);
+    let named = gt.dataset.categories.clone();
+    gt.dataset.categories.clear();
+    gt.create_index();
+    let dets = |seed: u64, keep: &[u64]| -> Vec<Annotation> {
+        detections(&gt, seed, 400)
+            .into_iter()
+            .filter(|d| d.image_id <= 40 && keep.contains(&d.category_id))
+            .collect()
+    };
+    let (a, b) = (dets(52, &[1, 2, 3, 4, 5, 6]), dets(53, &[1, 2, 3, 4, 5, 7]));
+    let run = |dets: &[Annotation], classes: Option<Vec<Category>>| {
+        let params = EvalMode::Coco.default_params(IouType::Bbox);
+        let mut ev = DetectionEval::new(params, EvalMode::Coco, classes).unwrap();
+        ev.update(
+            &Arc::new(gt.clone()),
+            &Predictions::from_records(dets.to_vec()).unwrap(),
+        )
+        .unwrap();
+        ev
+    };
+    let opts = CompareOpts::default();
+
+    let (ours, theirs) = (run(&a, None), run(&b, None));
+    assert_ne!(
+        ours.categories().unwrap().len() + theirs.categories().unwrap().len(),
+        14,
+        "each lacks a class of the other"
+    );
+    let got = ours.compare(&theirs, &opts).unwrap();
+    let want = run(&a, Some(named.clone()))
+        .compare(&run(&b, Some(named.clone())), &opts)
+        .unwrap();
+    assert_eq!(json(&got.metrics_a), json(&want.metrics_a));
+    assert_eq!(json(&got.metrics_b), json(&want.metrics_b));
+    assert_eq!(json(&got.deltas), json(&want.deltas));
+
+    // An inferred side joins a given one, and a given one takes no more.
+    let six: Vec<Category> = named.iter().filter(|c| c.id != 7).cloned().collect();
+    run(&a, Some(named.clone()))
+        .compare(&theirs, &opts)
+        .unwrap();
+    let err = run(&a, Some(six)).compare(&theirs, &opts).unwrap_err();
+    assert!(
+        matches!(&err, Error::InvalidInput(m) if m.contains("baseline") && m.contains("[7]")),
+        "{err}"
+    );
+}
+
+#[test]
+fn compare_pairs_counted_images_only_when_both_counted_the_same() {
+    let columns = |label: u64, x: f64| {
+        ObjectColumns::new(vec![label]).boxes(vec![[x, 0.0, x + 10.0, 10.0]], BoxFormat::Xyxy)
+    };
+    let gt = data::Annotations::from_columns(columns(1, 0.0)).unwrap();
+    let pred = |x: f64| data::Predictions::from_columns(columns(1, x).scores(vec![0.9])).unwrap();
+    let (good, bad) = (pred(0.0), pred(100.0));
+    let run = |preds: &[&data::Predictions]| {
+        let mut ev = native(IouType::Bbox, EvalMode::Coco);
+        let images: Vec<ImageUpdate<'_>> = preds.iter().map(|p| ImageUpdate::new(&gt, p)).collect();
+        ev.update_images(&images, None).unwrap();
+        ev
+    };
+    let opts = CompareOpts::default();
+    let result = run(&[&good, &bad])
+        .compare(&run(&[&good, &good]), &opts)
+        .unwrap();
+    assert_eq!(result.num_images, 2);
+    assert!(result.deltas["AP"] > 0.0);
+    // Counted images are numbered from 1.
+    let reports = run(&[&good, &bad])
+        .slice_by(&[("first".into(), vec![1]), ("second".into(), vec![2])])
+        .unwrap();
+    assert!(reports[0].1.metrics["AP"] > Some(0.999));
+    assert_eq!(reports[1].1.metrics["AP"], Some(0.0));
+
+    let err = run(&[&good]).compare(&run(&[&good, &good]), &opts);
+    assert!(
+        err.unwrap_err()
+            .to_string()
+            .contains("numbered by position")
+    );
+    let coco = ground_truth(61);
+    let ids = fed(&coco, &detections(&coco, 62, 100), EvalMode::Coco);
+    let err = ids.compare(&run(&[&good]), &opts).unwrap_err();
+    assert!(
+        err.to_string().contains("numbered its images by position"),
+        "{err}"
+    );
+}
+
+// --- The analyses that read the inputs ---
+
+fn matrix_json(m: hotcoco::ConfusionMatrix) -> serde_json::Value {
+    json((m.matrix, m.num_cats, m.cat_ids, m.cat_names, m.iou_thr))
+}
+
+/// The three analyses that read boxes and masks, as JSON, at settings that are
+/// not the defaults and at the defaults. `HashMap`s become objects, whose keys
+/// JSON sorts.
+fn input_analyses(ev: &DetectionEval) -> [serde_json::Value; 5] {
+    [
+        matrix_json(ev.confusion_matrix(0.5, None, None).unwrap()),
+        matrix_json(ev.confusion_matrix(0.7, Some(5), Some(0.3)).unwrap()),
+        json(ev.tide_errors(0.5, 0.1).unwrap()),
+        json(ev.image_diagnostics(0.5, 0.5).unwrap()),
+        json(ev.image_diagnostics(0.75, 0.2).unwrap()),
+    ]
+}
+
+/// [`input_analyses`] of the batch evaluator.
+fn batch_input_analyses(ev: &COCOeval) -> [serde_json::Value; 5] {
+    [
+        matrix_json(ev.confusion_matrix(0.5, None, None).unwrap()),
+        matrix_json(ev.confusion_matrix(0.7, Some(5), Some(0.3)).unwrap()),
+        json(ev.tide_errors(0.5, 0.1).unwrap()),
+        json(ev.image_diagnostics(0.5, 0.5).unwrap()),
+        json(ev.image_diagnostics(0.75, 0.2).unwrap()),
+    ]
+}
+
+/// Predictions held as columns, whose masks and boxes a run borrows.
+fn lent(dets: Vec<Annotation>) -> Predictions {
+    let columns = data::Predictions::from_records(dets, |_| Some((480, 640))).unwrap();
+    Arc::new(columns).to_engine_shared().unwrap()
+}
+
+fn keeping(gt: &COCO, iou_type: IouType, mode: EvalMode) -> DetectionEval {
+    let categories = Some(gt.dataset.categories.clone());
+    DetectionEval::new(mode.default_params(iou_type), mode, categories)
+        .unwrap()
+        .keep_inputs(true)
+}
+
+/// `gt` and `dets` with a triangle on every row, half its box, for a mask run:
+/// a box read in place of its mask would change the numbers.
+fn masked(gt: &COCO, dets: &[Annotation]) -> (COCO, Vec<Annotation>) {
+    let triangle = |ann: &Annotation| {
+        let mut ann = ann.clone();
+        let [x, y, w, h] = ann.bbox.unwrap();
+        let corners = vec![x, y, x + w, y, x + w, y + h];
+        ann.segmentation = Some(Segmentation::Polygon(vec![corners]));
+        ann
+    };
+    let mut dataset = gt.dataset.clone();
+    dataset.annotations = dataset.annotations.iter().map(triangle).collect();
+    (
+        COCO::from_dataset(dataset),
+        dets.iter().map(triangle).collect(),
+    )
+}
+
+/// A whole file needs no setting. Batches do, and arrive as one run however
+/// they are cut: detection ids are row numbers over the updates in order, so
+/// the batch evaluator is given its detections in that order too.
+#[test]
+fn the_analyses_of_the_inputs_are_the_batch_evaluators() {
+    for iou_type in [IouType::Bbox, IouType::Segm] {
+        for mode in [EvalMode::Coco, EvalMode::Lvis] {
+            let gt = ground_truth(51);
+            // An image the ground truth lacks is dropped with its rows, which
+            // a batch evaluator does by not evaluating it.
+            let dets = detections(&gt, 52, 600);
+            assert!(dets.iter().any(|d| d.image_id == 999));
+            let (gt, dets) = if iou_type == IouType::Segm {
+                masked(&gt, &dets)
+            } else {
+                (gt, dets)
+            };
+            let batch = |dets: &[Annotation]| {
+                let dt = gt.load_res_anns(dets.to_vec()).unwrap();
+                let mut ev = COCOeval::new(gt.clone(), dt, iou_type);
+                if mode == EvalMode::Lvis {
+                    ev = COCOeval::new_lvis(gt.clone(), ev.coco_dt().clone(), iou_type);
+                }
+                ev.evaluate().unwrap();
+                batch_input_analyses(&ev)
+            };
+
+            let mut whole = native(iou_type, mode);
+            whole
+                .update(
+                    &Arc::new(gt.clone()),
+                    &Predictions::from_records(dets.clone()).unwrap(),
+                )
+                .unwrap();
+            let want = batch(&dets);
+            assert_eq!(input_analyses(&whole), want, "{iou_type:?} {mode:?}");
+            assert!(want[2]["counts"]["Loc"].as_u64() > Some(0), "{}", want[2]);
+            assert!(want[3]["label_errors"][0].is_object());
+
+            let chunks: Vec<Vec<u64>> =
+                vec![(30..=40).collect(), (1..=11).collect(), (12..=29).collect()];
+            let ordered: Vec<Annotation> = (chunks.iter())
+                .flat_map(|ids| dets.iter().filter(|d| ids.contains(&d.image_id)))
+                .cloned()
+                .collect();
+            let want = batch(&ordered);
+            let parts = split(&gt, &chunks);
+            let mut looped = keeping(&gt, iou_type, mode);
+            for (part, ids) in parts.iter().zip(&chunks) {
+                looped.update(part, &on_images(&dets, ids)).unwrap();
+            }
+            assert_eq!(input_analyses(&looped), want, "{iou_type:?} {mode:?}");
+
+            // Shards of the same run, joined through their saved states, with
+            // predictions that lend their columns, as Python's do.
+            let mut merged = keeping(&gt, iou_type, mode);
+            for (part, ids) in parts.iter().zip(&chunks) {
+                let mut shard = keeping(&gt, iou_type, mode);
+                let rows = dets.iter().filter(|d| ids.contains(&d.image_id));
+                shard.update(part, &lent(rows.cloned().collect())).unwrap();
+                let shard = DetectionEval::from_bytes(&shard.to_bytes()).unwrap();
+                assert!(shard.keeps_inputs());
+                merged.merge(shard).unwrap();
+            }
+            assert_eq!(input_analyses(&merged), want, "{iou_type:?} {mode:?}");
+            assert_same_report(&merged.compute().unwrap(), &looped.compute().unwrap());
+        }
+    }
+}
+
+/// Images given one by one carry no annotation ids, so an annotation's id is
+/// its row number, in shards numbered one after the other too.
+#[test]
+fn the_analyses_of_images_given_one_by_one_number_their_rows() {
+    let mut gt = ground_truth(53);
+    let dets = on_known_images(&gt, 54, 500);
+    // The rows in image order, which is the order the items arrive in.
+    let by_image: Vec<Annotation> = (1..=40)
+        .flat_map(|id| dets.iter().filter(move |d| d.image_id == id))
+        .cloned()
+        .collect();
+    let items = bare_items(&gt, &dets);
+    for (id, ann) in (1..).zip(&mut gt.dataset.annotations) {
+        ann.id = id;
+    }
+    gt.create_index();
+    let want = batch_input_analyses(&batch_eval(&gt, &by_image, EvalMode::Coco, &[]));
+
+    let mut looped = keeping(&gt, IouType::Bbox, EvalMode::Coco);
+    feed(&mut looped, &items, 7);
+    assert_eq!(input_analyses(&looped), want);
+
+    let (mut first, mut second) = (
+        keeping(&gt, IouType::Bbox, EvalMode::Coco),
+        keeping(&gt, IouType::Bbox, EvalMode::Coco),
+    );
+    feed(&mut first, &items[..23], 5);
+    feed(&mut second, &items[23..], 5);
+    first.merge(second).unwrap();
+    assert_eq!(input_analyses(&first), want);
+    let restored = DetectionEval::from_bytes(&first.to_bytes()).unwrap();
+    assert_eq!(input_analyses(&restored), want);
+}
+
+/// An image given twice is read from its later update, as its matches are,
+/// and two datasets whose annotation ids collide number their rows instead.
+#[test]
+fn an_image_given_twice_is_read_from_the_later_update() {
+    let gt = ground_truth(55);
+    let (old, new) = (detections(&gt, 56, 400), detections(&gt, 57, 400));
+    let ids: Vec<u64> = (1..=40).collect();
+    let mut twice = keeping(&gt, IouType::Bbox, EvalMode::Coco);
+    twice
+        .update(
+            &split(&gt, &[ids])[0],
+            &on_images(&old, &(1..=40).collect::<Vec<_>>()),
+        )
+        .unwrap();
+    let late: Vec<u64> = (15..=40).collect();
+    twice
+        .update(
+            &split(&gt, std::slice::from_ref(&late))[0],
+            &on_images(&new, &late),
+        )
+        .unwrap();
+
+    let rows: Vec<Annotation> = (old.iter().filter(|d| d.image_id < 15))
+        .chain(new.iter().filter(|d| late.contains(&d.image_id)))
+        .cloned()
+        .collect();
+    let want = batch_eval(&gt, &rows, EvalMode::Coco, &[]);
+    assert_same_report(&twice.compute().unwrap(), &want.report().unwrap());
+    // The detections' ids count the replaced rows, so only what has no ids in
+    // it is equal.
+    let (got, batch) = (input_analyses(&twice), batch_input_analyses(&want));
+    assert_eq!(got[..3], batch[..3]);
+    assert_eq!(got[3]["images"], batch[3]["images"]);
+    assert_eq!(
+        got[3]["annotations"]["gt_status"],
+        batch[3]["annotations"]["gt_status"]
+    );
+
+    // The same annotation ids on different images.
+    let mut other = gt.dataset.clone();
+    let n = other.annotations.len() as u64;
+    other.images.iter_mut().for_each(|image| image.id += 100);
+    other
+        .annotations
+        .iter_mut()
+        .for_each(|ann| ann.image_id += 100);
+    let other = Arc::new(COCO::from_dataset(other));
+    let mut both = keeping(&gt, IouType::Bbox, EvalMode::Coco);
+    let none = Predictions::from_records(Vec::new()).unwrap();
+    both.update(&Arc::new(gt.clone()), &none).unwrap();
+    both.update(&other, &none).unwrap();
+    let status = both
+        .image_diagnostics(0.5, 0.5)
+        .unwrap()
+        .annotations
+        .gt_status;
+    let crowds = gt.dataset.annotations.iter().filter(|a| a.iscrowd).count() as u64;
+    assert_eq!(status.len() as u64, 2 * (n - crowds));
+    assert!(status.keys().any(|&id| id > n) && status.keys().all(|&id| id >= 1 && id <= 2 * n));
+}
+
+/// A run over some of the images reads only those, one the data lacks named
+/// or not, whole or in batches.
+#[test]
+fn the_analyses_read_the_images_the_params_select() {
+    let gt = ground_truth(62);
+    let mut dets = on_known_images(&gt, 63, 400);
+    dets.sort_by_key(|d| d.image_id);
+    let selected: Vec<u64> = (8..=25).chain([99]).collect();
+    let want = batch_input_analyses(&batch_eval(&gt, &dets, EvalMode::Coco, &selected));
+    let mut params = EvalMode::Coco.default_params(IouType::Bbox);
+    params.img_ids = selected;
+    for chunks in [
+        vec![(1..=40).collect()],
+        vec![(1..=12).collect(), (13..=40).collect()],
+    ] {
+        let mut ev = DetectionEval::new(params.clone(), EvalMode::Coco, None)
+            .unwrap()
+            .keep_inputs(chunks.len() > 1);
+        for (part, ids) in split(&gt, &chunks).iter().zip(&chunks) {
+            ev.update(part, &on_images(&dets, ids)).unwrap();
+        }
+        assert_eq!(input_analyses(&ev), want, "{} updates", chunks.len());
+    }
+}
+
+/// Rows given image by image are numbered over every update, those replaced
+/// since included, as the detections are, though no two ids collide.
+#[test]
+fn replaced_rows_keep_their_numbers() {
+    let gt = ground_truth(60);
+    let items = bare_items(&gt, &on_known_images(&gt, 61, 300));
+    let mut ev = keeping(&gt, IouType::Bbox, EvalMode::Coco);
+    for _ in 0..2 {
+        let batch: Vec<ImageUpdate<'_>> = (1..)
+            .zip(&items)
+            .map(|(id, (gt, pred))| ImageUpdate::new(gt, pred).image_id(id))
+            .collect();
+        ev.update_images(&batch, None).unwrap();
+    }
+    let rows = (
+        items.iter().map(|(gt, _)| gt.len()).sum::<usize>() as u64,
+        items.iter().map(|(_, pred)| pred.len()).sum::<usize>() as u64,
+    );
+    let restored = DetectionEval::from_bytes(&ev.to_bytes()).unwrap();
+    for ev in [ev, restored] {
+        let index = ev.image_diagnostics(0.5, 0.5).unwrap().annotations;
+        assert!(index.gt_status.keys().all(|&id| id > rows.0));
+        assert!(index.dt_status.keys().all(|&id| id > rows.1));
+        assert!(index.gt_status.len() > 100 && index.dt_status.len() > 100);
+    }
+}
+
+#[test]
+fn the_analyses_of_the_inputs_say_when_the_inputs_are_gone() {
+    let gt = ground_truth(58);
+    let dets = on_known_images(&gt, 59, 300);
+    let state = |e: Error| match e {
+        Error::InvalidState(msg) => msg,
+        other => panic!("{other:?}"),
+    };
+    let refused = |ev: &DetectionEval, needle: &str| {
+        for (method, err) in [
+            (
+                "confusion_matrix()",
+                ev.confusion_matrix(0.5, None, None).unwrap_err(),
+            ),
+            ("tide_errors()", ev.tide_errors(0.5, 0.1).unwrap_err()),
+            (
+                "image_diagnostics()",
+                ev.image_diagnostics(0.5, 0.5).unwrap_err(),
+            ),
+        ] {
+            let msg = state(err);
+            assert!(msg.contains(method) && msg.contains(needle), "{msg}");
+        }
+    };
+    let blank = || with_categories(&gt, EvalMode::Coco);
+    let whole = |mut ev: DetectionEval| {
+        let pred = Predictions::from_records(dets.clone()).unwrap();
+        ev.update(&Arc::new(gt.clone()), &pred).unwrap();
+        ev
+    };
+    refused(&blank(), "before any update()");
+
+    // A batch image by image is a loop from its first call, so that the loop
+    // fails at its start and not at its end.
+    let items = bare_items(&gt, &dets);
+    let mut looped = blank();
+    feed(&mut looped, &items, items.len());
+    refused(&looped, "keep_inputs");
+
+    let one = whole(blank());
+    input_analyses(&one);
+    // A second update, a merge, or a saved state lets go of a whole file.
+    refused(&whole(one.clone()), "keep_inputs");
+    let mut merged = whole(blank());
+    merged.merge(one.clone()).unwrap();
+    refused(&merged, "keep_inputs");
+    refused(
+        &DetectionEval::from_bytes(&one.to_bytes()).unwrap(),
+        "keep_inputs",
+    );
+    assert_same_report(&merged.compute().unwrap(), &one.compute().unwrap());
+    // Merged into an evaluator that has seen nothing, it is still one run.
+    for mut into in [blank(), native(IouType::Bbox, EvalMode::Coco)] {
+        into.merge(one.clone()).unwrap();
+        assert_eq!(input_analyses(&into), input_analyses(&one));
+    }
+
+    // Turned on too late, and a score JSON cannot hold.
+    refused(&one.clone().keep_inputs(true), "turned on after");
+    let mut infinite = dets.clone();
+    infinite[0].score = Some(f64::NEG_INFINITY);
+    let records = Predictions::from_records(infinite.clone()).unwrap();
+    for pred in [records, lent(infinite)] {
+        let mut ev = blank().keep_inputs(true);
+        ev.update(&Arc::new(gt.clone()), &pred).unwrap();
+        input_analyses(&ev);
+        let restored = DetectionEval::from_bytes(&ev.to_bytes()).unwrap();
+        refused(&restored, "infinite score");
+        assert_same_report(&restored.compute().unwrap(), &ev.compute().unwrap());
+    }
+
+    // The two sides of a merge keep alike.
+    let err = blank().merge(blank().keep_inputs(true)).unwrap_err();
+    assert!(err.to_string().contains("keep_inputs"), "{err}");
+
+    // Arguments and configurations the analyses cannot read.
+    assert!(matches!(
+        one.confusion_matrix(f64::NAN, None, None),
+        Err(Error::InvalidInput(m)) if m.contains("iou_thr")
+    ));
+    let mut params = EvalMode::Coco.default_params(IouType::Bbox);
+    params.use_cats = false;
+    let pooled = whole(DetectionEval::new(params, EvalMode::Coco, None).unwrap());
+    assert!(matches!(
+        pooled.tide_errors(0.5, 0.1),
+        Err(Error::InvalidInput(m)) if m.contains("use_cats")
+    ));
+    pooled.confusion_matrix(0.5, None, None).unwrap();
+
+    // The evaluator's own class list names the classes, as in its report.
+    let mut renamed = gt.dataset.categories.clone();
+    renamed[0].name = "renamed".into();
+    let params = EvalMode::Coco.default_params(IouType::Bbox);
+    let named = whole(DetectionEval::new(params, EvalMode::Coco, Some(renamed)).unwrap());
+    let matrix = named.confusion_matrix(0.5, None, None).unwrap();
+    assert_eq!(matrix.cat_names[..2], ["renamed", "c2"]);
 }

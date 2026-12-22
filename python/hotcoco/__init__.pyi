@@ -416,6 +416,15 @@ class Hierarchy:
 # Module-level functions
 # ---------------------------------------------------------------------------
 
+@overload
+def compare(
+    eval_a: detection.DetectionEval,
+    eval_b: detection.DetectionEval,
+    n_bootstrap: int = 0,
+    seed: int = 42,
+    confidence: float = 0.95,
+) -> dict[str, Any]: ...
+@overload
 def compare(
     eval_a: COCOeval, eval_b: COCOeval, n_bootstrap: int = 0, seed: int = 42, confidence: float = 0.95
 ) -> dict[str, Any]: ...

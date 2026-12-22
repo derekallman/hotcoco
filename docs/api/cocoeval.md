@@ -1145,10 +1145,10 @@ Assemble every image seen so far into a `COCOeval`. Consumes the
 The returned evaluator holds the per-cell match results and the category list,
 not the annotations, which is what keeps `finalize()` cheap. It supports
 `accumulate()`, `summarize()`, `report()`, `results()`, `get_results()`,
-`f_scores()`, `slice_by()`, and `compare()`. Its `eval_imgs` and `ious` are
-empty. The methods that read the datasets raise `RuntimeError`: `evaluate()`
+`f_scores()`, `calibration()`, `slice_by()`, and `compare()`. Its `eval_imgs`
+and `ious` are empty. The methods that read the datasets raise `RuntimeError`: `evaluate()`
 and `run()`, which would otherwise replace the streamed run with an evaluation
-of nothing, and `tide_errors()`, `calibration()`, `image_diagnostics()`, and
+of nothing, and `tide_errors()`, `image_diagnostics()`, and
 `confusion_matrix()`. Build a batch `COCOeval` for those.
 
 ---
@@ -1169,20 +1169,20 @@ The version of the compiled extension that is loaded, for example `"1.1.0"`. For
 
 ```python
 hotcoco.compare(
-    eval_a: COCOeval,
-    eval_b: COCOeval,
+    eval_a: COCOeval | DetectionEval,
+    eval_b: COCOeval | DetectionEval,
     n_bootstrap: int = 0,
     seed: int = 42,
     confidence: float = 0.95,
 ) -> dict
 ```
 
-Pairwise model comparison. Both evaluators must have had `evaluate()` called and use the same `eval_mode`, `iou_type`, evaluation grid, and category axis — mismatched `iou_thrs`, `rec_thrs`, `max_dets`, area ranges, `use_cats`, or set of `cat_ids` raise `ValueError` rather than summarizing one run under the other's catalog. The same categories in another order compare fine: the per-category table pairs by id. Accumulation and summarization are performed internally on the shared image set.
+Pairwise model comparison of two `COCOeval`, or of two [`DetectionEval`](detection.md#compare). Two `COCOeval` must have had `evaluate()` called and use the same `eval_mode`, `iou_type`, evaluation grid, and category axis — mismatched `iou_thrs`, `rec_thrs`, `max_dets`, area ranges, `use_cats`, or set of `cat_ids` raise `ValueError` rather than summarizing one run under the other's catalog. The same categories in another order compare fine: the per-category table pairs by id. Accumulation and summarization are performed internally on the shared image set.
 
 | Parameter | Type | Default | Description |
 |-----------|------|---------|-------------|
-| `eval_a` | `COCOeval` | — | Baseline model evaluation. |
-| `eval_b` | `COCOeval` | — | Improved model evaluation. |
+| `eval_a` | `COCOeval` or `DetectionEval` | — | Baseline model evaluation. |
+| `eval_b` | the type of `eval_a` | — | Improved model evaluation. |
 | `n_bootstrap` | `int` | `0` | Bootstrap samples for CIs (0 = disabled). |
 | `seed` | `int` | `42` | Random seed for reproducibility. |
 | `confidence` | `float` | `0.95` | Confidence level, for example 0.95 for a 95% CI. |

@@ -31,7 +31,7 @@ SETUP = textwrap.dedent(
     from pathlib import Path
     import numpy as np
     from PIL import Image
-    from hotcoco import COCO, COCOeval, compare, mask, panoptic, semantic, tracking
+    from hotcoco import COCO, COCOeval, Dataset, Predictions, compare, detection, mask, panoptic, semantic, tracking
 
     tmp = Path(sys.argv[1])
     rng = np.random.default_rng(0)
@@ -106,6 +106,26 @@ SETUP = textwrap.dedent(
         ev.update_folders(tmp / "gt", tmp / "pred")
         ev.results()
 
+    def native_run():
+        ev = detection.DetectionEval("box", keep_inputs=True)
+        for _ in range(2):
+            ev.update(
+                Dataset.from_dict({"images": images, "annotations": gt_anns, "categories": cats}),
+                Predictions.from_records(dts),
+            )
+        ev.compute()
+        return ev
+
+    def native_analyses():
+        ev = native_run()
+        ev.f_scores()
+        ev.calibration()
+        ev.slice_by({"half": [1, 2, 3, 4]})
+        ev.confusion_matrix()
+        ev.tide_errors()
+        ev.image_diagnostics()
+        compare(ev, native_run(), n_bootstrap=20)
+
     CASES = {
         "mask.decode and encode": lambda: mask.encode(np.asfortranarray(mask.decode(rles))),
         "COCO from a large file": lambda: COCO(str(big)),
@@ -119,6 +139,7 @@ SETUP = textwrap.dedent(
         "calibration": lambda: run("bbox").calibration(),
         "image_diagnostics": lambda: run("bbox").image_diagnostics(),
         "compare with bootstrap": lambda: compare(run("bbox"), run("bbox"), n_bootstrap=20),
+        "DetectionEval and its analyses": native_analyses,
         "PanopticEval": lambda: panoptic.PanopticEval(gt(), gt()).run(),
         "SemanticEval.update_folders": semantic_run,
         "TrackingEval.update_folders": tracking_run,
@@ -182,6 +203,7 @@ CASE_NAMES = [
     "calibration",
     "image_diagnostics",
     "compare with bootstrap",
+    "DetectionEval and its analyses",
     "PanopticEval",
     "SemanticEval.update_folders",
     "TrackingEval.update_folders",

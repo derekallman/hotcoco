@@ -9,6 +9,10 @@ AP tells you how good a model is; this page is about finding out *why* it isn't 
     TIDE, calibration, and the per-image diagnostics describe the run `evaluate()`
     made: `params` edited afterwards apply to the next `evaluate()`.
 
+    The examples use `COCOeval`. The preview
+    [`DetectionEval`](../api/detection.md#analyses-that-read-the-matches) has the same
+    methods with the same results, callable any time after an update.
+
 ## Confusion matrix
 
 The standard AP pipeline only ever matches detections against ground truth of the **same** category. That means it can't tell you *which* categories your model confuses. `confusion_matrix()` fixes this with a separate cross-category matching pass.

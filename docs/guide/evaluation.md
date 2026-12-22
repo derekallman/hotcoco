@@ -305,7 +305,7 @@ A `StreamingEval` also pickles, so a metric object that holds one can be checkpo
 
 hotcoco runs its parallel work on one thread pool per process, sized the first time it is used from the `RAYON_NUM_THREADS` environment variable, or from the CPU count when that is unset. Under DDP every rank on a node evaluates at the same time, each with a pool the size of the whole node. Set `RAYON_NUM_THREADS` to the node's cores divided by its ranks before the first evaluation to split them between the ranks. The [API reference](../api/cocoeval.md#merge) has the merge rules.
 
-Analyses that need per-image records — TIDE, the confusion matrix, calibration, per-image diagnostics — need a batch `COCOeval`; the [API reference](../api/cocoeval.md#streamingeval) has what the finalized evaluator supports and the restrictions.
+Analyses that need per-image records — TIDE, the confusion matrix, per-image diagnostics — need a batch `COCOeval`; the [API reference](../api/cocoeval.md#streamingeval) has what the finalized evaluator supports and the restrictions.
 
 ## The native API
 
@@ -390,10 +390,43 @@ Three things to know about the loop form:
   image's two lists of labels: an `Image` from a `Dataset`, or a dict with
   both `absent_labels` and `partial_labels`.
 
+To run a confusion matrix, TIDE, or the per-image diagnostics after a loop,
+build the evaluator with `keep_inputs=True`; see
+[Analyses](#analyses).
+
 Each rank of a distributed run updates its own evaluator, and one rank calls
 `merge()` with the others, which pickle. Give the images ids when evaluating
 across processes. [detection](../api/detection.md) has the signatures and the
 full rules.
+
+### Analyses
+
+Ask the evaluator after the run, with whatever thresholds you like, as often
+as you like:
+
+```python
+ev = DetectionEval("box")
+ev.update(gt, pred)
+
+ev.tide_errors()["delta_ap"]
+ev.confusion_matrix(iou_thr=0.5)
+ev.confusion_matrix(iou_thr=0.7, min_score=0.3)
+ev.slice_by({"night": night_ids})["night"].metrics["AP"]
+```
+
+`f_scores()`, `calibration()`, `slice_by()`, and `detection.compare()` read the
+matches, so they work after any run. `confusion_matrix()`, `tide_errors()`, and
+`image_diagnostics()` read the boxes and masks. After one update of a whole
+dataset the evaluator has them. A loop throws each batch away once it is
+matched, so say up front that you want them kept:
+
+```python
+ev = DetectionEval("box", classes=val.classes, keep_inputs=True)
+```
+
+[Model diagnostics](diagnostics.md) explains what each one tells you, and
+[detection](../api/detection.md#analyses-that-read-the-inputs) what keeping the
+inputs costs.
 
 ## Where to next
 

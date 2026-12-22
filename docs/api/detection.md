@@ -47,6 +47,7 @@ examples. This page is the signatures and return shapes.
         max_dets: Iterable[int] | None = None,
         area_ranges: dict[str, tuple[float, float]] | None = None,
         use_cats: bool = True,
+        keep_inputs: bool = False,
     )
     ```
 
@@ -60,6 +61,7 @@ examples. This page is the signatures and return shapes.
     | `max_dets` | Detections kept per image. Default `[1, 10, 100]`, or `[300]` for LVIS |
     | `area_ranges` | Name to `(low, high)`. Default `all`, `small`, `medium`, and `large` |
     | `use_cats` | Match within each category; `False` pools them |
+    | `keep_inputs` | Keep every update's ground truth and predictions, for the [analyses that read them](#analyses-that-read-the-inputs) |
 
     No IoU threshold, recall threshold, cap, or area range, a threshold
     outside 0 to 1, a negative or fractional cap, an area range whose low
@@ -78,7 +80,8 @@ examples. This page is the signatures and return shapes.
 | `protocol` | `str` | `"coco"` or `"lvis"` |
 | `classes` | [`Classes`](data.md#classes) `\| None` | The classes once known; `None` before then |
 
-An evaluator pickles, with every update it holds.
+An evaluator pickles, with every update it holds, and with what the updates
+were given when `keep_inputs` is on.
 
 ### `update`
 
@@ -186,8 +189,8 @@ evaluators numbered their images by position, `other`'s are numbered after
 this one's and every image is kept, so the ranks must have been fed different
 images.
 
-Raises `ValueError` when the two differ in configuration or classes, or are
-the same evaluator, and `RuntimeError` when the images of one carry ids and
+Raises `ValueError` when the two differ in configuration, `keep_inputs`
+included, or in classes, or are the same evaluator, and `RuntimeError` when the images of one carry ids and
 the other numbered its own. This evaluator is then as it was.
 
 ### `compute`
@@ -212,6 +215,115 @@ updates after. Raises `RuntimeError` before the first update.
 
 The numbers do not depend on how the data was batched, and they are
 `COCOeval`'s over the same data.
+
+### Analyses that read the matches
+
+Call these any time after an update: a whole file, a loop, a merged or a
+pickled evaluator. Each raises `RuntimeError` before the first update.
+
+The [diagnostics guide](../guide/diagnostics.md) explains how to read every
+analysis on this page.
+
+#### `f_scores`
+
+```python
+f_scores(beta: float = 1.0) -> dict[str, float | None]
+```
+
+`{"F1": ..., "F1_50": ..., "F1_75": ...}`, as
+[`COCOeval.f_scores`](cocoeval.md#f_scores) gives them, with `None` for a
+score that was not computed. A `beta` that is not a positive number raises
+`ValueError`.
+
+#### `calibration`
+
+```python
+calibration(n_bins: int = 10, iou_threshold: float = 0.5) -> dict
+```
+
+The dict [`COCOeval.calibration`](cocoeval.md#calibration) returns. An
+`iou_threshold` that is not one of the evaluator's `iou_thrs` raises
+`ValueError`.
+
+#### `slice_by`
+
+```python
+slice_by(slices: dict[str, Iterable[int]]) -> dict[str, Report]
+```
+
+One [`Report`](report.md) per slice, a named list of image ids: what `compute`
+returns for an evaluator given only those images. Slices may share images and
+leave some out. For the numbers over every image, call `compute`.
+
+```python
+reports = ev.slice_by({"day": day_ids, "night": night_ids})
+reports["night"].metrics["AP"]
+```
+
+An image no update held raises `KeyError`, naming the slice. In a loop whose
+items gave no ids, images are numbered from 1 in the order they arrived.
+
+#### `compare`
+
+```python
+hotcoco.detection.compare(baseline, new, n_bootstrap=0, seed=42, confidence=0.95) -> dict
+```
+
+A function, not a method: it takes two evaluators, over the images both have
+seen, and returns the dict
+[`hotcoco.compare`](cocoeval.md#compare) returns for two `COCOeval`. A metric
+one side did not compute is `None`, as are its delta and its interval.
+
+Raises `ValueError` when the two differ in configuration or in the classes they
+were given, or share no image. When neither has image ids, both must have been
+given the same images in the same order; a different number of them raises
+`ValueError`.
+
+### Analyses that read the inputs
+
+These read the boxes and masks, not the matches. They work in two cases:
+
+- After one update of a whole `Dataset`. The evaluator holds on to that
+  dataset and its predictions until it is dropped or updated again.
+- With `keep_inputs=True`, after any number of updates in either form.
+
+Otherwise they raise `RuntimeError`. A loop needs the setting from its first
+batch, even when it has only one.
+
+Every threshold is an argument, so one evaluator can be asked again at another.
+
+With `keep_inputs=True` every batch stays in memory, and in a pickle of the
+evaluator: on 1.5 million boxes, about 120 MB beside 50 MB of matches. A mask
+takes more, by its outline. A pickle leaves the inputs out when a score or a
+coordinate is infinite, and the restored evaluator then raises `RuntimeError`.
+
+#### `confusion_matrix`
+
+```python
+confusion_matrix(iou_thr: float = 0.5, max_det: int | None = None, min_score: float | None = None) -> dict
+```
+
+The dict [`COCOeval.confusion_matrix`](cocoeval.md#confusion_matrix) returns.
+
+#### `tide_errors`
+
+```python
+tide_errors(pos_thr: float = 0.5, bg_thr: float = 0.1) -> dict
+```
+
+The dict [`COCOeval.tide_errors`](cocoeval.md#tide_errors) returns. With
+`use_cats=False` it raises `ValueError`: the errors are sorted by class.
+
+#### `image_diagnostics`
+
+```python
+image_diagnostics(iou_thr: float = 0.5, score_thr: float = 0.5) -> dict
+```
+
+The dict [`COCOeval.image_diagnostics`](cocoeval.md#image_diagnostics) returns.
+A detection's id is its row number over every update, from 1. An annotation's
+is its id in the `Dataset`; when the ground truth came image by image, or two
+datasets share an annotation id, it is the row number too.
 
 ### Classes
 

@@ -292,9 +292,14 @@ def test_a_finalized_stream_cannot_be_evaluated_again():
     quiet(ev.summarize)
     streamed = ev.stats[0]
     assert streamed > 0
-    for call in (ev.evaluate, ev.run, ev.tide_errors, ev.calibration, ev.image_diagnostics):
+    for call in (ev.evaluate, ev.run, ev.tide_errors, ev.image_diagnostics, ev.confusion_matrix):
         with pytest.raises(RuntimeError, match="StreamingEval"):
             call()
+    # Calibration reads the matches, which a stream keeps.
+    gt = COCO(gt_dict)
+    batch = COCOeval(gt, gt.loadRes(dt_list), "bbox")
+    batch.evaluate()
+    assert ev.calibration() == batch.calibration()
     assert ev.stats[0] == streamed
     assert ev.results()["metrics"]["AP"] == streamed
 

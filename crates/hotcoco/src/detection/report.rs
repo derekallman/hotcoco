@@ -630,7 +630,16 @@ impl COCOeval {
     /// error, since [`results`](Self::results) is built from it.
     fn report_for(&self, method: &str) -> crate::error::Result<EvalReport> {
         let (eval, stats) = self.current_summary(method)?;
+        self.report_of(eval, stats)
+    }
 
+    /// The report of one accumulation of this run and its summary: the whole
+    /// run's, or a slice of its images.
+    pub(super) fn report_of(
+        &self,
+        eval: &AccumulatedEval,
+        stats: &[f64],
+    ) -> crate::error::Result<EvalReport> {
         let provenance = self.provenance();
 
         let keys = self.metric_keys();

@@ -6,7 +6,7 @@ this file only restates its identity. Keep the two in sync — `tests/test_stubs
 checks the names and parameters.
 """
 
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from typing import Any
 
 from . import Annotations, Classes, Dataset, Image, Predictions, Report
@@ -30,6 +30,7 @@ class DetectionEval:
         max_dets: Iterable[int] | None = None,
         area_ranges: dict[str, tuple[float, float]] | None = None,
         use_cats: bool = True,
+        keep_inputs: bool = False,
     ) -> None: ...
     def update(
         self,
@@ -44,6 +45,18 @@ class DetectionEval:
 
     def merge(self, other: DetectionEval) -> None: ...
     def compute(self) -> Report: ...
+
+    # --- Read the matches: any time after an update ---
+    def f_scores(self, beta: float = 1.0) -> dict[str, float | None]: ...
+    def calibration(self, n_bins: int = 10, iou_threshold: float = 0.5) -> dict[str, Any]: ...
+    def slice_by(self, slices: Mapping[str, Iterable[int]]) -> dict[str, Report]: ...
+
+    # --- Read the inputs: after one whole ``Dataset``, or with ``keep_inputs=True`` ---
+    def confusion_matrix(
+        self, iou_thr: float = 0.5, max_det: int | None = None, min_score: float | None = None
+    ) -> dict[str, Any]: ...
+    def tide_errors(self, pos_thr: float = 0.5, bg_thr: float = 0.1) -> dict[str, Any]: ...
+    def image_diagnostics(self, iou_thr: float = 0.5, score_thr: float = 0.5) -> dict[str, Any]: ...
     @property
     def geometry(self) -> str: ...
     @property

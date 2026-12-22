@@ -2390,6 +2390,26 @@ impl GtSource {
         }
     }
 
+    /// [`coco`](Self::coco), for a caller that reads the records once: columns
+    /// that have not built theirs build them for the caller and keep none.
+    pub(crate) fn records(&self) -> Arc<COCO> {
+        match self {
+            GtSource::Records(coco) => Arc::clone(coco),
+            GtSource::Columns(columns) => match columns.coco.get() {
+                Some(coco) => Arc::clone(coco),
+                None => Arc::new(columns.source.to_coco()),
+            },
+        }
+    }
+
+    /// How many annotations.
+    pub(crate) fn len(&self) -> usize {
+        match self {
+            GtSource::Records(coco) => coco.dataset.annotations.len(),
+            GtSource::Columns(columns) => columns.view().len(),
+        }
+    }
+
     /// The [`COCO`] to call `load_res` on for results against this ground
     /// truth: the records, or for columns their images and categories alone
     /// ([`GroundTruthColumns::results_base`]), which builds no annotation
@@ -2893,6 +2913,15 @@ impl DetectionColumns {
         self.coco.get_or_init(|| Arc::new(self.build_coco()))
     }
 
+    /// [`coco`](Self::coco), for a caller that reads the records once: built
+    /// for it, and not kept, unless something has built them already.
+    pub(crate) fn records(&self) -> Arc<COCO> {
+        match self.coco.get() {
+            Some(coco) => Arc::clone(coco),
+            None => Arc::new(self.build_coco()),
+        }
+    }
+
     fn build_coco(&self) -> COCO {
         let checked = "from_parts ran load_res's checks on these rows";
         if let Some(source) = &self.source {
@@ -2900,27 +2929,48 @@ impl DetectionColumns {
             let base = self.gt.results_base();
             return base.load_res_anns(source.records()).expect(checked);
         }
-        // Each detection's image and category, from the (image, category)
-        // group of the index that holds its id: every id is in exactly one.
-        let n = self.table.len();
-        let (mut image_ids, mut category_ids) = (vec![0u64; n], vec![0u64; n]);
-        for (img_id, cat_id) in self.index.pairs() {
-            for &id in self.index.for_img_cat(img_id, cat_id) {
-                let i = (id - 1) as usize;
-                image_ids[i] = img_id;
-                category_ids[i] = cat_id;
-            }
-        }
-        let anns: Vec<Annotation> = (0..n)
-            .map(|i| Annotation {
-                image_id: image_ids[i],
-                category_id: category_ids[i],
+        let anns: Vec<Annotation> = (self.keys().into_iter().enumerate())
+            .map(|(i, (image_id, category_id))| Annotation {
+                image_id,
+                category_id,
                 bbox: self.table.bbox(i),
                 score: Some(self.table.score(i)),
                 ..Default::default()
             })
             .collect();
         self.gt.results_base().load_res_anns(anns).expect(checked)
+    }
+
+    /// Each detection's image and category, from the (image, category) group
+    /// of the index that holds its id: every id is in exactly one.
+    fn keys(&self) -> Vec<(u64, u64)> {
+        let mut keys = vec![(0, 0); self.table.len()];
+        for (img_id, cat_id) in self.index.pairs() {
+            for &id in self.index.for_img_cat(img_id, cat_id) {
+                keys[(id - 1) as usize] = (img_id, cat_id);
+            }
+        }
+        keys
+    }
+
+    /// The detections as boxes and nothing else, which
+    /// [`from_box_detections`](Self::from_box_detections) reads back, or
+    /// `None` for those that hold more.
+    pub(crate) fn to_box_detections(&self) -> Option<BoxDetections> {
+        if self.source.is_some() {
+            return None;
+        }
+        let rows = 0..self.table.len();
+        let (image_ids, category_ids) = self.keys().into_iter().unzip();
+        Some(BoxDetections {
+            image_ids,
+            category_ids,
+            boxes: rows
+                .clone()
+                .map(|i| self.table.bbox(i))
+                .collect::<Option<_>>()?,
+            scores: rows.map(|i| self.table.score(i)).collect(),
+        })
     }
 }
 

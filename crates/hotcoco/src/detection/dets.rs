@@ -346,9 +346,29 @@ impl<'a> Dets<'a> {
 /// What a constructor hands `COCOeval::with_mode`: records not yet capped or
 /// area-filled, or columns. No table is built until `with_mode` knows which
 /// records the evaluation reads.
+#[derive(Clone)]
 pub(super) enum DtSource {
     Records(Arc<COCO>),
     Columns(Arc<DetectionColumns>),
+}
+
+impl DtSource {
+    /// The results `COCO`, for a caller that reads it once: columns that have
+    /// not built theirs build it for the caller and keep none.
+    pub(super) fn records(&self) -> Arc<COCO> {
+        match self {
+            DtSource::Records(coco) => Arc::clone(coco),
+            DtSource::Columns(columns) => columns.records(),
+        }
+    }
+
+    /// How many detections.
+    pub(super) fn len(&self) -> usize {
+        match self {
+            DtSource::Records(coco) => coco.dataset.annotations.len(),
+            DtSource::Columns(columns) => columns.len(),
+        }
+    }
 }
 
 /// An evaluator's detections, owned: a results `COCO` and the table filled

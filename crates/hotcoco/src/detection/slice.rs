@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use crate::error::Error;
+use crate::report::EvalReport;
 
 use super::COCOeval;
 use super::accumulate::EvalGrouping;
@@ -107,5 +108,22 @@ impl COCOeval {
             overall,
             slices: slice_results,
         })
+    }
+
+    /// One [`report`](COCOeval::report) per slice of an evaluated run, in the
+    /// order given: the report of a run over those images alone. An id the run
+    /// did not evaluate selects nothing; the caller checks for those.
+    pub(super) fn slice_reports(
+        &self,
+        slices: &[(String, Vec<u64>)],
+    ) -> crate::error::Result<Vec<(String, EvalReport)>> {
+        let metrics = build_metric_defs(&self.params, self.eval_mode);
+        let grouping = EvalGrouping::build(self);
+        let report = |(name, img_ids): &(String, Vec<u64>)| {
+            let filter: HashSet<u64> = img_ids.iter().copied().collect();
+            let (eval, stats) = accumulate_and_summarize(&grouping, Some(&filter), &metrics);
+            Ok((name.clone(), self.report_of(&eval, &stats)?))
+        };
+        slices.iter().map(report).collect()
     }
 }
