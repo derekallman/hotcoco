@@ -24,8 +24,7 @@ It reads the types of the [data model](data.md).
 !!! note "Preview"
     New in 1.6. Names, arguments, and return shapes might change before 2.0;
     see [Stability and versions](../getting-started/stability.md).
-    [`COCOeval`](cocoeval.md) is unchanged and remains the stable detection
-    evaluator.
+    [`COCOeval`](cocoeval.md) stays, with pycocotools' names.
 
 The [evaluation guide](../guide/evaluation.md#the-native-api) has worked
 examples. This page is the signatures and return shapes.
@@ -141,7 +140,7 @@ A dict has no key for oriented boxes: an `"obb"` run takes a `Dataset` and a
 `Predictions`.
 
 A side with rows needs the column the geometry reads: boxes for a box run,
-masks for a mask run. A box is never read as a mask, where `COCO.load_res`
+masks for a mask run. A box is never read as a mask, where `COCO.loadRes`
 draws one from the other as pycocotools does.
 
 On a keypoint run every object has as many keypoints as `kpt_oks_sigmas` has

@@ -25,7 +25,7 @@ Every plot function except `report` takes these keyword arguments:
 
 Every plot function except `report` returns `(Figure, Axes)`.
 
-The precision-recall functions also take `max_det`, which defaults to the last entry in `params.max_dets`.
+The precision-recall functions also take `max_det`, which defaults to the last entry in `params.maxDets`.
 
 ---
 
@@ -43,7 +43,7 @@ Plot one precision-recall curve per IoU threshold, with precision averaged acros
 
 | Parameter | Type | Description |
 |-----------|------|-------------|
-| `coco_eval` | `COCOeval` | Must have `run()` called first. |
+| `coco_eval` | `COCOeval` | `evaluate()`, `accumulate()`, and `summarize()` must have run. |
 | `iou_thrs` | <code>list[float] &#124; None</code> | IoU thresholds to include. Default: all thresholds in params. Matched against the run's grid within a tolerance, since the default grid stores 0.90 as `0.8999999999999999`. Raises `ValueError` for a threshold the run was not accumulated at. |
 | `area_rng` | `str` | Area range: `"all"`, `"small"`, `"medium"`, `"large"`. Default `"all"`. |
 | `max_det` | <code>int &#124; None</code> | Max detections. |
@@ -64,7 +64,7 @@ Plot the precision-recall curve for a single category at a fixed IoU threshold, 
 
 | Parameter | Type | Description |
 |-----------|------|-------------|
-| `coco_eval` | `COCOeval` | Must have `run()` called first. |
+| `coco_eval` | `COCOeval` | `evaluate()`, `accumulate()`, and `summarize()` must have run. |
 | `cat_id` | `int` | Category ID to plot. |
 | `iou_thr` | `float` | IoU threshold. Default `0.5`. |
 | `area_rng` | `str` | Area range. Default `"all"`. |
@@ -86,7 +86,7 @@ Plot precision-recall curves for multiple categories on one axes. When `cat_ids`
 
 | Parameter | Type | Description |
 |-----------|------|-------------|
-| `coco_eval` | `COCOeval` | Must have `run()` called first. |
+| `coco_eval` | `COCOeval` | `evaluate()`, `accumulate()`, and `summarize()` must have run. |
 | `cat_ids` | <code>list[int] &#124; None</code> | Categories to plot. Default: top `top_n` by AP. |
 | `top_n` | `int` | Number of top categories when `cat_ids` is omitted. Default `10`. |
 | `iou_thr` | `float` | IoU threshold. Default `0.5`. |
@@ -114,7 +114,7 @@ Convenience dispatcher — inspects the arguments and calls the appropriate name
 
 | Parameter | Type | Description |
 |-----------|------|-------------|
-| `coco_eval` | `COCOeval` | Must have `run()` called first. |
+| `coco_eval` | `COCOeval` | `evaluate()`, `accumulate()`, and `summarize()` must have run. |
 | `iou_thrs` | <code>list[float] &#124; None</code> | IoU thresholds to plot (IoU sweep mode). |
 | `cat_id` | <code>int &#124; None</code> | Single category to plot. |
 | `cat_ids` | <code>list[int] &#124; None</code> | Categories to compare. |
@@ -140,7 +140,7 @@ Plot a confusion matrix heatmap.
 
 | Parameter | Type | Description |
 |-----------|------|-------------|
-| `cm_dict` | `dict` | Output of `coco_eval.confusion_matrix()`. |
+| `cm_dict` | `dict` | Output of [`ev.confusion_matrix()`](detection.md#analyses-that-read-the-inputs). |
 | `normalize` | `bool` | Row-normalize values. Default `True`. |
 | `top_n` | <code>int &#124; None</code> | Show only top N categories by confusion mass. Auto-set to 25 when K > 30. |
 | `group_by` | <code>str &#124; None</code> | `"supercategory"` to aggregate by group. |
@@ -162,7 +162,7 @@ Plot the top N misclassifications as horizontal bars. Shows "ground truth → pr
 
 | Parameter | Type | Description |
 |-----------|------|-------------|
-| `cm_dict` | `dict` | Output of `coco_eval.confusion_matrix()`. |
+| `cm_dict` | `dict` | Output of [`ev.confusion_matrix()`](detection.md#analyses-that-read-the-inputs). |
 | `top_n` | `int` | Number of confusions to show. Default 20. |
 
 ---
@@ -181,7 +181,7 @@ Plot per-category AP as horizontal bars with a mean AP reference line.
 
 | Parameter | Type | Description |
 |-----------|------|-------------|
-| `results_dict` | `dict` | Output of `coco_eval.results(per_class=True)`. |
+| `results_dict` | <code>Report &#124; dict</code> | What [`DetectionEval.compute()`](detection.md) returns, or the output of `coco_eval.results(per_class=True)`. |
 | `top_n` | `int` | Top categories to show. Default 20. |
 | `bottom_n` | `int` | Bottom categories to show. Default 5. |
 
@@ -200,7 +200,7 @@ Plot TIDE error breakdown as horizontal bars.
 
 | Parameter | Type | Description |
 |-----------|------|-------------|
-| `tide_dict` | `dict` | Output of `coco_eval.tide_errors()`. |
+| `tide_dict` | `dict` | Output of [`ev.tide_errors()`](detection.md#analyses-that-read-the-inputs). |
 
 ---
 
@@ -218,13 +218,15 @@ Plot a reliability diagram — predicted confidence vs actual accuracy per bin, 
 
 | Parameter | Type | Description |
 |-----------|------|-------------|
-| `cal_or_eval` | <code>dict &#124; COCOeval</code> | Either the output of `ev.calibration()` (a dict) or a `COCOeval` instance. If a `COCOeval` is passed, `calibration()` is called automatically. |
-| `n_bins` | `int` | Number of bins (only used when `cal_or_eval` is a `COCOeval`). Default `10`. |
-| `iou_threshold` | `float` | IoU threshold (only used when `cal_or_eval` is a `COCOeval`). Default `0.5`. |
+| `cal_or_eval` | <code>dict &#124; DetectionEval &#124; COCOeval</code> | Either the output of `ev.calibration()` (a dict) or the evaluator, which it is then called on. |
+| `n_bins` | `int` | Number of bins (only used when `cal_or_eval` is an evaluator). Default `10`. |
+| `iou_threshold` | `float` | IoU threshold (only used when `cal_or_eval` is an evaluator). Default `0.5`. |
 
 ```python
+ev = DetectionEval("box")
+ev.update(gt, predictions)
 fig, ax = reliability_diagram(ev.calibration(n_bins=15))
-fig, ax = reliability_diagram(ev, n_bins=15)  # same, from the COCOeval
+fig, ax = reliability_diagram(ev, n_bins=15)  # same, from the evaluator
 ```
 
 Worked example: [Reliability diagram](../guide/diagnostics.md#reliability-diagram) in the diagnostics guide.
@@ -310,13 +312,13 @@ The metric rows adapt automatically to the evaluation mode:
 
 | Parameter | Type | Description |
 |-----------|------|-------------|
-| `coco_eval` | `COCOeval` | Must have `run()` called first. |
+| `coco_eval` | `COCOeval` | `evaluate()`, `accumulate()`, and `summarize()` must have run. |
 | `save_path` | <code>str &#124; Path</code> | Output PDF path. |
 | `gt_path` | <code>str &#124; None</code> | Ground-truth JSON path shown in the run context block. |
 | `dt_path` | <code>str &#124; None</code> | Detections JSON path shown in the run context block. |
 | `title` | <code>str &#124; None</code> | Report title shown in the header. `None` derives one from the eval mode. |
 
-Returns `None`. Raises on I/O error or if `run()` was not called first.
+Returns `None`. Raises on I/O error, or if the evaluator has not run.
 
 ---
 

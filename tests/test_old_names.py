@@ -10,6 +10,7 @@ the reader.
 
 from __future__ import annotations
 
+import ast
 import builtins
 import copy
 import inspect
@@ -17,6 +18,7 @@ import io
 import json
 import re
 import sys
+import textwrap
 import warnings
 
 import hotcoco
@@ -565,13 +567,125 @@ def test_the_docs_list_the_names_that_go_away():
     assert forms == {form.removesuffix(" on two COCOeval") for form in FORMS}
 
 
-@pytest.mark.parametrize("page", ["README.md", "docs/index.md", "docs/getting-started/quickstart.md"])
-def test_the_first_examples_use_no_name_that_goes_away(page):
-    """What a new user copies first would warn on its first run."""
-    code = "\n".join(re.findall(r"^ *```python\n(.*?)```", (WORKSPACE / page).read_text(), re.M | re.S))
-    used = set(re.findall(r"\.(\w+)", code))
-    # A page with no evaluation in it would pass for nothing.
-    assert {"loadRes", "summarize"} <= used
-    goes = {name for surface in ("COCO", "COCOeval", "Params", "mask") for name in GOES[surface]}
-    goes.discard("stats")  # `COCO.stats()` goes; `COCOeval.stats` is pycocotools'
-    assert used & goes == set()
+# What a page's examples call these, where nothing on the page assigns them.
+_USUAL = {"coco": "COCO", "coco_gt": "COCO", "coco_dt": "COCO", "ev": "COCOeval", "coco_eval": "COCOeval"}
+_OLD_ARGUMENTS = {"COCOeval": {"lvis_style", "oid_style", "hierarchy"}, "loadRes": {"segmentation"}}
+_PAGES = sorted(
+    path.relative_to(WORKSPACE).as_posix()
+    for path in (WORKSPACE / "README.md", *(WORKSPACE / "docs").rglob("*.md"))
+    if "```python" in path.read_text()
+)
+_NOTEBOOKS = sorted(path.relative_to(WORKSPACE).as_posix() for path in (WORKSPACE / "examples").glob("*.ipynb"))
+
+
+class _OldNames(ast.NodeVisitor):
+    """The names that go away in a page's examples, told apart by what they are used on.
+
+    `gt.filter()` stays where `gt` is a `Dataset`, and goes away where it is a `COCO`.
+    """
+
+    def __init__(self):
+        self.names, self.found = dict(_USUAL), set()
+
+    def kind(self, node):
+        if isinstance(node, ast.Name):
+            return self.names.get(node.id, node.id)
+        if isinstance(node, ast.Call):
+            return self.kind(node.func)
+        if not isinstance(node, ast.Attribute):
+            return None
+        on = self.kind(node.value)
+        if on in ("hotcoco", "panoptic", "semantic"):
+            return node.attr
+        if on == "COCOeval":
+            return {"params": "Params", "cocoGt": "COCO", "cocoDt": "COCO"}.get(node.attr)
+        return on if on == "COCO" else None  # `COCO.from_yolo()` and `coco.loadRes()` give another
+
+    def visit_Assign(self, node):
+        self.generic_visit(node)
+        for target in node.targets:
+            if isinstance(target, ast.Name):
+                self.names[target.id] = self.kind(node.value)
+
+    def visit_Attribute(self, node):
+        on = self.kind(node.value)
+        if node.attr in GOES.get(on, ()):
+            self.found.add((on, node.attr))
+        self.generic_visit(node)
+
+    def visit_Call(self, node):
+        name = getattr(node.func, "attr", getattr(node.func, "id", None))
+        old = _OLD_ARGUMENTS.get(name, set()) & {keyword.arg for keyword in node.keywords}
+        self.found |= {(name, argument) for argument in old}
+        self.generic_visit(node)
+
+
+def _old_names(page, text):
+    """The names that go away in the Python examples of a page.
+
+    A page under `docs/api/` documents such a name until it is gone. Its examples may use
+    one in a section that has said so. The signatures on those pages are not Python.
+    """
+    reference = page.startswith("docs/api/")
+    names, found, said, fence = _OldNames(), set(), {}, None
+    for line in text.splitlines():
+        if line.strip().startswith("```"):
+            if fence and fence[0].strip() == "```python":
+                try:
+                    tree = ast.parse(textwrap.dedent("\n".join(fence[1:])))
+                except SyntaxError:
+                    assert reference, f"{page}: an example that is not Python: {fence[1]}"
+                    tree = ast.Module([], [])
+                names.found = set()
+                names.visit(tree)
+                if not (reference and any(said.values())):
+                    found |= names.found
+            fence = None if fence else [line]
+        elif fence:
+            fence.append(line)
+        elif heading := re.match(r"#+ ", line):
+            said = {level: it for level, it in said.items() if level < len(heading[0])}
+            said[len(heading[0])] = False
+        elif said and re.search(r'#names-that-go-away-in-20|!!! warning ".* away .*2\.0"', line):
+            said[max(said)] = True
+    return found
+
+
+def _code_of(notebook):
+    """The code cells of a notebook, as a page has them, without the `%pip` lines."""
+    cells = (cell for cell in json.loads(notebook)["cells"] if cell["cell_type"] == "code")
+    return "".join(f"```python\n{re.sub('^%.*', '', ''.join(cell['source']), flags=re.M)}\n```\n" for cell in cells)
+
+
+@pytest.mark.parametrize("page", [*_PAGES, *_NOTEBOOKS])
+def test_no_example_uses_a_name_that_goes_away(page):
+    """What a reader copies would warn on its first run."""
+    text = (WORKSPACE / page).read_text()
+    assert _old_names(page, _code_of(text) if page in _NOTEBOOKS else text) == set()
+
+
+@pytest.mark.parametrize(
+    ("page", "example", "old"),
+    [
+        ("README.md", "gt = COCO('a.json')\ngt.filter(cat_ids=[1])", {("COCO", "filter")}),
+        ("README.md", "gt = Dataset.load('a.json')\ngt.filter(image_ids=[1])", set()),
+        ("README.md", "dt = COCO.from_yolo('a').loadRes('b')\ndt.save('c')", {("COCO", "from_yolo"), ("COCO", "save")}),
+        ("README.md", "ev.run()", {("COCOeval", "run")}),
+        ("README.md", "ev = DetectionEval('box')\nev.tide_errors()", set()),
+        ("README.md", "ev.params.max_dets = [1]", {("Params", "max_dets")}),
+        ("README.md", "e = COCOeval(gt, dt, 'bbox', oid_style=True)", {("COCOeval", "oid_style")}),
+        ("README.md", "ev.cocoGt.stats()\nev.stats[0]", {("COCO", "stats")}),
+    ],
+)
+def test_an_old_name_in_an_example_is_found(page, example, old):
+    """`_old_names` tells the objects apart."""
+    assert _old_names(page, f"# Page\n\n```python\n{example}\n```\n") == old
+
+
+def test_a_reference_page_may_show_the_name_it_documents():
+    """Only in the section that says it goes away, and only on a reference page."""
+    example = "```python\nev.run()\n```\n"
+    note = '!!! warning "These go away in 2.0"\n'
+    assert _old_names("docs/api/a.md", f"## Old\n{note}### `run`\n{example}") == set()
+    assert _old_names("docs/api/a.md", f"## Old\n{note}## New\n{example}") == {("COCOeval", "run")}
+    assert _old_names("docs/guide/a.md", f"## Old\n{note}{example}") == {("COCOeval", "run")}

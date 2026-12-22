@@ -171,12 +171,11 @@ report.metrics                      # {"mIoU", "fwIoU", "mAcc", "aAcc", "mDice",
 report.per_class["road"]            # {"IoU", "Acc", "Dice", "BIoU"}, computed values only
 report.provenance                   # "parity_verified"
 
-ev.results()["per_class"][0]        # {"name", "IoU", "Acc", "Dice", "BIoU", "tp", "gt_area", "pred_area"}
+ev.confusion()                      # the counts behind them, (num_classes, num_classes)
 ```
 
 `compute()` returns a [`Report`](../api/report.md), the result every family
-returns; a mean nothing was counted for is `None`. `results()` keeps the pixel
-counts per class.
+returns; a mean nothing was counted for is `None`.
 
 `confusion()` returns the matrix itself as a `uint64` array, row the
 ground-truth class, column the predicted class. It is the diagnostic this
@@ -194,7 +193,7 @@ numbers off a summed one, boundary IoU excepted.
 ## mIoU of a panoptic prediction
 
 A panoptic model is also scored as a semantic one in its papers. Nothing
-needs re-reading for that: `PanopticEval.report()` already carries `mIoU`,
+needs re-reading for that: `PanopticEval.compute()` already carries `mIoU`,
 `fwIoU`, `mAcc`, `aAcc`, and `mDice` from the pixels it matched, under the
 same definitions as this page — see
 [mIoU from the same pixels](panoptic.md#miou-from-the-same-pixels). Boundary

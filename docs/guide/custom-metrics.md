@@ -35,7 +35,7 @@ so does TrackEval, into `eval_sequence` and `combine_sequences`.
 
 AP summarizes every confidence threshold; a deployed detector runs at one. This
 metric counts true positives, false positives, and misses per category at IoU
-0.50 and a minimum score. [`f_scores`](../api/cocoeval.md#f_scores) reports the
+0.50 and a minimum score. [`f_scores`](diagnostics.md#f-scores) reports the
 best F1 over all thresholds instead.
 
 Group the annotations by image and category first:
@@ -51,7 +51,7 @@ from hotcoco import COCO, metrics, primitives
 def group(coco, key):
     """A dataset's annotations grouped by ``key(ann)``, each group in dataset order."""
     groups = defaultdict(list)
-    for ann in coco.load_anns(coco.get_ann_ids()):
+    for ann in coco.loadAnns(coco.getAnnIds()):
         groups[key(ann)].append(ann)
     return groups
 ```
@@ -66,7 +66,7 @@ def detection_counts(
     lo, hi = area_range
     by_cell = itemgetter("image_id", "category_id")
     gt_cells, dt_cells = group(gt, by_cell), group(dt, by_cell)
-    category_ids = set(gt.get_cat_ids())
+    category_ids = set(gt.getCatIds())
     counts = defaultdict(lambda: np.zeros(3, dtype=np.int64))
     for image_id, category_id in gt_cells.keys() | dt_cells.keys():
         if category_id not in category_ids:
@@ -121,11 +121,11 @@ def precision_recall_f1(tp, fp, fn):
 
 
 gt = COCO("instances_val2017.json")
-dt = gt.load_res("detections.json")
+dt = gt.loadRes("detections.json")
 
 counts = detection_counts(gt, dt, score_thr=0.5)
 precision, recall, f1 = precision_recall_f1(*sum(counts.values()))
-names = {c["id"]: c["name"] for c in gt.load_cats(gt.get_cat_ids())}
+names = {c["id"]: c["name"] for c in gt.loadCats(gt.getCatIds())}
 per_category = {names[c]: precision_recall_f1(*n) for c, n in counts.items()}
 ```
 
@@ -134,7 +134,7 @@ per_category = {names[c]: precision_recall_f1(*n) for c, n in counts.items()}
 a category no ground truth has — is `-1.0`, so `metrics.is_computed` can leave it
 out of a mean over categories. With no `score_thr`, the true and false positives
 are the ones `COCOeval` records in
-[`eval_imgs`](results.md#per-image-evaluation-results) at the same IoU threshold.
+[`evalImgs`](results.md#per-image-evaluation-results) at the same IoU threshold.
 
 ### One area range
 
@@ -161,7 +161,7 @@ detection that matched nothing. This uses `group` from the preceding section.
 ```python
 def confusion(gt, dt, iou_thr=0.5, max_det=100):
     """``(K + 1, K + 1)`` counts, rows the ground truth's class; ``K`` is background."""
-    label = {c: i for i, c in enumerate(gt.get_cat_ids())}
+    label = {c: i for i, c in enumerate(gt.getCatIds())}
     by_image, by_category = itemgetter("image_id"), itemgetter("category_id")
     gt_images, dt_images = group(gt, by_image), group(dt, by_image)
     gt_labels, dt_labels = [], []

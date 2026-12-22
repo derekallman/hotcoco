@@ -1,5 +1,10 @@
 # Hierarchy
 
+!!! warning "`COCOeval(oid_style=, hierarchy=)` goes away in 2.0"
+    [`DetectionEval`](detection.md#open-images) scores Open Images without a `Hierarchy`:
+    it reads the parents its class list holds, and `Classes.with_oid_hierarchy` adds the
+    ones in the Open Images file.
+
 A category hierarchy for Open Images evaluation. Used by `COCOeval` to expand GT (and optionally DT) annotations up the hierarchy so that a "Dog" detection also counts as an "Animal" detection.
 
 ```python
@@ -9,13 +14,15 @@ label_to_id = {cat["name"]: cat["id"] for cat in coco_gt.dataset["categories"]}
 h = Hierarchy.from_file("bbox_labels_600_hierarchy.json", label_to_id=label_to_id)
 
 ev = COCOeval(coco_gt, coco_dt, "bbox", oid_style=True, hierarchy=h)
-ev.run()
+ev.evaluate()
+ev.accumulate()
+ev.summarize()
 ```
 
-See the [Open Images evaluation](../guide/lvis-open-images.md#open-images-evaluation) guide for a full walkthrough.
+`label_to_id` maps the MIDs the file names classes by, such as `/m/0jbk`, so the
+categories here are named by MID.
 
-[`DetectionEval`](detection.md#open-images) takes no `Hierarchy`: it reads the
-parents its class list holds.
+See the [Open Images evaluation](../guide/lvis-open-images.md#open-images-evaluation) guide for the protocol.
 
 ---
 

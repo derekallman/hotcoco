@@ -211,14 +211,14 @@ Compute the area (number of foreground pixels) of RLE mask(s).
 
 ---
 
-### `to_bbox`
+### `toBbox`
 
 Convert RLE mask(s) to bounding box(es).
 
 === "Python"
 
     ```python
-    to_bbox(rle: dict | list[dict]) -> numpy.ndarray
+    toBbox(rle: dict | list[dict]) -> numpy.ndarray
     ```
 
     | Input | Returns |
@@ -230,8 +230,8 @@ Convert RLE mask(s) to bounding box(es).
     [`area`](#area) does.
 
     ```python
-    bbox = mask.to_bbox(rle)      # shape (4,)
-    bboxes = mask.to_bbox(rles)   # shape (N, 4)
+    bbox = mask.toBbox(rle)      # shape (4,)
+    bboxes = mask.toBbox(rles)   # shape (N, 4)
     ```
 
 === "Rust"
@@ -407,14 +407,14 @@ Encode segmentation objects to RLEs. This is pycocotools' universal entry point 
 
 ---
 
-### `fr_poly`
+### `frPoly`
 
 Rasterize a polygon to an RLE mask.
 
 === "Python"
 
     ```python
-    fr_poly(xy: list[float], h: int, w: int) -> dict
+    frPoly(xy: list[float], h: int, w: int) -> dict
     ```
 
     | Parameter | Type | Description |
@@ -424,7 +424,7 @@ Rasterize a polygon to an RLE mask.
     | `w` | `int` | Image width |
 
     ```python
-    rle = mask.fr_poly([10, 10, 50, 10, 50, 50, 10, 50], 100, 100)
+    rle = mask.frPoly([10, 10, 50, 10, 50, 50, 10, 50], 100, 100)
     ```
 
 === "Rust"
@@ -439,14 +439,14 @@ Rasterize a polygon to an RLE mask.
 
 ---
 
-### `fr_bbox`
+### `frBbox`
 
 Convert a bounding box to an RLE mask.
 
 === "Python"
 
     ```python
-    fr_bbox(bb: list[float], h: int, w: int) -> dict
+    frBbox(bb: list[float], h: int, w: int) -> dict
     ```
 
     | Parameter | Type | Description |
@@ -456,7 +456,7 @@ Convert a bounding box to an RLE mask.
     | `w` | `int` | Image width |
 
     ```python
-    rle = mask.fr_bbox([10, 10, 40, 40], 100, 100)
+    rle = mask.frBbox([10, 10, 40, 40], 100, 100)
     ```
 
 === "Rust"

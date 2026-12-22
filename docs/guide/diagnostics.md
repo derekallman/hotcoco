@@ -2,23 +2,32 @@
 
 AP tells you how good a model is; this page is about finding out *why* it isn't better. Confusion matrices show which categories get mixed up, TIDE decomposes errors by type, calibration checks whether confidence scores mean anything, and per-image diagnostics surface the images — and the annotations — worth looking at.
 
-!!! note "Call order"
-    Everything on this page except `confusion_matrix()` needs `evaluate()` first, and
-    `f_scores()` also needs `accumulate()`. `confusion_matrix()` runs its own matching
-    pass and works on a freshly constructed `COCOeval`.
-    TIDE, calibration, and the per-image diagnostics describe the run `evaluate()`
-    made: `params` edited afterwards apply to the next `evaluate()`.
+Every example on this page asks one evaluator, after it has seen the data:
 
-    The examples use `COCOeval`. The preview
-    [`DetectionEval`](../api/detection.md#analyses-that-read-the-matches) has the same
-    methods with the same results, callable any time after an update.
+```python
+from hotcoco import Dataset, Predictions
+from hotcoco.detection import DetectionEval
+
+gt = Dataset.load("annotations.json")
+
+ev = DetectionEval("box")
+ev.update(gt, Predictions.load("detections.json"))
+```
+
+Call any of the methods, in any order, as often as you like. In a validation loop, the
+confusion matrix, TIDE, and the per-image diagnostics need `keep_inputs=True` when you
+build the evaluator; see [Analyses](evaluation.md#analyses).
+
+!!! note "On `COCOeval`"
+    `DetectionEval` is a [preview](../getting-started/stability.md) of the native API.
+    `COCOeval` has the same methods with the same results, and they
+    [go away in 2.0](../getting-started/stability.md#names-that-go-away-in-20).
 
 ## Confusion matrix
 
 The standard AP pipeline only ever matches detections against ground truth of the **same** category. That means it can't tell you *which* categories your model confuses. `confusion_matrix()` fixes this with a separate cross-category matching pass.
 
 ```python
-ev = COCOeval(coco_gt, coco_dt, "bbox")
 cm = ev.confusion_matrix(iou_thr=0.5, max_det=100)
 ```
 
@@ -78,9 +87,6 @@ Stricter thresholds and score floors are available — for example `ev.confusion
 Once AP tells you *how good* your model is, TIDE ([Bolya et al., ECCV 2020](https://arxiv.org/abs/2008.08115), [code](https://github.com/dbolya/tide)) tells you *why* it falls short. `tide_errors()` decomposes every false positive and false negative into one of six mutually exclusive error types and reports the ΔAP — how much AP would improve if each error type were eliminated.
 
 ```python
-ev = COCOeval(coco_gt, coco_dt, "bbox")
-ev.evaluate()
-
 result = ev.tide_errors(pos_thr=0.5, bg_thr=0.1)
 
 print(f"Baseline AP: {result['ap_base']:.3f}")
@@ -134,9 +140,6 @@ The difference is crowd handling, explained under [TIDE parity](../benchmarks.md
 A model that outputs confidence 0.9 should be correct about 90% of the time. `calibration()` measures how well your model's confidence scores align with actual detection accuracy by binning detections by confidence and comparing predicted confidence to the fraction of true positives in each bin.
 
 ```python
-ev = COCOeval(coco_gt, coco_dt, "bbox")
-ev.evaluate()
-
 cal = ev.calibration(n_bins=10, iou_threshold=0.5)
 
 print(f"ECE: {cal['ece']:.4f}")   # Expected Calibration Error
@@ -184,7 +187,7 @@ from hotcoco import plot
 
 with plot.style():
     fig, ax = plot.reliability_diagram(cal)
-    # Or pass the COCOeval directly:
+    # Or pass the evaluator directly:
     fig, ax = plot.reliability_diagram(ev, n_bins=15, iou_threshold=0.5)
 ```
 
@@ -205,12 +208,9 @@ See [`calibration`](../api/cocoeval.md#calibration) in the API reference for ful
 
 ## F-scores
 
-`f_scores()` computes F-beta scores from the precision/recall curves built by `accumulate()`. It finds the confidence threshold that maximizes F-beta for each (IoU, category) combination, then averages — the same summarization strategy as mAP.
+`f_scores()` computes F-beta scores from the precision/recall curves. It finds the confidence threshold that maximizes F-beta for each (IoU, category) combination, then averages — the same summarization strategy as mAP.
 
 ```python
-ev = COCOeval(coco_gt, coco_dt, "bbox")
-ev.run()
-
 scores = ev.f_scores()
 # {"F1": 0.523, "F1_50": 0.712, "F1_75": 0.581}
 ```
@@ -222,27 +222,23 @@ ev.f_scores(beta=0.5)  # precision-weighted  → {"F0.5": ..., "F0.5_50": ..., "
 ev.f_scores(beta=2.0)  # recall-weighted     → {"F2": ..., "F2_50": ..., "F2_75": ...}
 ```
 
-F-scores complement `get_results()` when you care about a specific operating point rather than area-under-curve. A high AP with a low F1 often signals that performance is concentrated at high recall or high precision, not both simultaneously.
+F-scores complement AP when you care about a specific operating point rather than area-under-curve. A high AP with a low F1 often signals that performance is concentrated at high recall or high precision, not both simultaneously.
 
 See [`f_scores`](../api/cocoeval.md#f_scores) in the API reference for full parameter details.
 
 ## Model comparison
 
-Compare two models on the same dataset with `hotcoco.compare()`. It computes per-metric deltas, per-category AP differences, and optional bootstrap confidence intervals.
+Compare two models on the same dataset with `detection.compare()`. It computes per-metric deltas, per-category AP differences, and optional bootstrap confidence intervals.
 
 ```python
-import hotcoco
+from hotcoco import detection
 
-gt = hotcoco.COCO("annotations.json")
-dt_a = gt.load_res("model_a.json")
-dt_b = gt.load_res("model_b.json")
+ev_a = DetectionEval("box")
+ev_a.update(gt, Predictions.load("model_a.json"))
+ev_b = DetectionEval("box")
+ev_b.update(gt, Predictions.load("model_b.json"))
 
-ev_a = hotcoco.COCOeval(gt, dt_a, "bbox")
-ev_a.evaluate()
-ev_b = hotcoco.COCOeval(gt, dt_b, "bbox")
-ev_b.evaluate()
-
-result = hotcoco.compare(ev_a, ev_b)
+result = detection.compare(ev_a, ev_b)
 # result["deltas"]["AP"]  → 0.033 (B is better by 3.3 AP points)
 ```
 
@@ -251,7 +247,7 @@ result = hotcoco.compare(ev_a, ev_b)
 Add `n_bootstrap` to get confidence intervals on the metric deltas. This resamples images with replacement and re-accumulates metrics for each sample — parallelized with rayon. The bounds are the resampled deltas' percentiles, computed as `numpy.quantile`'s default linear interpolation.
 
 ```python
-result = hotcoco.compare(ev_a, ev_b, n_bootstrap=1000, confidence=0.95)
+result = detection.compare(ev_a, ev_b, n_bootstrap=1000, confidence=0.95)
 
 ci = result["ci"]["AP"]
 print(f"AP delta: {result['deltas']['AP']:+.3f}")
@@ -281,9 +277,6 @@ See [`compare`](../api/cocoeval.md#compare) in the API reference for the full re
 `image_diagnostics()` gives you per-image F1 and AP scores, per-annotation TP/FP/FN classification, and automatically flags suspected label errors in your ground truth. It's the single call that answers "which images should I look at?" and "are my annotations trustworthy?"
 
 ```python
-ev = COCOeval(coco_gt, coco_dt, "bbox")
-ev.evaluate()
-
 diag = ev.image_diagnostics(iou_thr=0.5, score_thr=0.5)
 ```
 

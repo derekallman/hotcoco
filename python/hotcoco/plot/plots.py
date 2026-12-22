@@ -7,6 +7,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
+from .. import Report
 from .core import (
     TIDE_ERROR_ORDER,
     _annotate_f1_peak,
@@ -525,7 +526,7 @@ def top_confusions(
 
 
 def per_category_ap(
-    results_dict: dict[str, Any],
+    results_dict: Report | dict[str, Any],
     *,
     top_n: int = 20,
     bottom_n: int = 5,
@@ -538,8 +539,9 @@ def per_category_ap(
 
     Parameters
     ----------
-    results_dict : dict
-        Output of ``coco_eval.results(per_class=True)``.
+    results_dict : Report or dict
+        What ``DetectionEval.compute()`` returns, or the output of
+        ``coco_eval.results(per_class=True)``.
     top_n : int
         Number of top categories to show.
     bottom_n : int
@@ -559,9 +561,14 @@ def per_category_ap(
     """
     mpl, _, _ = _import_mpl()
 
-    per_class = results_dict.get("per_class", {})
-    if not per_class:
-        raise ValueError("No per-class data. Call results(per_class=True).")
+    if isinstance(results_dict, Report):
+        per_class = {name: values["AP"] for name, values in results_dict.per_class.items() if "AP" in values}
+        if not per_class:
+            raise ValueError("The report has no AP per class.")
+    else:
+        per_class = results_dict.get("per_class", {})
+        if not per_class:
+            raise ValueError("No per-class data. Call results(per_class=True).")
 
     items = sorted(per_class.items(), key=lambda x: x[1], reverse=True)
 

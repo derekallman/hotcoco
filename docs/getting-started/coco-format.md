@@ -41,9 +41,9 @@ dicts) — see [Working with results](../guide/results.md#loading-results).
 |-------|------|----------|-------|
 | `image_id` | int | **yes** | Must reference an entry in `images`. |
 | `category_id` | int | **yes** | Must reference an entry in `categories`. |
-| `id` | int | no | Defaults to 0. Duplicate ids are tolerated but reported in [`load_warnings`](../api/coco.md#load_warnings). |
+| `id` | int | no | Defaults to 0. Duplicate ids are tolerated but reported with a [`DatasetWarning`](../guide/results.md#filtering-the-warnings). |
 | `bbox` | `[x, y, w, h]` | for bbox eval | Pixel coordinates, top-left corner + size — not `[x1, y1, x2, y2]`. |
-| `area` | float | no | Computed by `load_res` when missing. Annotations without `area` are excluded from explicit area-range queries (`get_ann_ids(area_rng=...)`, `filter(area_rng=...)`). |
+| `area` | float | no | Computed by `loadRes` when missing. Annotations without `area` are excluded from explicit area-range queries (`getAnnIds(areaRng=...)`). |
 | `segmentation` | polygon(s) or RLE | for segm eval | A list of flat polygon coordinate lists, an uncompressed RLE dict (`counts` as a list of ints), or a compressed RLE dict (`counts` as a string, or as the `bytes` that `mask.encode` and pycocotools produce). See [Mask operations](../guide/masks.md). |
 | `iscrowd` | 0/1 or bool | no | Defaults to 0. Crowd regions match by IoA and are ignored rather than scored. |
 | `keypoints` | flat list | for keypoint eval | `[x1, y1, v1, x2, y2, v2, ...]` with visibility flags. |
@@ -57,8 +57,8 @@ dicts) — see [Working with results](../guide/results.md#loading-results).
 | Field | Type | Required | Notes |
 |-------|------|----------|-------|
 | `id` | int | **yes** | Unique per category. |
-| `name` | str | no | Used in per-class reports and format converters. A category without one gets the display name `cat_<id>`, and the load is flagged in `load_warnings`. |
-| `supercategory` | str | no | Used for `get_cat_ids(sup_nms=...)` queries and Open Images hierarchy derivation. |
+| `name` | str | no | Used in per-class reports and format converters. A category without one gets the display name `cat_<id>`, and the load is flagged with a `DatasetWarning`. |
+| `supercategory` | str | no | Used for `getCatIds(supNms=...)` queries and Open Images hierarchy derivation. |
 | `keypoints`, `skeleton` | — | no | Keypoint names and connectivity, as in the COCO person file. |
 | `frequency` | `"r"`/`"c"`/`"f"` | no | LVIS frequency bucket, drives APr/APc/APf. |
 
@@ -70,13 +70,17 @@ dicts) — see [Working with results](../guide/results.md#loading-results).
 ## Unknown keys are preserved
 
 Any key not listed above — custom metadata on images, annotations, or categories —
-survives `load → filter/split/merge → save` verbatim, appears in the dicts returned
-by `load_imgs`/`load_anns`/`load_cats`, and is visible to `slice_by` callables.
-This matches pycocotools, which stores raw dicts.
+survives `load → filter/split/concat → save` verbatim, and appears in the dicts
+returned by `loadImgs`/`loadAnns`/`loadCats`. This matches pycocotools, which stores raw
+dicts. In the native API it is on the record's `extra`:
 
 ```python
-coco = COCO("annotations.json")   # images carry a custom "weather" key
-by_weather = ev.slice_by(lambda img: img["weather"])
+gt = Dataset.load("annotations.json")   # images carry a custom "weather" key
+rainy = [image.id for image in gt if image.extra["weather"] == "rain"]
+
+ev = DetectionEval("box")
+ev.update(gt, Predictions.load("detections.json"))
+ev.slice_by({"rain": rainy})
 ```
 
 ## Loading quirks worth knowing
@@ -85,7 +89,7 @@ by_weather = ev.slice_by(lambda img: img["weather"])
   module happily writes) are normalized to `null` on load, where pycocotools,
   through `json`, reads them as floats. They surface as `None` on fields such
   as `area` and `score`, and the load notice reports how many were normalized.
-  A `NaN` detection score in a file passed to `load_res()` raises `ValueError`
+  A `NaN` detection score in a file passed to `loadRes()` raises `ValueError`
   naming the line, as a `NaN` score in a list of dicts does. An `Infinity`
   score reads as no score, which evaluation refuses; pycocotools ranks it first.
 - **`info` and `licenses` never fail a load.** Nothing evaluates them, so any
@@ -94,13 +98,12 @@ by_weather = ev.slice_by(lambda img: img["weather"])
   shape reads as absent. `info` keeps its six standard fields (`year`,
   `version`, `description`, `contributor`, `url`, `date_created`) and a license
   its `id`, `name`, and `url`; other keys there are not written back by `save()`.
-- **`load_warnings`.** Anything the loader tolerated but flagged — duplicate
-  annotation ids, sanitized non-finite values, orphaned result ids — is collected
-  on [`coco.load_warnings`](../api/coco.md#load_warnings) and emitted as a
-  `DatasetWarning`.
+- **`DatasetWarning`.** Anything the loader tolerated but flagged — duplicate
+  annotation ids, sanitized non-finite values, orphaned result ids — is a
+  [`DatasetWarning`](../guide/results.md#filtering-the-warnings).
 - **Malformed geometry errors.** Corrupt RLE strings, out-of-range polygon
   coordinates, and impossible mask dimensions raise an error instead of
   producing garbage — hotcoco treats annotation files as untrusted input.
 - **Deeper validation** is a separate step: run
-  [`coco.healthcheck()`](../guide/datasets.md#healthcheck) to catch structural
+  [`Dataset.healthcheck()`](../guide/datasets.md#healthcheck) to catch structural
   errors, degenerate boxes, and distribution problems before training on a file.

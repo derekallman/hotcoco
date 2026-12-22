@@ -87,7 +87,7 @@ hotcoco returns plain Python dicts and lists, matching pycocotools:
 
 ```python
 coco = COCO("instances_val2017.json")
-anns = coco.load_anns([101])
+anns = coco.loadAnns([101])
 print(type(anns[0]))  # <class 'dict'>
 ```
 
@@ -99,12 +99,12 @@ The pycocotools-named functions accept the argument types pycocotools accepts:
 
 - `COCO()` takes a `str` or any `os.PathLike`, such as a `pathlib.Path` — see the [constructor](../api/coco.md#constructor).
 - Id-list arguments of the query and load methods take an `int` or any iterable of ints, such as a `set` or `dict.keys()` — see [Methods](../api/coco.md#methods).
-- `getAnnIds` takes `iscrowd=0`/`1` and `areaRng=[]` — see [`get_ann_ids`](../api/coco.md#get_ann_ids).
+- `getAnnIds` takes `iscrowd=0`/`1` and `areaRng=[]` — see [`getAnnIds`](../api/coco.md#getannids).
 - `mask.merge` takes `intersect=1` — see [`merge`](../api/mask.md#merge).
 - The `mask` functions take pycocotools' keyword names, such as `decode(rleObjs=...)` — see [mask](../api/mask.md).
 - `mask.iou` takes boxes as well as RLEs, so a `COCOeval` subclass whose `computeIoU` calls `maskUtils.iou` on boxes works under `init_as_pycocotools()` — see [`iou`](../api/mask.md#iou).
 
-`get_ann_ids` and [`hotcoco.primitives`](../api/primitives.md) keep stricter, typed signatures.
+[`hotcoco.primitives`](../api/primitives.md) keeps stricter, typed signatures.
 
 ## The dataset is live, params containers are copies
 
@@ -130,17 +130,16 @@ milliseconds for 40k annotations, and a bad edit raises there what assigning the
 dict would. Only the first call after `coco.dataset` is read parses it, so a
 loop that reads `coco.dataset` and then calls a method parses on every pass;
 read it once before the loop (`images = coco.dataset["images"]`) and the calls
-inside parse nothing. For a field edit by id,
-[`update_anns`](../api/coco.md#update_anns) skips the parse. An evaluator built before an edit keeps the data it was built
+inside parse nothing. An evaluator built before an edit keeps the data it was built
 with: hotcoco resolves the datasets when `COCOeval` is constructed, pycocotools
 inside `evaluate()`.
 
-`ev.params` is different. Attribute assignment (`ev.params.cat_ids = [...]`)
+`ev.params` is different. Attribute assignment (`ev.params.catIds = [...]`)
 works, because the setter routes the change back to Rust, but mutating a
 *container inside* it is a no-op on a copy:
 
 ```python
-ev.params.cat_ids = [1, 2, 3]       # applied — attribute assignment works
+ev.params.catIds = [1, 2, 3]        # applied — attribute assignment works
 ev.params.maxDets.append(200)       # no-op — mutates a temporary list
 ev.params.iouThrs[0] = 0.4          # ValueError — the array is a read-only copy
 
@@ -149,27 +148,27 @@ md.append(200)
 ev.params.maxDets = md
 ```
 
-`ev.coco_gt` and `ev.coco_dt` return a new object that shares the evaluator's
-data without copying it; an edit to that object, through `dataset` or
-`update_anns`, lands on a private copy and never reaches the evaluator.
+`ev.cocoGt` and `ev.cocoDt` return a new object that shares the evaluator's
+data without copying it; an edit to that object's `dataset` lands on a private copy
+and never reaches the evaluator.
 
 ## Known differences
 
 | Behavior | pycocotools | hotcoco |
 |----------|-------------|-----------|
-| Print on load | Prints "loading annotations..." to stdout | No progress output; a loader warning is emitted as a [`DatasetWarning`](../guide/results.md#filtering-the-warnings) and kept in `coco.load_warnings` |
+| Print on load | Prints "loading annotations..." to stdout | No progress output; a loader warning is emitted as a [`DatasetWarning`](../guide/results.md#filtering-the-warnings) |
 | `COCO()` with no args | Creates empty instance with print statements | Creates empty instance silently |
 | Annotation IDs | Requires unique positive integers | Also accepts 0-based IDs |
 | `getAnnIds(areaRng=...)` on annotations missing `area` | Raises `KeyError` | Excludes them from the query |
-| Evaluating annotations missing `area` | Raises `KeyError` | Derives it in the evaluator's copy: the mask's pixel count, then the box's `w × h`, for ground truth; the box first for detections, as `load_res` does. The dataset keeps its missing areas |
+| Evaluating annotations missing `area` | Raises `KeyError` | Derives it in the evaluator's copy: the mask's pixel count, then the box's `w × h`, for ground truth; the box first for detections, as `loadRes` does. The dataset keeps its missing areas |
 | Mutating `ev.params` containers in place | Mutates shared state | `iouThrs` and `recThrs` are read-only arrays and raise `ValueError`; a list such as `maxDets` is a copy, so the edit changes nothing — [assign back to apply](#the-dataset-is-live-params-containers-are-copies) |
-| Editing a record through `anns`, `imgs`, `imgToAnns`, or `loadAnns()` | Edits the dataset: each holds the same dict | Not read back: each is a copy. Edit `dataset`, or call [`update_anns`](../api/coco.md#update_anns) |
-| Evaluating a detection with no `score` | Raises `KeyError` in `evaluate()` | `evaluate()` and `confusion_matrix()` raise `ValueError` naming the detection |
-| Evaluating a detection with a NaN score | Evaluates, with an undefined ranking | `load_res()` and `evaluate()` raise `ValueError` naming the detection |
-| Evaluating a detection whose box holds NaN, in a box run | Evaluates; the box can score as a perfect match | `evaluate()` and `confusion_matrix()` raise `ValueError` naming the detection. A mask or keypoint run never reads the box and evaluates it |
+| Editing a record through `anns`, `imgs`, `imgToAnns`, or `loadAnns()` | Edits the dataset: each holds the same dict | Not read back: each is a copy. Edit `dataset` instead |
+| Evaluating a detection with no `score` | Raises `KeyError` in `evaluate()` | `evaluate()` raises `ValueError` naming the detection |
+| Evaluating a detection with a NaN score | Evaluates, with an undefined ranking | `loadRes()` and `evaluate()` raise `ValueError` naming the detection |
+| Evaluating a detection whose box holds NaN, in a box run | Evaluates; the box can score as a perfect match | `evaluate()` raises `ValueError` naming the detection. A mask or keypoint run never reads the box and evaluates it |
 | `loadRes` of a `float32` array | Computes each box's area as a `float32` product | Computes it in `float64`, as pycocotools does for the same boxes as Python floats (`arr.tolist()`, which most frameworks pass). A box whose `w × h` is within `float32` rounding of `32²` or `96²` can land in the other area range |
 | `mask.decode` of RLEs of different sizes | Reads the size off the first RLE and returns a scrambled array | Raises `ValueError` naming the first that differs; see [`decode`](../api/mask.md#decode) |
-| `summarize()` or `run()` with non-default params | Prints the table only | Also emits a [`ReferenceDeviationWarning`](../guide/results.md#filtering-the-warnings) per deviation |
+| `summarize()` with non-default params | Prints the table only | Also emits a [`ReferenceDeviationWarning`](../guide/results.md#filtering-the-warnings) per deviation |
 | Summary stats when `maxDets` is not `[1, 10, 100]` | Reads AP (`stats[0]`) at 100, or reports `-1` when 100 is not a cap; reads the other AP lines and the last four AR lines at the third cap | Reads every AP line and the last four AR lines at the largest cap, as faster-coco-eval does. With three caps only `stats[0]` differs: `maxDets=[1, 10, 500]` reports AP at 500 where pycocotools reports `-1` |
 | A key or string holding a lone surrogate, such as `"\ud800"` | Kept; `json.dump` writes it back escaped | Raises `UnicodeEncodeError` or `ValueError` — text is stored as UTF-8, which has no form for a lone surrogate |
 | Performance | Single-threaded C + Python | Multi-threaded Rust |

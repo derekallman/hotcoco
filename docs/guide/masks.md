@@ -79,7 +79,7 @@ An RLE dict looks like:
 
 `mask.encode()` returns `counts` as a `bytes` object, matching pycocotools.
 Every hotcoco entry point that reads a `segmentation` dict — the `COCO`
-constructor and `load_res()` — accepts `bytes`, `str`, or a list of run lengths,
+constructor and `loadRes()` — accepts `bytes`, `str`, or a list of run lengths,
 so an RLE from `mask.encode()` goes straight in. The same holds for dicts from
 third-party mask libraries, including pycocotools itself. A `bytearray` or
 `memoryview` is rejected, as in pycocotools: read as a list, its bytes would
@@ -100,11 +100,11 @@ if isinstance(rle["counts"], bytes):
     ```python
     # Single mask
     a = mask.area(rle)          # int
-    bbox = mask.to_bbox(rle)    # numpy array, shape (4,)
+    bbox = mask.toBbox(rle)    # numpy array, shape (4,)
 
     # Batch
     areas = mask.area(rles)     # numpy uint32 array
-    bboxes = mask.to_bbox(rles) # numpy float64 array, shape (N, 4)
+    bboxes = mask.toBbox(rles) # numpy float64 array, shape (N, 4)
     ```
 
 === "Rust"
@@ -147,8 +147,7 @@ Compute pairwise IoU between two lists of masks:
     print(f"IoU between dt[0] and gt[0]: {ious[0, 0]:.3f}")
 
     # Box IoU — same interface, with [x, y, w, h] rows or an (N, 4) array.
-    # mask.iou takes boxes too, as pycocotools does; bbox_iou takes only boxes.
-    ious = mask.bbox_iou(dt_boxes, gt_boxes, [False] * len(gt_boxes))
+    ious = mask.iou(dt_boxes, gt_boxes, [False] * len(gt_boxes))
     ```
 
 === "Rust"
@@ -170,10 +169,10 @@ that covers only part of a crowd region is not penalized for it.
 
     ```python
     # From a polygon (flat list of [x1, y1, x2, y2, ...])
-    rle = mask.fr_poly([10, 10, 50, 10, 50, 50, 10, 50], 100, 100)
+    rle = mask.frPoly([10, 10, 50, 10, 50, 50, 10, 50], 100, 100)
 
     # From a bounding box [x, y, w, h]
-    rle = mask.fr_bbox([10, 10, 40, 40], 100, 100)
+    rle = mask.frBbox([10, 10, 40, 40], 100, 100)
 
     # From any segmentation format (pycocotools compat)
     rles = mask.frPyObjects([[x1, y1, x2, y2, ...]], h, w)  # polygons
@@ -221,10 +220,10 @@ The `COCO` class provides convenience methods to convert annotations directly:
     from hotcoco import COCO
 
     coco = COCO("instances_val2017.json")
-    ann = coco.load_anns([101])[0]
+    ann = coco.loadAnns([101])[0]
 
-    rle = coco.ann_to_rle(ann)   # Annotation → RLE dict
-    m = coco.ann_to_mask(ann)    # Annotation → numpy array (h, w)
+    rle = coco.annToRLE(ann)   # Annotation → RLE dict
+    m = coco.annToMask(ann)    # Annotation → numpy array (h, w)
     ```
 
 === "Rust"

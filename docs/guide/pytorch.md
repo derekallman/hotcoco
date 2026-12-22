@@ -84,7 +84,7 @@ dataset = CocoDetection(
 The underlying `COCO` object is available as `dataset.coco`:
 
 ```python
-cat_names = {c["id"]: c["name"] for c in dataset.coco.load_cats(dataset.coco.get_cat_ids())}
+cat_names = {c["id"]: c["name"] for c in dataset.coco.loadCats(dataset.coco.getCatIds())}
 print(f"Dataset has {len(dataset)} images and {len(cat_names)} categories")
 ```
 

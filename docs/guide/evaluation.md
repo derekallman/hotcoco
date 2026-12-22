@@ -14,7 +14,7 @@ Every COCO evaluation follows the same pattern:
     from hotcoco import COCO, COCOeval
 
     coco_gt = COCO("annotations.json")
-    coco_dt = coco_gt.load_res("detections.json")
+    coco_dt = coco_gt.loadRes("detections.json")
 
     ev = COCOeval(coco_gt, coco_dt, iou_type)
     ev.evaluate()    # Per-image matching
@@ -78,7 +78,7 @@ For what RLE is and how to encode masks from numpy arrays, see [Mask operations]
 IoU is computed on the binary masks after RLE decoding.
 
 !!! tip
-    If your results only have bounding boxes, use bbox evaluation instead. `load_res` generates polygon segmentations from bboxes, but these are axis-aligned rectangles — not instance masks.
+    If your results only have bounding boxes, use bbox evaluation instead. `loadRes` generates polygon segmentations from bboxes, but these are axis-aligned rectangles — not instance masks.
 
 ## Keypoint evaluation
 
@@ -104,7 +104,7 @@ Similarity is measured using Object Keypoint Similarity ([OKS](https://cocodatas
 
 **Differences from bbox/segm:**
 
-Keypoint evaluation reports 10 metrics instead of 12. There is no small area range — keypoints are only meaningful on medium and large objects — and the default [`max_dets`](../api/params.md#max_dets) is `[20]` rather than `[1, 10, 100]`, so the recall rows are `AR`, `AR50`, and `AR75` rather than an `AR1`/`AR10`/`AR100` sweep. The keypoint defaults for [`area_rng`](../api/params.md#area_rng) and [`kpt_oks_sigmas`](../api/params.md#kpt_oks_sigmas) are in the Params reference. Ground truth annotations with `num_keypoints == 0` are ignored.
+Keypoint evaluation reports 10 metrics instead of 12. There is no small area range — keypoints are only meaningful on medium and large objects — and the default [`maxDets`](../api/params.md#maxdets) is `[20]` rather than `[1, 10, 100]`, so the recall rows are `AR`, `AR50`, and `AR75` rather than an `AR1`/`AR10`/`AR100` sweep. The keypoint defaults for [`areaRng`](../api/params.md#arearng) and [`kpt_oks_sigmas`](../api/params.md#kpt_oks_sigmas) are in the Params reference. Ground truth annotations with `num_keypoints == 0` are ignored.
 
 ## Oriented bounding box (OBB) evaluation
 
@@ -132,10 +132,10 @@ IoU is computed via polygon intersection of the two rotated rectangles (Sutherla
 **Differences from bbox:**
 
 - Same 12 metrics as bbox/segm
-- [`load_res`](../api/coco.md#load_res) computes `area` and an axis-aligned `bbox` from the OBB
+- [`loadRes`](../api/coco.md#loadres) computes `area` and an axis-aligned `bbox` from the OBB
 - No pycocotools equivalent exists — hotcoco defines the evaluation protocol
 
-Conversion to and from DOTA, the standard aerial-detection label format, is built in — `Dataset.from_dota()` / `to_dota()` in Python, and the same on `COCO`, `coco convert --from dota` on the CLI, and the `hotcoco::convert` functions in Rust. See [format conversion](datasets.md#dota).
+Conversion to and from DOTA, the standard aerial-detection label format, is built in — `Dataset.from_dota()` / `to_dota()` in Python, `coco convert --from dota` on the CLI, and the `hotcoco::convert` functions in Rust. See [format conversion](datasets.md#dota).
 
 ## The 12 COCO metrics
 
@@ -168,19 +168,19 @@ Modify `ev.params` before calling `evaluate()`:
     ev = COCOeval(coco_gt, coco_dt, "bbox")
 
     # Evaluate a subset of categories
-    ev.params.cat_ids = [1, 3]
+    ev.params.catIds = [1, 3]
 
     # Evaluate a subset of images
-    ev.params.img_ids = [42, 139]
+    ev.params.imgIds = [42, 139]
 
     # Custom IoU thresholds
-    ev.params.iou_thrs = [0.5, 0.75, 0.9]
+    ev.params.iouThrs = [0.5, 0.75, 0.9]
 
     # Custom max detections
-    ev.params.max_dets = [1, 10, 100]
+    ev.params.maxDets = [1, 10, 100]
 
     # Category-agnostic evaluation (pool all categories)
-    ev.params.use_cats = False
+    ev.params.useCats = False
 
     ev.evaluate()
     ev.accumulate()
@@ -207,40 +207,36 @@ Modify `ev.params` before calling `evaluate()`:
     Set `params` before `evaluate()`. `accumulate()` follows `params` as they stand but can only read matches `evaluate()` made: an IoU threshold, area range, or category added afterwards reports `-1.000` ("not computed") until you run `evaluate()` again, and a reordered grid still reads each row under its own label.
 
 !!! note
-    Changing `iou_thrs`, `max_dets`, or `area_rng` from their defaults affects what `summarize()` can display. The 12-metric output format is fixed — for example, AP50 looks for IoU=0.50 in your thresholds and shows `-1.000` if it's not there. A [`ReferenceDeviationWarning`](results.md#filtering-the-warnings) is emitted when your parameters don't match the expected defaults. Filtering by `img_ids` or `cat_ids` is safe and won't trigger warnings; `use_cats=False` pools detections across categories, which marks the run as an extension and warns.
+    Changing `iouThrs`, `maxDets`, or `areaRng` from their defaults affects what `summarize()` can display. The 12-metric output format is fixed — for example, AP50 looks for IoU=0.50 in your thresholds and shows `-1.000` if it's not there. A [`ReferenceDeviationWarning`](results.md#filtering-the-warnings) is emitted when your parameters don't match the expected defaults. Filtering by `imgIds` or `catIds` is safe and won't trigger warnings; `useCats=False` pools detections across categories, which marks the run as an extension and warns.
 
 See [Params](../api/params.md) for the full list of configurable parameters.
 
 ## Sliced evaluation
 
-`slice_by()` re-computes all summary metrics for named subsets of images — without re-running IoU computation. This is useful for comparing model performance across data splits: indoor versus outdoor, day versus night, or small versus large images.
+`slice_by()` re-computes all summary metrics for named subsets of images — without re-running IoU computation. This is useful for comparing model performance across data splits: indoor versus outdoor, day versus night, or small versus large images. It is on [`DetectionEval`](#the-native-api), hotcoco's own evaluator:
 
 ```python
-ev = COCOeval(coco_gt, coco_dt, "bbox")
-ev.evaluate()
+from hotcoco import Dataset, Predictions
+from hotcoco.detection import DetectionEval
 
-# Define slices as {name: [img_ids]}
-slices = {
-    "indoor": [42, 139, 203, ...],
-    "outdoor": [78, 412, 901, ...],
-}
+gt = Dataset.load("annotations.json")
+ev = DetectionEval("box")
+ev.update(gt, Predictions.load("detections.json"))
 
-results = ev.slice_by(slices)
+# Define slices as {name: [image ids]}
+reports = ev.slice_by({
+    "wide": [image.id for image in gt if image.width > image.height],
+    "tall": [image.id for image in gt if image.width <= image.height],
+})
 ```
 
-Each slice in `results` contains the full set of summary metrics plus a delta vs the overall baseline:
+Each slice gets a [`Report`](../api/report.md) of its own. `compute()` has the numbers over every image to compare with:
 
 ```python
-for name, sr in results.items():
-    if name == "_overall":
-        continue
-    print(f"{name}: AP={sr['AP']:.3f} (Δ{sr['delta']['AP']:+.3f})")
-```
-
-You can also pass a callable instead of a dict — it receives each image dict and returns a slice name (or `None` to skip):
-
-```python
-results = ev.slice_by(lambda img: "large" if img["width"] > 1000 else "small")
+overall = ev.compute().metrics["AP"]
+for name, report in reports.items():
+    ap = report.metrics["AP"]
+    print(f"{name}: AP={ap:.3f} (Δ{ap - overall:+.3f})")
 ```
 
 ### From the CLI
@@ -259,18 +255,18 @@ coco eval --gt annotations.json --dt detections.json --slices slices.json
 from hotcoco import COCO, StreamingEval
 
 coco_gt = COCO("instances_val2017.json")
-se = StreamingEval(coco_gt.load_cats(coco_gt.get_cat_ids()), iou_type="bbox")
+se = StreamingEval(coco_gt.loadCats(coco_gt.getCatIds()), iou_type="bbox")
 
 for image_ids, predictions in validation_loader:   # one detector batch
-    gt_anns = coco_gt.load_anns(coco_gt.get_ann_ids(img_ids=image_ids))
-    se.update(coco_gt.load_imgs(image_ids), gt_anns, predictions)   # matched now
+    gt_anns = coco_gt.loadAnns(coco_gt.getAnnIds(imgIds=image_ids))
+    se.update(coco_gt.loadImgs(image_ids), gt_anns, predictions)   # matched now
 
 ev = se.finalize()
 ev.accumulate()
 ev.summarize()
 ```
 
-`predictions` is the batch's detections as one list of dicts in the shape `load_res()` accepts — `image_id`, `category_id`, `bbox`, and `score` — or as the `(N, 7)` float array `load_res()` accepts, `float32` straight from the detector included, which skips building a dict per detection. Each batch runs through the same code `evaluate()` runs, so the numbers are identical to a batch run over the same annotations, whatever order the images arrive in and however they are batched. Memory stays at about 20 bytes per detection instead of an epoch's worth of prediction dicts. The same recipe evaluates a stored results file in chunks when it is too large to load at once.
+`predictions` is the batch's detections as one list of dicts in the shape `loadRes()` accepts — `image_id`, `category_id`, `bbox`, and `score` — or as the `(N, 7)` float array `loadRes()` accepts, `float32` straight from the detector included, which skips building a dict per detection. Each batch runs through the same code `evaluate()` runs, so the numbers are identical to a batch run over the same annotations, whatever order the images arrive in and however they are batched. Memory stays at about 20 bytes per detection instead of an epoch's worth of prediction dicts. The same recipe evaluates a stored results file in chunks when it is too large to load at once.
 
 ### What `update()` costs
 
@@ -305,16 +301,16 @@ A `StreamingEval` also pickles, so a metric object that holds one can be checkpo
 
 hotcoco runs its parallel work on one thread pool per process, sized the first time it is used from the `RAYON_NUM_THREADS` environment variable, or from the CPU count when that is unset. Under DDP every rank on a node evaluates at the same time, each with a pool the size of the whole node. Set `RAYON_NUM_THREADS` to the node's cores divided by its ranks before the first evaluation to split them between the ranks. The [API reference](../api/cocoeval.md#merge) has the merge rules.
 
-Analyses that need per-image records — TIDE, the confusion matrix, per-image diagnostics — need a batch `COCOeval`; the [API reference](../api/cocoeval.md#streamingeval) has what the finalized evaluator supports and the restrictions.
+Analyses that need the boxes — TIDE, the confusion matrix, per-image diagnostics — need a [`DetectionEval`](#in-a-validation-loop) with `keep_inputs=True`; the [API reference](../api/cocoeval.md#streamingeval) has what the finalized evaluator supports and the restrictions.
 
 ## The native API
 
 !!! note "Preview"
     New in 1.6. Names, arguments, and return shapes might change before 2.0;
     see [Stability and versions](../getting-started/stability.md). `COCO` and
-    `COCOeval` are unchanged and remain the stable API.
+    `COCOeval` stay, with pycocotools' names.
 
-The preceding sections use the pycocotools surface. hotcoco's own API loads
+Most of the preceding sections use the pycocotools surface. hotcoco's own API loads
 the ground truth and the predictions separately, takes them in as many updates
 as suit, and returns one [`Report`](../api/report.md). The numbers are
 `COCOeval`'s.
@@ -346,7 +342,7 @@ ev = DetectionEval("box")
 ev.update(gt.filter(labels=1), pred.filter(labels=1))
 ```
 
-[Dataset operations](datasets.md#the-preview-data-model) covers `Dataset` and
+[Dataset operations](datasets.md) covers `Dataset` and
 `Predictions` on their own.
 
 ### In a validation loop

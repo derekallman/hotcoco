@@ -81,7 +81,8 @@ each class are additions.
 
 ## Evaluate without PNG files
 
-The PNG round trip is a packaging choice, not part of the metric. A
+The PNG round trip is a packaging choice, not part of the metric. In a validation loop,
+[`update`](#evaluate-from-a-validation-loop) takes the maps as arrays. A
 detection-style dataset whose annotations carry masks — RLE or polygon, one
 annotation per segment, `iscrowd` where it applies — evaluates directly:
 
@@ -89,10 +90,10 @@ annotation per segment, `iscrowd` where it applies — evaluates directly:
 from hotcoco import COCO, panoptic
 
 gt = COCO("instances_panoptic.json")          # one annotation per segment, with masks
-pred = gt.load_res("segments.json")           # the same shape; scores are ignored
+pred = gt.loadRes("segments.json")           # the same shape; scores are ignored
 
 ev = panoptic.PanopticEval(gt, pred)
-ev.run()
+print(ev.compute())
 ```
 
 Masks are rasterized onto the image's `height × width`, later annotations
@@ -183,7 +184,8 @@ lets a ground-truth one through.
 ## The report
 
 `compute()` returns a [`Report`](../api/report.md), the result every family
-returns; `results()` is panopticapi's dict with the counts added:
+returns, with the TP, FP, and FN counts left to
+[`eval_imgs`](#per-image-matches):
 
 ```python
 report = ev.compute()
@@ -202,10 +204,9 @@ dataset, is `None`.
 
 `ev.eval_imgs` keeps what the matcher decided in each image, by segment id —
 the panoptic counterpart of detection's `evalImgs`. The images where the model
-missed the most segments:
+missed the most segments, once `compute()` has run:
 
 ```python
-ev.evaluate()
 worst = sorted(ev.eval_imgs, key=lambda r: len(r["missed"]), reverse=True)
 for r in worst[:5]:
     print(r["image_id"], len(r["missed"]), "missed,", len(r["false_positives"]), "false positives")
@@ -223,11 +224,12 @@ written in Python starts from the same matches — see
 ### mIoU from the same pixels
 
 Panoptic papers report mIoU beside PQ: the panoptic prediction scored as a
-semantic one. `report()` carries it, with no second pass over the pixels:
+semantic one. The report carries it, with no second pass over the pixels:
 
 ```python
-r["metrics"]["mIoU"], r["metrics"]["fwIoU"], r["metrics"]["mAcc"], r["metrics"]["aAcc"], r["metrics"]["mDice"]
-r["per_class"]["person"]["IoU"]
+m = report.metrics
+m["mIoU"], m["fwIoU"], m["mAcc"], m["aAcc"], m["mDice"]
+report.per_class["person"]["IoU"]
 ```
 
 The conversion is the one Mask2Former's and Panoptic-DeepLab's evaluation
@@ -255,11 +257,11 @@ Both are in the [CLI reference](../cli.md#coco-panoptic-eval).
 A predicted segment listed in the JSON but absent from its PNG, a PNG id
 missing from the JSON, a prediction with a category the ground truth does not
 define, and a ground-truth image with no prediction are all errors, raised
-from `evaluate()` with the image id. A ground-truth PNG id with no JSON entry
+from `compute()` with the image id. A ground-truth PNG id with no JSON entry
 is accepted and treated as neither a segment nor void, as the reference does.
 
 Where panopticapi would divide by zero — a things or stuff split with no
-evaluable category — hotcoco reports `-1.0` with `n = 0` instead of failing.
+evaluable category — hotcoco reports `None` and leaves the split out of `per_group` instead of failing.
 
 ## Verification
 

@@ -78,11 +78,11 @@ from hotcoco import COCO
 
 coco = COCO("instances_val2017.json", image_dir="/data/coco/val2017/")
 
-# Pass a path — auto-loaded via load_res()
+# Pass a path — auto-loaded via loadRes()
 coco.browse(dt="bbox_results.json")
 
 # Or pass a COCO object you already have
-results = coco.load_res("bbox_results.json")
+results = coco.loadRes("bbox_results.json")
 coco.browse(dt=results)
 ```
 
@@ -206,7 +206,7 @@ When you pass detection results, the browse server adds an interactive
 pills in the sidebar.
 
 ```python
-ev = COCOeval(coco, coco.load_res("results.json"), "bbox")
+ev = COCOeval(coco, coco.loadRes("results.json"), "bbox")
 ev.evaluate()
 
 coco.browse(eval=ev, image_dir="images/")

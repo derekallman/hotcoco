@@ -20,7 +20,7 @@ and vernier 0.6.2.
 | **Confusion matrix** | No | No | Yes | Yes | Yes — cross-category, configurable threshold |
 | **Calibration** | No | No | No | Yes — ECE/MCE | Yes — ECE/MCE, reliability curve |
 | **F-scores** | No | No | No | No | Yes — F-beta at any β |
-| **Per-class AP** | Manual only | Yes — via `extended_metrics` | Yes — `per_category_stats()` | Yes — `per_class` table | Built-in via `get_results(per_class=True)` |
+| **Per-class AP** | Manual only | Yes — via `extended_metrics` | Yes — `per_category_stats()` | Yes — `per_class` table | Built-in via `Report.per_class` |
 | **Model comparison** | No | No | No | No | Yes — bootstrap CIs per metric |
 | **Dataset operations** | No | No | No | No | Yes — filter, merge, split, sample, stats |
 | **Format conversion** | No | No | No | No | Yes — COCO ↔ YOLO, VOC, CVAT, DOTA, Open Images CSV |

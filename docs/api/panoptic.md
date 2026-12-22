@@ -74,11 +74,15 @@ signatures and return shapes.
 | `reference_deviations()` | `list[str]` | Why this run is not comparable to panopticapi; empty when it is |
 | `provenance()` | `str` | `"parity_verified"` or `"extension"` |
 
+!!! warning "One way to read a run in 2.0"
+    `compute()` is the reader that stays. `evaluate()`, `run()`, `summarize()`,
+    `summary_lines()`, `stats`, `results()`, `report()`, `reference_deviations()`, and
+    `provenance()` [go away in
+    2.0](../getting-started/stability.md#names-that-go-away-in-20), and each use gives a
+    `HotcocoDeprecationWarning`.
+
 `stats`, `eval_imgs`, `summarize()`, `summary_lines()`, `results()`, and
-`report()` raise `RuntimeError` before `evaluate()`. `compute()` replaces the
-readers among them: `summarize()`, `summary_lines()`, `stats`, `report()`,
-`reference_deviations()`, and `provenance()` keep working through 1.5 and warn
-from 1.6.
+`report()` raise `RuntimeError` before `compute()` or `evaluate()` has run.
 
 In Rust the same names return `Result` where Python raises on bad input;
 before `run()`, `results()` and `report()` are `Error::InvalidState`, and
@@ -153,7 +157,7 @@ The evaluator is then as it was before the call.
 ### `eval_imgs`
 
 What the matcher decided in each image — the panoptic counterpart of
-[`COCOeval.eval_imgs`](cocoeval.md#eval_imgs), and the records the per-class
+[`COCOeval.evalImgs`](cocoeval.md#eval_imgs), and the records the per-class
 counts are summed from. This attribute is provisional, like the
 [matchers](primitives.md#match_segments) whose output it holds.
 
@@ -194,7 +198,7 @@ the images that come without ids from 1.
 
 Each read of `eval_imgs` converts every record to Python, so bind it once
 (`records = ev.eval_imgs`) rather than indexing the attribute in a loop, as with
-`COCOeval.eval_imgs`.
+`COCOeval.evalImgs`.
 
 ### `results()`
 
@@ -258,7 +262,7 @@ defaults.
 ["PQ", "SQ", "RQ", "PQ_th", "SQ_th", "RQ_th", "PQ_st", "SQ_st", "RQ_st"]
 ```
 
-The order of `stats` and the keys of `report()["metrics"]`.
+The headline keys of `Report.metrics`, and the order of `stats`.
 
 ---
 

@@ -539,7 +539,7 @@ coco convert --from oid --to coco \
 
 Detections are a Python-side step: the CLI converts annotation files, but
 pairing an Open Images predictions CSV with its ground truth needs
-[`load_res_oid`](api/coco.md#load_res_oid).
+[`Predictions.from_oid`](guide/datasets.md#open-images).
 
 ---
 

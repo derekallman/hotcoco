@@ -105,7 +105,8 @@ RF-DETR's default backend is `"vernier"`. Its parity tests require every backend
 Ultralytics implements its own evaluation metrics internally and does not use pycocotools or faster-coco-eval, so `init_as_pycocotools()` has no effect. To get authoritative COCO numbers from a Ultralytics run — for papers, leaderboards, or comparison against other frameworks — export the predictions and evaluate with hotcoco separately:
 
 ```python
-from hotcoco import COCO, COCOeval
+from hotcoco import Dataset, Predictions
+from hotcoco.detection import DetectionEval
 
 # Run Ultralytics validation to generate a predictions file
 from ultralytics import YOLO
@@ -114,12 +115,12 @@ model.val(data="coco.yaml", save_json=True)
 # → runs/detect/val/predictions.json
 
 # Evaluate with hotcoco
-coco_gt = COCO("annotations/instances_val2017.json")
-coco_dt = coco_gt.load_res("runs/detect/val/predictions.json")
-
-ev = COCOeval(coco_gt, coco_dt, "bbox")
-ev.run()
-ev.get_results()
+ev = DetectionEval("box")
+ev.update(
+    Dataset.load("annotations/instances_val2017.json"),
+    Predictions.load("runs/detect/val/predictions.json"),
+)
+print(ev.compute())
 ```
 
 This gives you access to hotcoco's full feature set (TIDE analysis, per-class AP, confusion matrix, results export) on top of Ultralytics predictions.

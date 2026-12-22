@@ -46,6 +46,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   `COCOeval`, `Params`, and `mask`, and the panoptic and semantic readers that `compute()`
   replaces; no pycocotools or lvis-api name warns. The list is in the docs, under
   [Stability and versions](https://derekallman.github.io/hotcoco/getting-started/stability/#names-that-go-away-in-20).
+- **`plot.per_category_ap` draws the `Report` of a `DetectionEval`**, as well as the dict
+  from `COCOeval.results(per_class=True)`.
 
 ### Changed
 

@@ -2,15 +2,15 @@
 
 Evaluation parameters. Created automatically by `COCOeval`, but can be modified before calling `evaluate()`.
 
-The properties have pycocotools' camelCase names. The snake_case spellings, such as `max_dets`, go away in 2.0, except on the evaluator `LVISEval` makes. See [Method naming](../getting-started/migration.md#method-naming). `iouThrs` and `recThrs` return numpy arrays, as they are in pycocotools; `iou_thrs` and `rec_thrs` return lists. The arrays are read-only copies, so an edit in place raises `ValueError`: assign an edited copy back instead.
+The properties have pycocotools' names. The snake_case spellings, such as `max_dets`, go away in 2.0, except on the evaluator `LVISEval` makes. In Rust, the fields are snake_case. See [Method naming](../getting-started/migration.md#method-naming). `iouThrs` and `recThrs` return numpy arrays, as they are in pycocotools; `iou_thrs` and `rec_thrs` return lists. The arrays are read-only copies, so an edit in place raises `ValueError`: assign an edited copy back instead.
 
 === "Python"
 
     ```python
     ev = COCOeval(coco_gt, coco_dt, "bbox")
-    ev.params.max_dets = [1, 10, 100]
-    ev.params.area_rng = [[0, 10000000000]]
-    ev.params.area_rng_lbl = ["all"]
+    ev.params.maxDets = [1, 10, 100]
+    ev.params.areaRng = [[0, 10000000000]]
+    ev.params.areaRngLbl = ["all"]
     ```
 
 === "Rust"
@@ -44,7 +44,7 @@ You rarely need to construct `Params` directly — `COCOeval` creates one automa
 
 ## Properties
 
-### `iou_type`
+### `iouType`
 
 Evaluation type.
 
@@ -58,7 +58,7 @@ Evaluation type.
 
 ---
 
-### `img_ids`
+### `imgIds`
 
 Image IDs to evaluate. Empty list means all images.
 
@@ -69,7 +69,7 @@ Image IDs to evaluate. Empty list means all images.
 
 ---
 
-### `cat_ids`
+### `catIds`
 
 Category IDs to evaluate. Empty list means all categories.
 
@@ -80,33 +80,33 @@ Category IDs to evaluate. Empty list means all categories.
 
 ---
 
-### `iou_thrs`
+### `iouThrs`
 
 IoU thresholds for evaluation.
 
 | | Python | Rust |
 |---|---|---|
-| **Type** | `list[float]` | `Vec<f64>` |
+| **Type** | `numpy.ndarray` | `Vec<f64>` |
 | **Default** | `[0.5, 0.55, 0.6, ..., 0.95]` (10 values) | Same |
 
-A grid is stored and evaluated exactly as given, as pycocotools does. That includes the default grid rounded through `float32`, which is what `torch.linspace(...).tolist()` returns and what torchmetrics hands every COCO backend: every point sits within about 4e-8 of the default. The rounding is not harmless. An IoU or recall `k / n` that lands exactly on a grid point is excluded by a point one ulp higher, so on a category with 20 ground truths a `float32` recall grid moves some precision cells by up to 0.33. pycocotools moves the same cells, so such a grid counts as the default: `reference_deviations()` does not list it, `summarize()` does not warn, and `provenance()` stays `'parity_verified'`. The allowance is 1e-6 per point, a few `float32` ulps and far below any deliberate edit to a grid; a grid further off than that is a deviation, and so is one on which `summarize()` cannot find 0.5 or 0.75 for `AP50` and `AP75` (those two are exact in `float32`, so a `torch.linspace` grid keeps them). Pass a `float64` grid, such as `numpy.linspace(0.5, 0.95, 10)`, for the numbers on the exact default grid.
+A grid is stored and evaluated exactly as given, as pycocotools does. That includes the default grid rounded through `float32`, which is what `torch.linspace(...).tolist()` returns and what torchmetrics hands every COCO backend: every point sits within about 4e-8 of the default. The rounding is not harmless. An IoU or recall `k / n` that lands exactly on a grid point is excluded by a point one ulp higher, so on a category with 20 ground truths a `float32` recall grid moves some precision cells by up to 0.33. pycocotools moves the same cells, so such a grid counts as the default: `summarize()` does not warn, and the run stays [`"parity_verified"`](../guide/results.md#check-provenance-before-you-publish-a-number). The allowance is 1e-6 per point, a few `float32` ulps and far below any deliberate edit to a grid; a grid further off than that is a deviation, and so is one on which `summarize()` cannot find 0.5 or 0.75 for `AP50` and `AP75` (those two are exact in `float32`, so a `torch.linspace` grid keeps them). Pass a `float64` grid, such as `numpy.linspace(0.5, 0.95, 10)`, for the numbers on the exact default grid.
 
 ---
 
-### `rec_thrs`
+### `recThrs`
 
 Recall thresholds for precision interpolation.
 
 | | Python | Rust |
 |---|---|---|
-| **Type** | `list[float]` | `Vec<f64>` |
+| **Type** | `numpy.ndarray` | `Vec<f64>` |
 | **Default** | `[0.0, 0.01, 0.02, ..., 1.0]` (101 values) | Same |
 
-Stored and evaluated as given, like [`iou_thrs`](#iou_thrs), including a `float32`-rounded copy of the default grid.
+Stored and evaluated as given, like [`iouThrs`](#iouthrs), including a `float32`-rounded copy of the default grid.
 
 ---
 
-### `max_dets`
+### `maxDets`
 
 Maximum detections per image. The summary metrics report results at each of these thresholds.
 
@@ -118,7 +118,7 @@ Maximum detections per image. The summary metrics report results at each of thes
 
 ---
 
-### `area_rng`
+### `areaRng`
 
 Area ranges for size-based evaluation. Each range is `[min_area, max_area]` in square pixels (pixel area).
 
@@ -132,7 +132,7 @@ The defaults correspond to: all, small (area < 32² px²), medium (32² ≤ area
 
 ---
 
-### `area_rng_lbl`
+### `areaRngLbl`
 
 Labels for the area ranges.
 
@@ -144,7 +144,7 @@ Labels for the area ranges.
 
 ---
 
-### `use_cats`
+### `useCats`
 
 Whether to evaluate per-category. When `False`, all detections and ground truth annotations are pooled regardless of category label.
 
@@ -175,6 +175,8 @@ Default values (nose, eyes, ears, shoulders, elbows, wrists, hips, knees, ankles
 
 ### `expand_dt`
 
+[Goes away in 2.0](../getting-started/stability.md#names-that-go-away-in-20), with `COCOeval(oid_style=True)`: use [`DetectionEval(protocol="openimages", expand_dt=True)`](detection.md#open-images).
+
 Whether to expand detection annotations up the category hierarchy in Open Images mode. When `True`, a "Dog" detection is also propagated as an "Animal" detection (if Animal is an ancestor of Dog). Each detection expands at its own score: a cat@0.3 and a dog@0.9 on one box become two "Animal" detections, at 0.3 and 0.9.
 
 Only has an effect when `oid_style=True` and a `Hierarchy` is attached to the evaluator. Default is `False` — only GT annotations are expanded.
@@ -187,5 +189,5 @@ Only has an effect when `oid_style=True` and a `Hierarchy` is attached to the ev
 ```python
 ev = COCOeval(coco_gt, coco_dt, "bbox", oid_style=True, hierarchy=h)
 ev.params.expand_dt = True
-ev.run()
+ev.evaluate()
 ```

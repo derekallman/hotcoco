@@ -8,7 +8,7 @@ Run COCO evaluation to compute AP/AR metrics.
     from hotcoco import COCO, COCOeval
 
     coco_gt = COCO("instances_val2017.json")
-    coco_dt = coco_gt.load_res("detections.json")
+    coco_dt = coco_gt.loadRes("detections.json")
 
     ev = COCOeval(coco_gt, coco_dt, "bbox")
     ev.evaluate()
@@ -53,11 +53,11 @@ Run COCO evaluation to compute AP/AR metrics.
     | Parameter | Type | Default | Description |
     |-----------|------|---------|-------------|
     | `coco_gt` | `COCO` | — | Ground truth COCO object |
-    | `coco_dt` | `COCO` | — | Detections COCO object (from `load_res`) |
+    | `coco_dt` | `COCO` | — | Detections COCO object (from `loadRes`) |
     | `iou_type` | `str` | — | `"bbox"`, `"segm"`, `"keypoints"`, or `"obb"` |
-    | `lvis_style` | `bool` | `False` | Enable LVIS federated evaluation mode |
-    | `oid_style` | `bool` | `False` | Enable Open Images evaluation mode (IoU=0.5, group-of matching) |
-    | `hierarchy` | <code>Hierarchy &#124; None</code> | `None` | Category hierarchy for GT expansion in OID mode |
+    | `lvis_style` | `bool` | `False` | Enable LVIS federated evaluation mode. Goes away in 2.0: use [`LVISEval`](#lviseval) |
+    | `oid_style` | `bool` | `False` | Enable Open Images evaluation mode (IoU=0.5, group-of matching). Goes away in 2.0: use [`DetectionEval(protocol="openimages")`](detection.md#open-images) |
+    | `hierarchy` | <code>Hierarchy &#124; None</code> | `None` | Category hierarchy for GT expansion in OID mode. Goes away with `oid_style` |
 
     !!! note "pycocotools keyword spellings"
         pycocotools spells the constructor keywords `cocoGt`, `cocoDt`, and
@@ -67,8 +67,8 @@ Run COCO evaluation to compute AP/AR metrics.
 
     !!! note "`segm` needs image sizes"
         With `iou_type="segm"`, every image holding a polygon or box annotation
-        the evaluation covers — in `params.img_ids` and, with `use_cats` on,
-        `params.cat_ids` — must carry `height` and `width`, or `evaluate()`
+        the evaluation covers — in `params.imgIds` and, with `useCats` on,
+        `params.catIds` — must carry `height` and `width`, or `evaluate()`
         raises `ValueError` naming the images. A polygon drawn onto an image of
         unknown size is an empty mask, which would score as AP 0 with nothing
         to say why; pycocotools raises `KeyError` at the same point. RLE
@@ -76,7 +76,7 @@ Run COCO evaluation to compute AP/AR metrics.
         reads the fields.
 
     !!! note "A NaN score is an error, and so is a NaN box in a box run"
-        `evaluate()` raises the `ValueError` that `load_res()` raises for a
+        `evaluate()` raises the `ValueError` that `loadRes()` raises for a
         detection with a NaN score, so a results set built from a dataset dict —
         the way torchmetrics builds one — gets the same check. A `bbox` run also
         raises for a detection box that holds NaN, which can score as a perfect
@@ -190,24 +190,21 @@ Three limits follow from repeating the run:
 
 ---
 
-### `eval_imgs`
+### `evalImgs` {#eval_imgs}
 
-Per-image, per-category, per-area-range evaluation results, populated after `evaluate()`. There are two layouts of the same records:
+Per-image, per-category, per-area-range evaluation results, populated after `evaluate()`. It is pycocotools' list: `K * A * I` entries,
+category by area range by image, `None` where an image has nothing of the category, so
+`np.asarray(ev.evalImgs).reshape(K, A, I)` works.
 
-| Attribute | Layout |
-|---|---|
-| `eval_imgs` | One record per image, category, and area range that has a ground truth or a detection. The one to iterate |
-| `evalImgs` | pycocotools' list: `K * A * I` entries, category by area range by image, `None` where an image has nothing of the category, so `np.asarray(ev.evalImgs).reshape(K, A, I)` works |
-
-On a dataset with many categories nearly all of `evalImgs` is `None`: Objects365
-has 29 million slots for about 800 thousand records. Read it when code written
-for pycocotools needs the layout, and `eval_imgs` otherwise. In Rust,
+On a dataset with many categories nearly all of it is `None`: Objects365 has 29 million
+slots for about 800 thousand records. `eval_imgs`, which
+[goes away in 2.0](../getting-started/migration.md#method-naming), is the same list
+without the empty slots. In Rust, `eval_imgs()` has no empty slots and
 `eval_imgs_grid()` returns the pycocotools layout.
 
 === "Python"
 
     ```python
-    eval_imgs: list[dict]
     evalImgs: list[dict | None]
     ```
 
@@ -218,7 +215,7 @@ for pycocotools needs the layout, and `eval_imgs` otherwise. In Rust,
     fn eval_imgs_grid(&self) -> Vec<Option<&EvalImg>>
     ```
 
-Each entry is a dict whose keys match pycocotools' `evalImgs` — `image_id` and
+Each record is a dict whose keys match pycocotools' `evalImgs` — `image_id` and
 `category_id` in snake_case, everything else camelCase (there are no snake_case
 variants of the camelCase keys):
 
@@ -312,23 +309,12 @@ For worked examples, see [Precision and recall arrays](../guide/results.md#preci
 
 ## Methods
 
-!!! note "Call order"
-    `get_results()`, `print_results()`, `summary_lines()`, `report()`, `results()`, and
-    `save_results()` read the summary, so call them after `summarize()` (or `run()`).
-    `report()`, `results()`, and `save_results()` raise `RuntimeError` otherwise;
-    `get_results()` and `print_results()` return nothing and emit a `CallOrderWarning`.
-
-    A summary describes one run: the last `evaluate()`, then `accumulate()` and
-    `summarize()`, under `params` as they stood. A later `evaluate()` or
-    `accumulate()`, or a change to `params`, retires it, and these methods wait
-    for the steps after it to run again rather than report the earlier run.
-    `f_scores()` reads `accumulate()` the same way, and each warning says which
-    steps to run. The `stats` and `eval` attributes keep the last values computed,
-    as pycocotools' do, and `summarize()` and `summary_lines()` still report the
-    last `accumulate()`, with a `CallOrderWarning` when it is not the current run's.
-
-    `metric_keys()`, `metric_defs()`, `provenance()`, `is_benchmark_standard()`, and
-    `reference_deviations()` read only the configuration and work before `evaluate()`.
+Call `evaluate()`, then `accumulate()`, then `summarize()`. A later `evaluate()` or
+`accumulate()`, or a change to `params`, retires the summary. The `stats` and `eval`
+attributes keep the last values computed, as pycocotools' do, and `summarize()` still
+reports the last `accumulate()`, with a
+[`CallOrderWarning`](../guide/results.md#filtering-the-warnings) when it is not the
+current run's.
 
 ### `evaluate`
 
@@ -338,7 +324,7 @@ evaluate() -> None
 
 Run per-image evaluation. Matches detections to ground truth annotations using greedy matching sorted by confidence. Must be called before `accumulate()`.
 
-Populates `eval_imgs`.
+Populates `evalImgs`.
 
 ---
 
@@ -374,10 +360,10 @@ summarize() -> None
 
 Compute and print the standard COCO metrics. Populates `stats`.
 
-The table goes through Python's `sys.stdout`, so `contextlib.redirect_stdout` captures or silences it, and it shows in a notebook cell. To skip printing altogether, call [`summary_lines`](#summary_lines) instead. A library that embeds hotcoco and wants neither the table nor the non-default-parameter warnings should use it, and read what the warnings would have said from [`reference_deviations`](#reference_deviations). The two agree unless `params` were edited after `accumulate()`: the warnings describe the params the table was accumulated under.
+The table goes through Python's `sys.stdout`, so `contextlib.redirect_stdout` captures or silences it, and it shows in a notebook cell. A library that embeds hotcoco and wants no table can use [`DetectionEval`](detection.md), whose `compute()` prints nothing.
 
 !!! warning "Non-default parameters"
-    `summarize()` uses a fixed display format that assumes default `iou_thrs`, `max_dets`, and `area_rng_lbl`. If you've changed any of these, a [`ReferenceDeviationWarning`](../guide/results.md#filtering-the-warnings) is emitted (catchable with `warnings.catch_warnings`, visible in Jupyter) and some metrics might show `-1.000` (for example, AP50 when `iou_thrs` doesn't include 0.50). The `stats` array always has 12 entries (10 for keypoints) regardless of your parameters. `-1.000` always means "not computed for this configuration" — an unknown area label or max-dets value degrades to `-1.0` rather than silently substituting the `"all"` slice.
+    `summarize()` uses a fixed display format that assumes default `iouThrs`, `maxDets`, and `areaRngLbl`. If you've changed any of these, a [`ReferenceDeviationWarning`](../guide/results.md#filtering-the-warnings) is emitted (catchable with `warnings.catch_warnings`, visible in Jupyter) and some metrics might show `-1.000` (for example, AP50 when `iouThrs` doesn't include 0.50). The `stats` array always has 12 entries (10 for keypoints) regardless of your parameters. `-1.000` always means "not computed for this configuration" — an unknown area label or max-dets value degrades to `-1.0` rather than silently substituting the `"all"` slice.
 
 Prints 12 lines for bbox/segm (10 for keypoints):
 
@@ -388,6 +374,31 @@ Prints 12 lines for bbox/segm (10 for keypoints):
 ```
 
 ---
+
+## Readers and analyses
+
+!!! warning "These go away in 2.0"
+    None is a pycocotools name, and each one gives a
+    [`HotcocoDeprecationWarning`](../guide/results.md#filtering-the-warnings) that says
+    what to use. The [`Report`](report.md) from
+    [`DetectionEval.compute()`](detection.md#compute) replaces the readers, and
+    `DetectionEval` has the analyses under the same names. The
+    [full list](../getting-started/stability.md#names-that-go-away-in-20) has each one.
+    `run()`, `get_results()`, and `print_results()` are lvis-api's, so the evaluator
+    [`LVISEval`](#lviseval) makes keeps them.
+
+!!! note "Call order"
+    `get_results()`, `print_results()`, `summary_lines()`, `report()`, `results()`, and
+    `save_results()` read the summary, so call them after `summarize()` (or `run()`).
+    `report()`, `results()`, and `save_results()` raise `RuntimeError` otherwise;
+    `get_results()` and `print_results()` return nothing and emit a `CallOrderWarning`.
+    Once a later step retires the summary, they wait for the steps after it to run again
+    rather than report the earlier run. `f_scores()` reads `accumulate()` the same way,
+    and each warning says which steps to run. `summary_lines()` reports what
+    `summarize()` does.
+
+    `metric_keys()`, `metric_defs()`, `provenance()`, `is_benchmark_standard()`, and
+    `reference_deviations()` read only the configuration and work before `evaluate()`.
 
 ### `run`
 
@@ -463,7 +474,7 @@ ev.run()
 ev.get_results()   # {"AP": 0.578, "AP50": 0.861, ...}
 ```
 
-For prefixed and per-class keys and how they feed an experiment tracker, see
+To log metrics from the native API, see
 [Logging metrics](../guide/results.md#logging-metrics).
 
 ---
@@ -543,9 +554,9 @@ This is the shape every hotcoco metric family reports in, so code that renders a
 | `"task"` | `str` | `"detection"`. |
 | `"provenance"` | `str` | `"parity_verified"` or `"extension"` — see [Provenance](#provenance-values). |
 | `"metrics"` | `dict[str, float]` | Summary metrics keyed by name. |
-| `"per_class"` | `dict[str, dict[str, float]]` | `{class_name: {"AP": ..., "AR": ...}}`, over every IoU threshold at the largest `max_dets`. Open Images has `"AP"` alone. |
+| `"per_class"` | `dict[str, dict[str, float]]` | `{class_name: {"AP": ..., "AR": ...}}`, over every IoU threshold at the largest `maxDets`. Open Images has `"AP"` alone. |
 | `"per_group"` | `dict[str, dict[str, float]]` | LVIS frequency buckets in LVIS mode; empty otherwise. |
-| `"curves"` | `dict[str, list[float]]` | One aggregate precision-recall curve per IoU threshold (`"pr@0.50"`, `"pr@0.55"`, ...), averaged over categories at `area="all"` and the largest `max_dets`, plus the shared `"rec_thrs"` x-axis. |
+| `"curves"` | `dict[str, list[float]]` | One aggregate precision-recall curve per IoU threshold (`"pr@0.50"`, `"pr@0.55"`, ...), averaged over categories at `area="all"` and the largest `maxDets`, plus the shared `"rec_thrs"` x-axis. |
 | `"params"` | `dict` | The evaluation parameters used. |
 
 ```python
@@ -576,8 +587,8 @@ For plotting `curves`, see
 provenance() -> str
 ```
 
-Return the same value as `report()["provenance"]`, read from the configuration alone.
-See [Checking before you evaluate](../guide/results.md#checking-before-you-evaluate).
+Return the same value as `report()["provenance"]`, read from the configuration alone,
+so it works before `evaluate()`.
 
 ---
 
@@ -589,8 +600,7 @@ is_benchmark_standard() -> bool
 
 Return `True` exactly when `provenance()` is `"parity_verified"`. Any other value —
 including a variant added in a future release — reads as `False`, so a renderer that
-checks this predicate caveats unknown provenance rather than passing it through. See
-[Checking before you evaluate](../guide/results.md#checking-before-you-evaluate).
+checks this predicate caveats unknown provenance rather than passing it through.
 
 ---
 
@@ -602,7 +612,7 @@ reference_deviations() -> list[str]
 
 Return one human-readable sentence per way this run departs from the reference
 configuration, empty exactly when `provenance()` is `"parity_verified"`. See
-[Checking before you evaluate](../guide/results.md#checking-before-you-evaluate).
+[Why a run is an extension](../guide/results.md#why-a-run-is-an-extension).
 
 ---
 
@@ -661,7 +671,8 @@ Serialized, the dict looks like this:
 }
 ```
 
-For a worked example, see [Saving results to JSON](../guide/results.md#saving-results-to-json).
+The native [`Report.save`](report.md#save) writes a fuller file; see
+[Saving results to JSON](../guide/results.md#saving-results-to-json).
 
 ---
 
@@ -706,7 +717,7 @@ This method is **standalone** — no `evaluate()` call is needed first. Like `ev
 | Parameter | Type | Default | Description |
 |-----------|------|---------|-------------|
 | `iou_thr` | `float` | `0.5` | IoU threshold for a DT↔GT match |
-| `max_det` | `int \| None` | largest `params.max_dets` value | Max detections per image by score |
+| `max_det` | `int \| None` | largest `params.maxDets` value | Max detections per image by score |
 | `min_score` | `float \| None` | `None` | Discard detections below this confidence before `max_det` truncation |
 
 **Returns** a dict with:
@@ -742,7 +753,7 @@ Decompose detection errors into six TIDE error types ([Bolya et al., ECCV 2020](
 
 Requires `evaluate()` to have been called first, and describes that run:
 `params` edited afterwards apply to the next `evaluate()`. Raises `ValueError`
-after a run with `use_cats` off, which has no categories to classify by.
+after a run with `useCats` off, which has no categories to classify by.
 
 **Parameters:**
 
@@ -917,27 +928,28 @@ For a full walkthrough, see [Per-image diagnostics and label error detection](..
 ## LVIS evaluation
 
 These three names are drop-in replacements for the `lvis-api` package, so Detectron2
-and MMDetection pipelines run unchanged. For the federated protocol, see
+and MMDetection pipelines run unchanged. They are permanent, and so are lvis-api's
+snake_case names on what they return. For the federated protocol, see
 [LVIS evaluation](../guide/lvis-open-images.md#lvis-evaluation); for redirecting an
 existing `from lvis import ...` pipeline, see
 [LVIS-based pipelines](../guide/frameworks.md#lvis-based-pipelines).
 
-### `LVISeval`
+### `LVISEval`
 
 ```python
-hotcoco.LVISeval(gt: COCO, dt: COCO, iou_type: str = "segm") -> COCOeval
+hotcoco.LVISEval(gt: COCO, dt: COCO, iou_type: str = "segm") -> COCOeval
 ```
 
-Returns a `COCOeval` configured for federated evaluation — equivalent to
-`COCOeval(gt, dt, iou_type, lvis_style=True)`. Supports `run()`,
+Returns a `COCOeval` configured for federated evaluation, with lvis-api's `run()`,
 `print_results()`, and `get_results()`, which is what those pipelines call.
-The default `iou_type` is `"segm"`, matching `lvis-api`.
-
-`LVISEval` (capital E) is an alias: that is the spelling `lvis-api` exports and
-the one `from lvis import LVISEval` expects.
+The default `iou_type` is `"segm"`, matching `lvis-api`. `LVISeval` is another
+spelling of the same function.
 
 ```python
-ev = LVISeval(lvis_gt, lvis_dt, "segm")
+from hotcoco import LVIS, LVISEval, LVISResults
+
+lvis_gt = LVIS("lvis_v1_val.json")
+ev = LVISEval(lvis_gt, LVISResults(lvis_gt, "detections.json"), "segm")
 ev.run()
 ev.get_results()   # {"AP": ..., "APr": ..., "APc": ..., "APf": ..., "AR@300": ..., ...}
 ```
@@ -960,13 +972,12 @@ Returns an `LVIS` detections object: `lvis_gt.loadRes(results)` capped the way
 lvis-api's `LVISResults` caps it — each image's `max_dets` highest-scoring
 detections across every category, ties in results-file order. `max_dets=-1`
 or `None` keeps every detection, and an integral float such as `300.0` is
-that integer. The cap is `COCO.cap_detections_per_image(max_dets)`, which you
-can call directly (`None` keeps every detection).
+that integer.
 
-`LVISeval` evaluates an `LVISResults` result as is, as lvis-api's `LVISEval`
+`LVISEval` evaluates an `LVISResults` result as is, as lvis-api's `LVISEval`
 takes an `LVISResults` object unchanged, so `max_dets=1000` or `-1` holds
 through evaluation. Detections loaded with plain `loadRes()` get lvis-api's
-default instead: `LVISeval` caps them at 300 the same way when constructed,
+default instead: `LVISEval` caps them at 300 the same way when constructed,
 as lvis-api caps a results path or list it loads itself. The 300 does not
 follow `params.max_dets`, which lvis-api's `LVISEval` does not pass to
 `LVISResults` either; `StreamingEval` with `lvis_style=True` applies the same
@@ -978,8 +989,7 @@ follow `params.max_dets`, which lvis-api's `LVISEval` does not pass to
 
 Evaluate detector batches as they come and get a `COCOeval` back. Each
 `update()` call matches its images right away; `finalize()` assembles every
-image seen into an evaluator ready for `accumulate()`, `summarize()`, and
-`report()`. The results are identical to a batch `COCOeval` over the same
+image seen into an evaluator ready for `accumulate()` and `summarize()`. The results are identical to a batch `COCOeval` over the same
 annotations, however the images were batched. For the training loop this is
 built for, see
 [Streaming evaluation](../guide/evaluation.md#streaming-evaluation).
@@ -999,8 +1009,8 @@ built for, see
     |-----------|------|---------|-------------|
     | `categories` | `list[dict]` | — | Every category the run will see, as COCO category dicts. A category with no annotations keeps a `-1.0` slot instead of vanishing from the per-class results. The list cannot grow later: `update()` raises `KeyError` for an annotation in a category that is not on it. |
     | `iou_type` | <code>str &#124; None</code> | `None` | `"bbox"`, `"segm"`, `"keypoints"`, or `"obb"`. `None` takes the type `params` was built for, or `"bbox"` without `params`. Raises `ValueError` if it names a different type than `params`. |
-    | `lvis_style` | `bool` | `False` | LVIS federated evaluation; sets `max_dets` to `[300]` when `params` is not given |
-    | `params` | <code>Params &#124; None</code> | `None` | Evaluation parameters, frozen for the run. `img_ids`, when set, skips images outside it; `cat_ids`, when empty, is filled from `categories`. |
+    | `lvis_style` | `bool` | `False` | LVIS federated evaluation; sets `maxDets` to `[300]` when `params` is not given |
+    | `params` | <code>Params &#124; None</code> | `None` | Evaluation parameters, frozen for the run. `imgIds`, when set, skips images outside it; `catIds`, when empty, is filled from `categories`. |
 
     Raises `ValueError` for Open Images: hierarchy expansion needs the whole
     ground truth before the first image is evaluated.
@@ -1047,22 +1057,22 @@ box's `w × h` for an annotation without a mask), so targets as a data loader
 yields them — `image_id`, `category_id`, `bbox`, `iscrowd` — are enough. For `segm`, every image holding
 a polygon or box annotation in an evaluated category needs `height` and
 `width`, or the call raises `ValueError` naming the images. `dt_anns` are raw predictions in the shape
-`load_res()` accepts — `image_id`, `category_id`, `bbox` (or
+`loadRes()` accepts — `image_id`, `category_id`, `bbox` (or
 `segmentation`/`keypoints`), and `score` — and are loaded the same way: ids
 assigned, `area` derived, `iscrowd` cleared. Within an image, detections with
 tied scores rank in the order given, as they do in a results file, so keep a
 batch's predictions in the order the detector emitted them. An image seen
 again in a later call replaces its earlier result.
 
-`dt_anns` can also be the numpy array `load_res()` accepts, shape `(N, 7)`
+`dt_anns` can also be the numpy array `loadRes()` accepts, shape `(N, 7)`
 with columns `[image_id, x, y, w, h, score, category_id]`, which skips
 building a dict per detection. An `(N, 6)` array has no category column and
-puts every row in category 1, as `load_res()` does. An id that is NaN,
+puts every row in category 1, as `loadRes()` does. An id that is NaN,
 negative, or not a whole number raises `ValueError`. For `segm`,
 `segmentation` is a list of `N` RLE or polygon entries, one per row; it goes
 only with an array, since a dict
 carries its own. Every row has a box, so each detection's `area` is the box's
-`w × h`, as `load_res()` gives a result that has a `bbox`, and that area
+`w × h`, as `loadRes()` gives a result that has a `bbox`, and that area
 decides the `small`, `medium`, and `large` buckets. For mask area, as
 torchmetrics computes it, pass dicts that carry `segmentation` and no `bbox`.
 
@@ -1076,11 +1086,11 @@ the category list is fixed when the `StreamingEval` is built. The batch is
 rejected whole: the evaluator is as it was before the call, so a caller that
 catches the error and carries on gets honest numbers. A batch `COCOeval` does
 not check, and drops such an annotation silently. Only the categories listed
-count: `params.cat_ids` narrows what is evaluated without making the rest
-unknown, and with `use_cats` false no category is checked, because every
+count: `params.catIds` narrows what is evaluated without making the rest
+unknown, and with `useCats` false no category is checked, because every
 annotation pools into one.
 
-A NaN score raises the same `ValueError` as `load_res()`, and so does a NaN in
+A NaN score raises the same `ValueError` as `loadRes()`, and so does a NaN in
 a detection box in a `bbox` run. Calling this after
 `finalize()` raises `RuntimeError`.
 
@@ -1103,7 +1113,7 @@ seen by more than one evaluator keeps the result of the last, the rule
 evaluators passed in are left unchanged and usable.
 
 Every evaluator must be built the same way: the same `categories`,
-`iou_type`, `lvis_style`, and `params`, `img_ids` included — leave `img_ids`
+`iou_type`, `lvis_style`, and `params`, `imgIds` included — leave `imgIds`
 empty on every rank rather than setting it to each rank's shard. Categories
 are compared by `id`, `name`, and LVIS `frequency`, in any order. Otherwise
 `merge` raises `ValueError` naming the first evaluator that differs and the
@@ -1145,12 +1155,13 @@ Assemble every image seen so far into a `COCOeval`. Consumes the
 
 The returned evaluator holds the per-cell match results and the category list,
 not the annotations, which is what keeps `finalize()` cheap. It supports
-`accumulate()`, `summarize()`, `report()`, `results()`, `get_results()`,
-`f_scores()`, `calibration()`, `slice_by()`, and `compare()`. Its `eval_imgs`
-and `ious` are empty. The methods that read the datasets raise `RuntimeError`: `evaluate()`
+`accumulate()`, `summarize()`, and, until they go away in 2.0, `report()`,
+`results()`, `get_results()`, `f_scores()`, `calibration()`, `slice_by()`, and
+`compare()`. Its `evalImgs` and `ious` are empty. The methods that read the datasets raise `RuntimeError`: `evaluate()`
 and `run()`, which would otherwise replace the streamed run with an evaluation
 of nothing, and `tide_errors()`, `image_diagnostics()`, and
-`confusion_matrix()`. Build a batch `COCOeval` for those.
+`confusion_matrix()`. For those, use a
+[`DetectionEval`](detection.md#analyses-that-read-the-inputs) with `keep_inputs=True`.
 
 ---
 
@@ -1178,7 +1189,7 @@ hotcoco.compare(
 ) -> dict
 ```
 
-Pairwise model comparison of two `COCOeval`, or of two [`DetectionEval`](detection.md#compare). Two `COCOeval` must have had `evaluate()` called and use the same `eval_mode`, `iou_type`, evaluation grid, and category axis — mismatched `iou_thrs`, `rec_thrs`, `max_dets`, area ranges, `use_cats`, or set of `cat_ids` raise `ValueError` rather than summarizing one run under the other's catalog. The same categories in another order compare fine: the per-category table pairs by id. Accumulation and summarization are performed internally on the shared image set.
+Pairwise model comparison of two [`DetectionEval`](detection.md#compare), or of two `COCOeval`, which [goes away in 2.0](../getting-started/stability.md#names-that-go-away-in-20). Two `COCOeval` must have had `evaluate()` called and use the same mode, `iouType`, evaluation grid, and category axis — mismatched `iouThrs`, `recThrs`, `maxDets`, area ranges, `useCats`, or set of `catIds` raise `ValueError` rather than summarizing one run under the other's catalog. The same categories in another order compare fine: the per-category table pairs by id. Accumulation and summarization are performed internally on the shared image set.
 
 | Parameter | Type | Default | Description |
 |-----------|------|---------|-------------|

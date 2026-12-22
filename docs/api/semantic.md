@@ -72,11 +72,14 @@ signatures and return shapes.
 | `reference_deviations()` | `list[str]` | Why this run is not comparable to mmseg; empty today, since every option is a reference option |
 | `provenance()` | `str` | `"parity_verified"` or `"extension"` |
 
+!!! warning "One way to read a run in 2.0"
+    `compute()` is the reader that stays. `summarize()`, `summary_lines()`, `stats`,
+    `results()`, `report()`, `reference_deviations()`, and `provenance()` [go away in
+    2.0](../getting-started/stability.md#names-that-go-away-in-20), and each use gives a
+    `HotcocoDeprecationWarning`.
+
 `compute()`, `stats`, `summarize()`, `summary_lines()`, `results()`, and `report()`
-raise `RuntimeError` before the first update. `compute()` replaces the readers
-among them: `summarize()`, `summary_lines()`, `stats`, `report()`,
-`reference_deviations()`, and `provenance()` keep working through 1.5 and warn
-from 1.6. An evaluator pickles; `pickle.loads(pickle.dumps(ev))` carries the
+raise `RuntimeError` before the first update. An evaluator pickles; `pickle.loads(pickle.dumps(ev))` carries the
 configuration, the matrix, and the boundary counts, which is what
 `torch.distributed`'s `all_gather_object` needs. In Rust the same names
 return `Result` where Python raises on bad input; the readers do not check for
@@ -137,7 +140,7 @@ no ground truth `-1.0` for `Acc`, and one with no boundary on either side
 ["mIoU", "fwIoU", "mAcc", "aAcc", "mDice", "mBIoU"]
 ```
 
-The order of `stats` and the keys of `report()["metrics"]`. In Rust,
+The keys of `Report.metrics`, and the order of `stats`. In Rust,
 `metrics::semantic::METRIC_NAMES` is the first five — what a confusion matrix
 yields — and `semantic::METRIC_NAMES` adds `mBIoU`.
 

@@ -503,7 +503,7 @@ gives the order. ``-1.0`` where a split had no category to average. Raises
     }
 
     #[getter]
-    #[doc = "Per-image match records, the panoptic counterpart of ``COCOeval.eval_imgs``.
+    #[doc = "Per-image match records, the panoptic counterpart of ``COCOeval.evalImgs``.
 
 One dict per ground-truth image, in the order ``evaluate()`` visits them:
 ``image_id``, then the four lists ``primitives.match_segments`` returns for

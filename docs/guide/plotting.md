@@ -16,12 +16,15 @@ The arguments every function shares and what they return are under
 useful for archiving results or sharing with collaborators.
 
 ```python
+from hotcoco import COCO, COCOeval
 from hotcoco.plot import report
 
-gt = hotcoco.COCO("instances_val2017.json")
-dt = gt.load_res("bbox_results.json")
-ev = hotcoco.COCOeval(gt, dt, "bbox")
-ev.run()
+gt = COCO("instances_val2017.json")
+dt = gt.loadRes("bbox_results.json")
+ev = COCOeval(gt, dt, "bbox")
+ev.evaluate()
+ev.accumulate()
+ev.summarize()
 
 report(ev, save_path="report.pdf", gt_path="instances_val2017.json", dt_path="bbox_results.json")
 ```
@@ -31,7 +34,7 @@ The sections of the report are listed under [`report`](../api/plot.md#report).
 Every report carries a **provenance** line stating whether its numbers are comparable
 to a published leaderboard. A parity-verified run says so quietly; anything else is
 marked as an extension and lists why — oriented boxes, Open Images, or just a
-non-default `iou_thrs`. Since the PDF is the artifact that gets circulated to people
+non-default threshold. Since the PDF is the artifact that gets circulated to people
 who did not run the evaluation, the marker is always present, so a report *without* a
 caveat means the run was checked rather than that the caveat was omitted. See
 [Check provenance before you publish a number](results.md#check-provenance-before-you-publish-a-number).
@@ -49,18 +52,37 @@ coco eval --gt instances_val2017.json --dt bbox_results.json --report report.pdf
 
 ## Quick start
 
+Per-category AP, the confusion matrix, TIDE, calibration, and comparisons draw what the
+[native evaluator](evaluation.md#the-native-api) returns:
+
 ```python
-import hotcoco
-from hotcoco.plot import pr_curve, per_category_ap
+from hotcoco import Dataset, Predictions
+from hotcoco.detection import DetectionEval
+from hotcoco.plot import per_category_ap
 
-gt = hotcoco.COCO("instances_val2017.json")
-dt = gt.load_res("detections.json")
-ev = hotcoco.COCOeval(gt, dt, "bbox")
-ev.run()
+ev = DetectionEval("box")
+ev.update(Dataset.load("instances_val2017.json"), Predictions.load("detections.json"))
 
-fig, ax = pr_curve(ev, save_path="pr.png")
-fig, ax = per_category_ap(ev.results(per_class=True), save_path="ap.png")
+fig, ax = per_category_ap(ev.compute(), save_path="ap.png")
 ```
+
+Precision-recall curves and the [PDF report](#pdf-evaluation-report) take a `COCOeval`
+that has run, because they read its full precision array:
+
+```python
+from hotcoco import COCO, COCOeval
+from hotcoco.plot import pr_curve
+
+coco_gt = COCO("instances_val2017.json")
+coco_eval = COCOeval(coco_gt, coco_gt.loadRes("detections.json"), "bbox")
+coco_eval.evaluate()
+coco_eval.accumulate()
+coco_eval.summarize()
+
+fig, ax = pr_curve(coco_eval, save_path="pr.png")
+```
+
+The following examples use `ev` and `coco_eval` from here.
 
 ## Available plots
 
@@ -70,13 +92,13 @@ fig, ax = per_category_ap(ev.results(per_class=True), save_path="ap.png")
 from hotcoco.plot import pr_curve
 
 # IoU sweep (default) — one line per IoU threshold
-fig, ax = pr_curve(ev)
+fig, ax = pr_curve(coco_eval)
 
 # Single category
-fig, ax = pr_curve(ev, cat_id=1)
+fig, ax = pr_curve(coco_eval, cat_id=1)
 
 # Top 10 categories at IoU=0.50
-fig, ax = pr_curve(ev, iou_thr=0.50, top_n=10)
+fig, ax = pr_curve(coco_eval, iou_thr=0.50, top_n=10)
 ```
 
 <figure markdown>
@@ -92,8 +114,7 @@ annotated at its peak F1. The default plots all ten thresholds.</figcaption>
 ```python
 from hotcoco.plot import per_category_ap
 
-results = ev.results(per_class=True)
-fig, ax = per_category_ap(results)
+fig, ax = per_category_ap(ev.compute())
 ```
 
 <figure markdown>
@@ -122,11 +143,10 @@ column carry detections with no ground truth and ground truth with no detection.
 To aggregate by supercategory:
 
 ```python
-# Build supercategory groups from the dataset
-cats = gt.load_cats(gt.get_cat_ids())
+# Build supercategory groups from the class list
 groups = {}
-for c in cats:
-    groups.setdefault(c["supercategory"], []).append(c["name"])
+for c in ev.classes.values():
+    groups.setdefault(c.supercategory, []).append(c.name)
 
 fig, ax = confusion_matrix(ev.confusion_matrix(), group_by="supercategory", cat_groups=groups)
 ```
@@ -164,10 +184,10 @@ things in roughly the wrong place.</figcaption>
 ### Model comparison
 
 ```python
-from hotcoco import compare
+from hotcoco.detection import compare
 from hotcoco.plot import comparison_bar, category_deltas
 
-result = compare(ev_a, ev_b, n_bootstrap=1000)
+result = compare(ev_a, ev_b, n_bootstrap=1000)  # two DetectionEval, one per model
 fig, ax = comparison_bar(result)           # grouped bar chart of all metrics
 fig, ax = category_deltas(result, top_k=10) # per-category AP delta bars
 ```
@@ -186,8 +206,8 @@ and the site swaps them with the palette toggle in the header. Flip it to see th
 dark theme.
 
 ```python
-fig, ax = per_category_ap(results, theme="cyanotype-dark")   # dark slides, dark notebooks
-fig, ax = pr_curve(ev, paper_mode=True, save_path="pr.pdf")  # white ground for a paper or slide deck
+fig, ax = per_category_ap(ev.compute(), theme="cyanotype-dark")     # dark slides, dark notebooks
+fig, ax = pr_curve(coco_eval, paper_mode=True, save_path="pr.pdf")  # white ground for a paper or slide deck
 ```
 
 To apply a theme to your own matplotlib code, use the `style()` context manager:
@@ -223,7 +243,7 @@ import matplotlib.pyplot as plt
 from hotcoco.plot import pr_curve, per_category_ap
 
 fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(14, 6))
-pr_curve(ev, ax=ax1)
-per_category_ap(ev.results(per_class=True), ax=ax2)
+pr_curve(coco_eval, ax=ax1)
+per_category_ap(ev.compute(), ax=ax2)
 fig.savefig("dashboard.png", dpi=150)
 ```

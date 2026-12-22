@@ -53,8 +53,8 @@ Load and query COCO-format datasets.
 ### `image_dir`
 
 Root directory for image files, used by `browse()` and `coco explore`.
-Set at construction time or assign directly. Propagated automatically
-through `filter`, `split`, `sample`, and `load_res`.
+Set at construction time or assign directly. The result of `loadRes`, `filter`,
+`split`, or `sample` keeps it.
 
 ```python
 # At construction
@@ -74,7 +74,7 @@ on every access, and the one assigned to it if there was one. Edit it in place
 as pycocotools code does, and the next call that needs the data reads it back.
 [The dataset is live](../getting-started/migration.md#the-dataset-is-live-params-containers-are-copies)
 owns the details: what `COCO(d)` keeps, the cost of the read-back, the one case
-that needs [`create_index`](#create_index), and when
+that needs [`createIndex`](#createindex), and when
 [`update_anns`](#update_anns) is the cheaper edit.
 
 Keys outside the COCO schema (custom metadata on images, annotations, or
@@ -99,7 +99,7 @@ categories) are preserved through load, dataset ops, and `save` — see
 
 ---
 
-### `create_index`
+### `createIndex`
 
 Read [`dataset`](#dataset) back and rebuild the index, as pycocotools'
 `createIndex()` does. Every method does this on its own before it runs, so the
@@ -111,9 +111,9 @@ last call. Raises what assigning `dataset` raises for the same dict:
 
     ```python
     d = coco.dataset
-    coco.get_ann_ids()                 # reads d back
+    coco.getAnnIds()                 # reads d back
     d["annotations"].append(new_ann)   # a later edit through the kept reference
-    coco.create_index()                # read it back now
+    coco.createIndex()                # read it back now
     ```
 
 ---
@@ -126,7 +126,7 @@ object on every read after, until the dataset changes, as
 [`imgToAnns`](#imgtoanns-and-cattoimgs) is.
 
 The dicts are copies, not the objects in [`dataset`](#dataset), so an edit to one
-is not read back. Edit `dataset`, or call [`update_anns`](#update_anns).
+is not read back. Edit `dataset` instead.
 
 ---
 
@@ -158,7 +158,7 @@ copies and pickles too, and so does `COCOeval`; see
 
 `COCO` and `COCOeval` can be subclassed, and a subclass `__init__` may call
 `super().__init__(...)` with the constructor's arguments. Methods that return a
-new dataset, such as `load_res` and `filter`, return a plain `COCO`.
+new dataset, such as `loadRes` and `filter`, return a plain `COCO`.
 
 ---
 
@@ -169,10 +169,21 @@ The problems the loader tolerated, each also emitted as a
 was built; empty for a clean load. What the loader tolerates and flags is listed under
 [Loading quirks worth knowing](../getting-started/coco-format.md#loading-quirks-worth-knowing).
 
+This attribute [goes away in 2.0](../getting-started/stability.md#names-that-go-away-in-20).
+To collect the same messages, catch the warnings:
+
 ```python
-coco = COCO("annotations.json")
-for w in coco.load_warnings:
-    print("loader:", w)
+import warnings
+
+from hotcoco import COCO, DatasetWarning
+
+with warnings.catch_warnings(record=True) as caught:
+    warnings.simplefilter("always")
+    coco = COCO("annotations.json")
+
+for w in caught:
+    if issubclass(w.category, DatasetWarning):
+        print("loader:", w.message)
 ```
 
 ---
@@ -181,44 +192,44 @@ for w in coco.load_warnings:
 
 The query and load methods take an id-list argument the way pycocotools does: a
 single `int`, or any iterable of ints — a list, tuple, `set`, `dict.keys()`
-view, or numpy array. The snake_case methods, which are lvis-api's names and
-[go away on `COCO` in 2.0](../getting-started/migration.md#method-naming), take
+view, or numpy array.
+
+Each has a snake_case copy, such as `get_ann_ids`, that
+[goes away on `COCO` in 2.0](../getting-started/migration.md#method-naming) and
+stays on [`LVIS`](cocoeval.md#lvis), because the names are lvis-api's. The copies take
 `None` as lvis-api does: no filter for `get_ann_ids`, `get_cat_ids`, and
 `get_img_ids`, and every record for `load_anns`, `load_cats`, and `load_imgs`.
 
-### `get_ann_ids`
+### `getAnnIds`
 
 Get annotation IDs matching the given filters. All filters are ANDed together.
 
 === "Python"
 
     ```python
-    get_ann_ids(
-        img_ids: int | Iterable[int] = [],
-        cat_ids: int | Iterable[int] = [],
-        area_rng: Sequence[float] | None = None,
-        iscrowd: bool | None = None,
+    getAnnIds(
+        imgIds: int | Iterable[int] = [],
+        catIds: int | Iterable[int] = [],
+        areaRng: Sequence[float] | None = None,
+        iscrowd: int | bool | None = None,
     ) -> list[int]
     ```
 
     | Parameter | Type | Default | Description |
     |-----------|------|---------|-------------|
-    | `img_ids` | <code>int &#124; Iterable[int]</code> | `[]` | Filter by image IDs (empty = all) |
-    | `cat_ids` | <code>int &#124; Iterable[int]</code> | `[]` | Filter by category IDs (empty = all) |
-    | `area_rng` | <code>Sequence[float] &#124; None</code> | `None` | Filter by area range `[min, max]` |
-    | `iscrowd` | <code>bool &#124; None</code> | `None` | Filter by crowd flag |
+    | `imgIds` | <code>int &#124; Iterable[int]</code> | `[]` | Filter by image IDs (empty = all) |
+    | `catIds` | <code>int &#124; Iterable[int]</code> | `[]` | Filter by category IDs (empty = all) |
+    | `areaRng` | <code>Sequence[float] &#124; None</code> | `None` | Filter by area range `[min, max]`; `None` or `[]` for no filter |
+    | `iscrowd` | <code>int &#124; bool &#124; None</code> | `None` | Filter by crowd flag: `0` or `1`, or a bool |
 
     ```python
-    ann_ids = coco.get_ann_ids(img_ids=[42], cat_ids=[1])
-    ann_ids = coco.get_ann_ids(42)   # a bare id works, as in pycocotools
+    ann_ids = coco.getAnnIds(imgIds=[42], catIds=[1])
+    ann_ids = coco.getAnnIds(42)   # a bare id works, as in pycocotools
     ```
 
-    The camelCase `getAnnIds` also takes pycocotools' spellings:
-    `iscrowd=0` or `1` (a numpy int or bool works too), and `areaRng=[]` for no
-    area filter. `get_ann_ids` keeps the typed forms — `iscrowd` a `bool` or
-    `None`, `area_rng` two values or `None`. The range excludes its end points,
-    as pycocotools' `getAnnIds` does; evaluation's area ranges, and `filter()`,
-    include them.
+    The range excludes its end points, as pycocotools' `getAnnIds` does;
+    evaluation's area ranges include them. The snake_case copy is stricter:
+    `iscrowd` is a `bool` or `None`, and `area_rng` two values or `None`.
 
 === "Rust"
 
@@ -245,28 +256,28 @@ Get annotation IDs matching the given filters. All filters are ANDed together.
 
 ---
 
-### `get_cat_ids`
+### `getCatIds`
 
 Get category IDs matching the given filters.
 
 === "Python"
 
     ```python
-    get_cat_ids(
-        cat_nms: list[str] = [],
-        sup_nms: list[str] = [],
-        cat_ids: int | Iterable[int] = [],
+    getCatIds(
+        catNms: str | list[str] = [],
+        supNms: str | list[str] = [],
+        catIds: int | Iterable[int] = [],
     ) -> list[int]
     ```
 
     | Parameter | Type | Default | Description |
     |-----------|------|---------|-------------|
-    | `cat_nms` | `list[str]` | `[]` | Filter by category names |
-    | `sup_nms` | `list[str]` | `[]` | Filter by supercategory names |
-    | `cat_ids` | <code>int &#124; Iterable[int]</code> | `[]` | Filter by category IDs |
+    | `catNms` | <code>str &#124; list[str]</code> | `[]` | Filter by category names |
+    | `supNms` | <code>str &#124; list[str]</code> | `[]` | Filter by supercategory names |
+    | `catIds` | <code>int &#124; Iterable[int]</code> | `[]` | Filter by category IDs |
 
     ```python
-    cat_ids = coco.get_cat_ids(cat_nms=["person", "dog"])
+    cat_ids = coco.getCatIds(catNms=["person", "dog"])
     ```
 
 === "Rust"
@@ -281,26 +292,26 @@ Get category IDs matching the given filters.
 
 ---
 
-### `get_img_ids`
+### `getImgIds`
 
 Get image IDs matching the given filters.
 
 === "Python"
 
     ```python
-    get_img_ids(
-        img_ids: int | Iterable[int] = [],
-        cat_ids: int | Iterable[int] = [],
+    getImgIds(
+        imgIds: int | Iterable[int] = [],
+        catIds: int | Iterable[int] = [],
     ) -> list[int]
     ```
 
     | Parameter | Type | Default | Description |
     |-----------|------|---------|-------------|
-    | `img_ids` | <code>int &#124; Iterable[int]</code> | `[]` | Filter by image IDs |
-    | `cat_ids` | <code>int &#124; Iterable[int]</code> | `[]` | Filter by category IDs (images containing these categories) |
+    | `imgIds` | <code>int &#124; Iterable[int]</code> | `[]` | Filter by image IDs |
+    | `catIds` | <code>int &#124; Iterable[int]</code> | `[]` | Filter by category IDs (images containing these categories) |
 
     ```python
-    img_ids = coco.get_img_ids(cat_ids=[1])
+    img_ids = coco.getImgIds(catIds=[1])
     ```
 
 === "Rust"
@@ -315,20 +326,20 @@ Get image IDs matching the given filters.
 
 ---
 
-### `load_anns`
+### `loadAnns`
 
 Load annotations by their IDs.
 
 === "Python"
 
     ```python
-    load_anns(ids: int | Iterable[int] | None = None) -> list[dict]
+    loadAnns(ids: int | Iterable[int]) -> list[dict]
     ```
 
     Returns annotation dicts with keys like `id`, `image_id`, `category_id`, `bbox`, `area`, `segmentation`, `iscrowd`.
 
     ```python
-    anns = coco.load_anns([101, 102, 103])
+    anns = coco.loadAnns([101, 102, 103])
     print(anns[0]["bbox"])  # [x, y, width, height]
     ```
 
@@ -347,20 +358,20 @@ Load annotations by their IDs.
 
 ---
 
-### `load_cats`
+### `loadCats`
 
 Load categories by their IDs.
 
 === "Python"
 
     ```python
-    load_cats(ids: int | Iterable[int]) -> list[dict]
+    loadCats(ids: int | Iterable[int]) -> list[dict]
     ```
 
     Returns category dicts with keys `id`, `name`, `supercategory`.
 
     ```python
-    cats = coco.load_cats([1, 2, 3])
+    cats = coco.loadCats([1, 2, 3])
     print(cats[0]["name"])  # "person"
     ```
 
@@ -377,20 +388,20 @@ Load categories by their IDs.
 
 ---
 
-### `load_imgs`
+### `loadImgs`
 
 Load images by their IDs.
 
 === "Python"
 
     ```python
-    load_imgs(ids: int | Iterable[int]) -> list[dict]
+    loadImgs(ids: int | Iterable[int]) -> list[dict]
     ```
 
     Returns image dicts with keys like `id`, `file_name`, `width`, `height`.
 
     ```python
-    imgs = coco.load_imgs([42])
+    imgs = coco.loadImgs([42])
     print(f"{imgs[0]['width']}x{imgs[0]['height']}")
     ```
 
@@ -407,7 +418,7 @@ Load images by their IDs.
 
 ---
 
-### `load_res`
+### `loadRes`
 
 Load detection results into a new `COCO` object. Images and categories are
 copied from the ground truth. Missing fields are computed from the detection
@@ -423,7 +434,7 @@ type:
 === "Python"
 
     ```python
-    load_res(
+    loadRes(
         res: str | list[dict] | np.ndarray, *, segmentation: list | None = None
     ) -> COCO
     ```
@@ -432,12 +443,12 @@ type:
 
     **JSON file path:**
     ```python
-    coco_dt = coco_gt.load_res("detections.json")
+    coco_dt = coco_gt.loadRes("detections.json")
     ```
 
     **List of dicts (in-memory results):**
     ```python
-    coco_dt = coco_gt.load_res([
+    coco_dt = coco_gt.loadRes([
         {"image_id": 42, "category_id": 1, "bbox": [10, 20, 100, 80], "score": 0.95},
     ])
     ```
@@ -454,10 +465,11 @@ type:
     Matches pycocotools `loadNumpyAnnotations` convention:
     ```python
     arr = np.array([[42, 10, 20, 100, 80, 0.95, 1]], dtype=np.float64)
-    coco_dt = coco_gt.load_res(arr)
+    coco_dt = coco_gt.loadRes(arr)
     ```
 
-    With an array, `segmentation` is a list of `N` RLE or polygon entries, one per
+    `segmentation=` [goes away in 2.0](../getting-started/stability.md#names-that-go-away-in-20):
+    give `Predictions` the boxes and the `masks`. With an array, it is a list of `N` RLE or polygon entries, one per
     row, for segm evaluation without a dict per detection; with a file or a list
     of dicts it raises `TypeError`, since each dict carries its own. Every row has
     a box, so each detection's `area` is the box's `w × h`, as for a result dict
@@ -465,7 +477,7 @@ type:
     write the mask areas with [`update_anns`](#update_anns) before evaluating;
     with RLE masks, [`mask.area`](mask.md#area) gives them in one call:
     ```python
-    coco_dt = coco_gt.load_res(arr, segmentation=rles)
+    coco_dt = coco_gt.loadRes(arr, segmentation=rles)
     coco_dt.update_anns(ids=range(1, len(arr) + 1), area=mask.area(rles))  # rows are ids 1..N
     ```
 
@@ -490,7 +502,7 @@ type:
 Problems the loader tolerates — an `image_id` or `category_id` the ground truth
 does not have, or bbox results whose boxes mostly read as
 [`[x1, y1, x2, y2]` corner pairs](../getting-started/troubleshooting.md#bbox-format-x1-y1-x2-y2-vs-x-y-w-h) —
-are each one `DatasetWarning`, kept on the result's [`load_warnings`](#load_warnings).
+are each one `DatasetWarning`.
 
 ---
 
@@ -500,11 +512,15 @@ are each one `DatasetWarning`, kept on the result's [`load_warnings`](#load_warn
 coco_dt.cap_detections_per_image(max_det: int | None) -> COCO
 ```
 
-Keep each image's `max_det` highest-scoring annotations across every category — lvis-api's per-image detection cap. `None` keeps every detection. Ties keep results-file order. Returns a new `COCO`, marked as capped: LVIS evaluation uses it as is, where it caps a plain `load_res()` result at 300 itself. It is the cap [`LVISResults`](cocoeval.md#lvisresults) applies, so call it to evaluate LVIS under a different cap, or none.
+Not a pycocotools name: it [goes away in 2.0](../getting-started/stability.md#names-that-go-away-in-20). Use [`Predictions.top_k`](data.md#columns-and-methods), which keeps the `k` highest-scoring rows of each image.
+
+Keep each image's `max_det` highest-scoring annotations across every category — lvis-api's per-image detection cap. `None` keeps every detection. Ties keep results-file order. Returns a new `COCO`, marked as capped: LVIS evaluation uses it as is, where it caps a plain `loadRes()` result at 300 itself. It is the cap [`LVISResults`](cocoeval.md#lvisresults) applies, so call it to evaluate LVIS under a different cap, or none.
 
 ---
 
 ### `from_arrays`
+
+Not a pycocotools name: it [goes away in 2.0](../getting-started/stability.md#names-that-go-away-in-20). Give [`DetectionEval.update`](detection.md#update) the arrays of each image instead.
 
 Build a dataset from columns, with no Python dict per annotation. Building the
 list of dicts that `COCO(dict)` takes is most of its cost on a large dataset:
@@ -573,6 +589,8 @@ same annotations.
 
 ### `update_anns`
 
+Not a pycocotools name: it [goes away in 2.0](../getting-started/stability.md#names-that-go-away-in-20). Give `Annotations` and [`Predictions`](data.md#predictions) the `area` you want instead.
+
 Edit annotations that are already loaded, matched by `id`, keeping the indices
 current. In Python each dict is **merged** into the annotation with the same
 `id`: the keys you pass are set and every other field keeps its value, so a
@@ -618,7 +636,7 @@ shape: assign [`dataset`](#dataset) for those.
 
     ```python
     coco.update_anns([
-        {"id": ann["id"], "area": mask.area(coco.ann_to_rle(ann))}
+        {"id": ann["id"], "area": mask.area(coco.annToRLE(ann))}
         for ann in coco.dataset["annotations"]
     ])
     ```
@@ -655,22 +673,22 @@ lookup holds.
 
 ---
 
-### `ann_to_rle`
+### `annToRLE`
 
 Convert an annotation to RLE format.
 
 === "Python"
 
     ```python
-    ann_to_rle(ann: dict) -> dict
+    annToRLE(ann: dict) -> dict
     ```
 
     Returns an RLE dict with `"size"` (`[h, w]`) and `"counts"` (`bytes`) — the
     same format `mask.encode` and pycocotools produce.
 
     ```python
-    ann = coco.load_anns([101])[0]
-    rle = coco.ann_to_rle(ann)
+    ann = coco.loadAnns([101])[0]
+    rle = coco.annToRLE(ann)
     print(rle["size"])           # [height, width]
     print(type(rle["counts"]))   # <class 'bytes'>
     ```
@@ -692,21 +710,21 @@ Convert an annotation to RLE format.
 
 ---
 
-### `ann_to_mask`
+### `annToMask`
 
 Convert an annotation to a binary mask.
 
 === "Python"
 
     ```python
-    ann_to_mask(ann: dict) -> numpy.ndarray
+    annToMask(ann: dict) -> numpy.ndarray
     ```
 
     Returns a binary mask of shape (h, w), dtype `uint8`.
 
     ```python
-    ann = coco.load_anns([101])[0]
-    mask = coco.ann_to_mask(ann)
+    ann = coco.loadAnns([101])[0]
+    mask = coco.annToMask(ann)
     print(mask.shape)  # (height, width)
     ```
 
@@ -728,6 +746,8 @@ Convert an annotation to a binary mask.
 ---
 
 ### `stats`
+
+Not a pycocotools name: it [goes away in 2.0](../getting-started/stability.md#names-that-go-away-in-20). Use [`Dataset.stats`](data.md#inspecting), which returns the same dict.
 
 Compute dataset health-check statistics: annotation counts, image dimensions,
 annotation area distribution, and per-category breakdowns.
@@ -782,6 +802,8 @@ annotation area distribution, and per-category breakdowns.
 ---
 
 ### `healthcheck`
+
+Not a pycocotools name: it [goes away in 2.0](../getting-started/stability.md#names-that-go-away-in-20). Use [`Dataset.healthcheck`](data.md#inspecting), which checks a dataset without predictions.
 
 Validate a dataset before training or evaluation.
 
@@ -840,7 +862,7 @@ browse(
 | Parameter | Type | Default | Description |
 |-----------|------|---------|-------------|
 | `image_dir` | <code>str &#124; None</code> | `None` | Image directory. Overrides `self.image_dir` if given. |
-| `dt` | <code>COCO &#124; str &#124; None</code> | `None` | Detection results to overlay. Pass a `COCO` object (from `load_res()`) or a path string (auto-loaded). |
+| `dt` | <code>COCO &#124; str &#124; None</code> | `None` | Detection results to overlay. Pass a `COCO` object (from `loadRes()`) or a path string (auto-loaded). |
 | `iou_type` | `str` | `"bbox"` | Similarity used to match detections against ground truth in the browser. |
 | `iou_thr` | `float` | `0.5` | IoU threshold for the TP/FP/FN coloring. |
 | `eval` | <code>COCOeval &#124; None</code> | `None` | A `COCOeval` that has run `evaluate()`; the dashboard accumulates on first request. Enables the eval dashboard tab — PR curves, confusion matrix, TIDE errors, calibration, per-image F1. |
@@ -866,8 +888,13 @@ See the [Dataset browser guide](../guide/browse.md) for a full walkthrough.
 ## Dataset operations
 
 The following methods reshape or subset a dataset, returning a new `COCO` object.
-The original is never modified. See the [Dataset operations guide](../guide/datasets.md)
-for worked examples.
+The original is never modified.
+
+!!! warning "These go away in 2.0"
+    None is a pycocotools name. [`Dataset`](data.md#dataset) has each of them, with
+    `concat` for `merge`, and the [Dataset operations guide](../guide/datasets.md) has
+    worked examples. `Dataset.filter` keeps images left with no annotation, and
+    `Dataset.concat` keeps every image id. In Rust, the methods stay.
 
 ---
 
@@ -894,7 +921,7 @@ Subset the dataset by category, by image, by annotation area, or by any combinat
     | `drop_empty_images` | `bool` | `True` | Remove images with no matching annotations |
 
     ```python
-    person_id = coco.get_cat_ids(cat_nms=["person"])[0]
+    person_id = coco.getCatIds(catNms=["person"])[0]
     people = coco.filter(cat_ids=[person_id])
     medium  = coco.filter(area_rng=[1024.0, 9216.0])
     ```
@@ -1074,6 +1101,10 @@ Serialize the dataset to a COCO-format JSON file.
 
 ## Format conversion {#convert}
 
+!!! warning "These go away on `COCO` in 2.0"
+    Use the same method on [`Dataset`](data.md#formats), which lists its few
+    differences, and `Predictions.from_oid` for `load_res_oid`.
+
 All ten converters share one contract:
 
 - **Malformed input is an error, not a skip.** Parse failures raise `ValueError`
@@ -1186,7 +1217,7 @@ Load a YOLO label directory as a COCO dataset. Class method.
     ```
 
 !!! tip
-    See the [Format Conversion guide](../guide/datasets.md#convert) for a full
+    See [convert](../guide/datasets.md#convert) in the guide for a full
     worked example including a round-trip and CLI usage.
 
 ### `to_voc`
@@ -1454,7 +1485,7 @@ Load Open Images detections as a result `COCO`, aligned to this dataset.
     load_res_oid(csv_path: str, class_descriptions: str | None = None) -> COCO
     ```
 
-    The Open Images counterpart to [`load_res`](#load_res). `ImageID` is matched
+    The Open Images counterpart to [`loadRes`](#loadres). `ImageID` is matched
     against image file-name stems and `LabelName` against category names, so pass
     the same `class_descriptions` used for the ground truth. A detection naming an
     unknown image or category raises rather than being skipped.
