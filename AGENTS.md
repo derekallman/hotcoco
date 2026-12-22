@@ -263,8 +263,8 @@ If formatting fails, run `cargo fmt --all` to fix, then re-commit. If clippy fai
 - When committing and pushing, always verify the current git status first to avoid trying to commit already-committed changes. Check `git status` and `git log --oneline -3` before any commit/push operation.
 - Keep commits clean: never include build artifacts, compiled files, or `__pycache__` directories. Review staged files carefully before committing. If unsure, ask before committing.
 - Commit message body: use bullet points, not prose paragraphs.
-- **Per-feature sequence:** gate → code → docs and CHANGELOG → `just test` → commit. Review is optional
-  and used once, when the change touches evaluation logic or a public API shape.
+- **Per-feature sequence:** gate → code → docs and CHANGELOG → `just test` → `/code-review` → commit.
+  Every feature gets one review before it is called done or committed.
   - **The gate comes first.** The test that would catch the bug class — a row in
     `tests/test_array_spellings.py`, a path in `tests/test_input_errors.py`, a parity
     case, an acceptance test that reproduces a family's number — is written with the
@@ -273,10 +273,15 @@ If formatting fails, run `cargo fmt --all` to fix, then re-commit. If clippy fai
   - **A new public API with more than one plausible shape gets a paragraph first:**
     names, arguments, return shapes, error kinds — agreed with the user before code.
     A warning, a flag, or a method that mirrors an existing one needs no checkpoint.
-  - **One review at most, aimed at improvement:** altitude, reuse, naming, API shape.
-    Fix what is real, then stop. A fix round gets a test, not another review. Thirteen
+  - **One `/code-review` per feature, never skipped and never looped.** Scale the effort
+    to the work: `low` for a small fix, `medium` for a normal feature, `high` for
+    evaluation logic, a public API, or a large change, `max` only when the user asks.
+    Fix what is real, then stop. A fix round gets a test, not another review: thirteen
     rounds across two 1.4 features found guard blind spots and changelog wording, not
-    wrong numbers; the process is sized for one maintainer, not a hundred.
+    wrong numbers.
+  - **A large change gets one `/simplify` before its `/code-review`.** `/simplify` looks
+    for duplicated code and needless layers, which `/code-review` mostly leaves out.
+    Rerun `just test` after it, because it edits the code. Other features skip it.
 - **Branch-wide bug hunts are discretionary.** Run one before a release when the user
   asks, not by default: its findings tend to land in code with no gate, and the lasting
   fix for that is a gate — a conformance test, a spelling row, an error-path case — not
