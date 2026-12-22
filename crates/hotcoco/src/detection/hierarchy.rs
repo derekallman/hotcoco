@@ -1,7 +1,8 @@
 //! Category hierarchy for Open Images detection evaluation.
 //!
-//! Supports three construction methods:
+//! Supports four construction methods:
 //! - [`Hierarchy::from_parent_map`] — from an explicit child→parent mapping.
+//! - [`Hierarchy::from_parents`] — the same, for a category with several parents.
 //! - [`Hierarchy::from_categories`] — derives hierarchy from `Category.supercategory` fields.
 //! - [`Hierarchy::from_oid_json`] — parses the Open Images hierarchy JSON format.
 
@@ -37,17 +38,20 @@ fn resolve_id(
     }
 }
 
-/// A category hierarchy (tree or forest) used for Open Images evaluation.
+/// A category hierarchy used for Open Images evaluation.
 ///
-/// Each category can have at most one parent. The hierarchy supports ancestor
-/// lookups (self + all ancestors up to the root) for GT/DT expansion.
+/// A category can have several parents, as 45 of the 601 Open Images classes
+/// do. The hierarchy supports ancestor lookups (self + every category above it)
+/// for GT/DT expansion.
 #[derive(Debug, Clone)]
 pub struct Hierarchy {
     /// cat_id → list of direct child cat_ids
     children_map: HashMap<u64, Vec<u64>>,
-    /// cat_id → parent cat_id
+    /// cat_id → its direct parents, for every node: a root's list is empty
+    parents_map: HashMap<u64, Vec<u64>>,
+    /// cat_id → the first of its parents
     parent_map: HashMap<u64, u64>,
-    /// cat_id → [self, parent, grandparent, ...] (self included, root last)
+    /// cat_id → [self, parents, grandparents, ...] (self included, nearest first)
     ancestors_map: HashMap<u64, Vec<u64>>,
     /// Virtual node IDs → human-readable name (supercategory string or OID label).
     /// Only populated for nodes that don't exist in the original dataset.
@@ -57,25 +61,51 @@ pub struct Hierarchy {
 impl Hierarchy {
     /// Build a hierarchy from an explicit child→parent mapping.
     ///
-    /// Constructs `children_map` and precomputes `ancestors_map` for all nodes.
+    /// [`from_parents`](Self::from_parents) takes a category with several
+    /// parents.
     pub fn from_parent_map(parent_map: HashMap<u64, u64>) -> Self {
-        // Build children_map
-        let mut children_map: HashMap<u64, Vec<u64>> = HashMap::new();
-        for (&child, &parent) in &parent_map {
-            children_map.entry(parent).or_default().push(child);
-        }
+        Self::from_parents(
+            parent_map
+                .into_iter()
+                .map(|(child, parent)| (child, vec![parent]))
+                .collect(),
+        )
+    }
 
-        // Collect all node IDs (parents and children)
-        let mut all_ids: Vec<u64> = parent_map.keys().copied().collect();
-        for &parent in parent_map.values() {
-            if !parent_map.contains_key(&parent) {
-                all_ids.push(parent);
+    /// Build a hierarchy from the direct parents of each category.
+    ///
+    /// A category with an empty list is a root that
+    /// [`all_ids`](Self::all_ids) names, as is one that is only a parent.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use hotcoco::Hierarchy;
+    ///
+    /// // A teapot (1) is both kitchenware (2) and tableware (3).
+    /// let h = Hierarchy::from_parents([(1, vec![2, 3])].into());
+    /// assert_eq!(h.ancestors(1), &[1, 2, 3]);
+    /// ```
+    pub fn from_parents(mut parents_map: HashMap<u64, Vec<u64>>) -> Self {
+        let named: Vec<u64> = parents_map.values().flatten().copied().collect();
+        for id in named {
+            parents_map.entry(id).or_default();
+        }
+        let mut all_ids: Vec<u64> = parents_map.keys().copied().collect();
+        all_ids.sort_unstable();
+
+        // In id order, so a category's children are too.
+        let mut children_map: HashMap<u64, Vec<u64>> = HashMap::new();
+        for &child in &all_ids {
+            for &parent in &parents_map[&child] {
+                let children = children_map.entry(parent).or_default();
+                if children.last() != Some(&child) {
+                    children.push(child);
+                }
             }
         }
-        all_ids.sort_unstable();
-        all_ids.dedup();
 
-        // Precompute ancestors for every node
+        // Precompute ancestors for every node, nearest first.
         let mut ancestors_map: HashMap<u64, Vec<u64>> = HashMap::new();
         // One set for every walk, cleared between them: a `contains` scan of
         // the growing list made a chain of depth d cost d³ over all its nodes,
@@ -85,23 +115,28 @@ impl Hierarchy {
             let mut ancestors = vec![id];
             seen.clear();
             seen.insert(id);
-            let mut current = id;
-            while let Some(&parent) = parent_map.get(&current) {
-                // A cyclic parent map (possible via mutually-referencing
-                // `supercategory` names or a hand-built map) would loop
-                // forever; stop at the first repeat, so cycle members list
-                // each other once and the walk terminates.
-                if !seen.insert(parent) {
-                    break;
+            let mut at = 0;
+            while let Some(current) = ancestors.get(at) {
+                for &parent in &parents_map[current] {
+                    // A node is walked once. Two paths can lead to one parent,
+                    // and a cyclic map (mutually-referencing `supercategory`
+                    // names or a hand-built map) would loop forever.
+                    if seen.insert(parent) {
+                        ancestors.push(parent);
+                    }
                 }
-                ancestors.push(parent);
-                current = parent;
+                at += 1;
             }
             ancestors_map.insert(id, ancestors);
         }
 
+        let parent_map = parents_map
+            .iter()
+            .filter_map(|(&child, parents)| Some((child, *parents.first()?)))
+            .collect();
         Hierarchy {
             children_map,
+            parents_map,
             parent_map,
             ancestors_map,
             virtual_names: HashMap::new(),
@@ -144,6 +179,12 @@ impl Hierarchy {
     /// `label_to_id` maps OID label strings such as "/m/0jbk" to category IDs.
     /// Labels not found in `label_to_id` get virtual nodes.
     ///
+    /// A label listed under several parents has all of them, as in the TF
+    /// Object Detection API's `OIDHierarchicalLabelsExpansion`. As there, the
+    /// outermost node is not a class: Open Images files put every class under
+    /// one, "Entity", to hold them together. It is an ancestor only when
+    /// `label_to_id` names it.
+    ///
     /// # Errors
     ///
     /// [`Error::Json`](crate::error::Error::Json) if `json` is not the OID
@@ -152,44 +193,54 @@ impl Hierarchy {
         json: &str,
         label_to_id: &HashMap<String, u64>,
     ) -> crate::error::Result<Self> {
-        let root: OidNode = serde_json::from_str(json)?;
+        struct Walk<'a> {
+            label_to_id: &'a HashMap<String, u64>,
+            parents: HashMap<u64, Vec<u64>>,
+            virtual_labels: HashMap<String, u64>,
+            next_virtual_id: u64,
+        }
 
-        let mut parent_map: HashMap<u64, u64> = HashMap::new();
-        let mut virtual_id = u64::MAX - 1;
-        let mut virtual_labels: HashMap<String, u64> = HashMap::new();
-
-        fn walk(
-            node: &OidNode,
-            parent_map: &mut HashMap<u64, u64>,
-            label_to_id: &HashMap<String, u64>,
-            virtual_labels: &mut HashMap<String, u64>,
-            virtual_id: &mut u64,
-        ) {
-            let parent_real = label_to_id.get(&node.label_name).copied();
-            let parent_id = resolve_id(&node.label_name, parent_real, virtual_labels, virtual_id);
-            for child in &node.subcategory {
-                let child_real = label_to_id.get(&child.label_name).copied();
-                let child_id =
-                    resolve_id(&child.label_name, child_real, virtual_labels, virtual_id);
-                parent_map.insert(child_id, parent_id);
-                walk(child, parent_map, label_to_id, virtual_labels, virtual_id);
+        impl Walk<'_> {
+            /// Record the nodes under `node`, whose own id is `parent`.
+            fn children(&mut self, node: &OidNode, parent: Option<u64>) {
+                for child in &node.subcategory {
+                    let id = resolve_id(
+                        &child.label_name,
+                        self.label_to_id.get(&child.label_name).copied(),
+                        &mut self.virtual_labels,
+                        &mut self.next_virtual_id,
+                    );
+                    let parents = self.parents.entry(id).or_default();
+                    if let Some(parent) = parent {
+                        if !parents.contains(&parent) {
+                            parents.push(parent);
+                        }
+                    }
+                    self.children(child, Some(id));
+                }
             }
         }
 
-        walk(
-            &root,
-            &mut parent_map,
+        let root: OidNode = serde_json::from_str(json)?;
+        let mut walk = Walk {
             label_to_id,
-            &mut virtual_labels,
-            &mut virtual_id,
-        );
+            parents: HashMap::new(),
+            virtual_labels: HashMap::new(),
+            next_virtual_id: u64::MAX - 1,
+        };
+        walk.children(&root, label_to_id.get(&root.label_name).copied());
 
-        let mut h = Self::from_parent_map(parent_map);
-        h.virtual_names = virtual_labels.into_iter().map(|(k, v)| (v, k)).collect();
+        let mut h = Self::from_parents(walk.parents);
+        h.virtual_names = walk
+            .virtual_labels
+            .into_iter()
+            .map(|(k, v)| (v, k))
+            .collect();
         Ok(h)
     }
 
-    /// Returns ancestors of `cat_id`: `[self, parent, grandparent, ...]`.
+    /// Returns ancestors of `cat_id`: `[self, parent, grandparent, ...]`,
+    /// nearest first and each once, over all the parents of each.
     ///
     /// Returns a single-element slice `[cat_id]` if `cat_id` has no parent,
     /// or an empty slice if `cat_id` is entirely unknown to the hierarchy.
@@ -206,13 +257,22 @@ impl Hierarchy {
             .map_or(&[], std::vec::Vec::as_slice)
     }
 
-    /// Every child → parent edge: what [`from_parent_map`](Self::from_parent_map)
-    /// rebuilds the hierarchy from, [`virtual_names`](Self::virtual_names) aside.
+    /// The child → parent edges, with the first parent of a category that
+    /// has several: [`parents`](Self::parents) has them all.
     pub fn parent_map(&self) -> &HashMap<u64, u64> {
         &self.parent_map
     }
 
-    /// Returns the parent of `cat_id`, or `None` if it is a root.
+    /// Returns the direct parents of `cat_id`, or an empty slice if it is a
+    /// root or unknown.
+    pub fn parents(&self, cat_id: u64) -> &[u64] {
+        self.parents_map
+            .get(&cat_id)
+            .map_or(&[], std::vec::Vec::as_slice)
+    }
+
+    /// Returns the parent of `cat_id`, the first of several, or `None` if it
+    /// is a root.
     pub fn parent(&self, cat_id: u64) -> Option<u64> {
         self.parent_map.get(&cat_id).copied()
     }

@@ -276,8 +276,39 @@ fn test_hierarchy_from_oid_json_unknown_labels_skipped() {
         "parent should be the virtual node for the unknown /m/animal label"
     );
 
-    // Dog ancestors: [dog, virtual_animal, virtual_entity]
-    assert_eq!(h.ancestors(1).len(), 3);
+    // Dog ancestors: [dog, virtual_animal]. "/m/entity" is the file's
+    // outermost node and no class, so it is not one of them.
+    assert_eq!(h.ancestors(1), &[1, dog_parent]);
+    assert_eq!(h.virtual_names.len(), 1);
+}
+
+/// A class listed under two parents has both, and the parents of both. The
+/// last one read used to replace the others.
+#[test]
+fn test_hierarchy_from_oid_json_keeps_every_parent() {
+    let label_to_id: HashMap<String, u64> = ["cup", "dish", "kitchen", "table", "home", "lone"]
+        .into_iter()
+        .zip(1..)
+        .map(|(label, id)| (label.to_string(), id))
+        .collect();
+    let dish = r#"{"LabelName": "dish", "Subcategory": [{"LabelName": "cup"}]}"#;
+    let json = format!(
+        r#"{{"LabelName": "entity", "Subcategory": [
+            {{"LabelName": "home", "Subcategory": [
+                {{"LabelName": "kitchen", "Subcategory": [{dish}]}}]}},
+            {{"LabelName": "table", "Subcategory": [{dish}]}},
+            {{"LabelName": "lone"}}]}}"#
+    );
+
+    let h = Hierarchy::from_oid_json(&json, &label_to_id).unwrap();
+
+    assert_eq!(h.parents(2), &[3, 4]);
+    assert_eq!(h.parent(2), Some(3));
+    assert_eq!(h.ancestors(1), &[1, 2, 3, 4, 5], "nearest first, each once");
+    assert_eq!(h.children(2), &[1], "listed twice in the file, once here");
+    // A class directly under the outermost node is a root, and still known.
+    assert_eq!(h.ancestors(6), &[6]);
+    assert!(h.virtual_names.is_empty());
 }
 
 #[test]

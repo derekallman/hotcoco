@@ -28,6 +28,8 @@ Parse an Open Images hierarchy JSON file (`bbox_labels_600_hierarchy.json`).
 
 The JSON uses nested `LabelName` / `Subcategory` fields. `label_to_id` maps OID label strings, for example `"/m/0jbk"`, to category IDs. Labels not present in `label_to_id` get virtual node IDs that won't appear in your dataset's category list.
 
+A class listed under several parents, as 45 of the 601 are, has all of them. The outermost node of the file only holds the classes together ("Entity" in the files Open Images ships), so it is an ancestor only when `label_to_id` names it.
+
 | Parameter | Type | Default | Description |
 |-----------|------|---------|-------------|
 | `path` | `str` | — | Path to the OID hierarchy JSON file |
@@ -107,7 +109,7 @@ still uses Open Images semantics (group-of handling, a single IoU threshold).
 ancestors(cat_id: int) -> list[int]
 ```
 
-Return the ancestor chain for a category, from self up to the root: `[cat_id, parent_id, grandparent_id, ...]`.
+Return the category and everything above it, nearest first and each once: `[cat_id, parent_id, grandparent_id, ...]`. A category with several parents has the ancestors of them all.
 
 Returns `[cat_id]` if the category has no parent, or `[]` if the category is unknown to the hierarchy.
 
@@ -142,7 +144,7 @@ h.children(3)   # []
 parent(cat_id: int) -> int | None
 ```
 
-Return the parent of a category, or `None` if it is a root node.
+Return the parent of a category, or `None` if it is a root node. For a category with several parents, this is the first; `ancestors` has them all.
 
 ```python
 h.parent(3)   # 1

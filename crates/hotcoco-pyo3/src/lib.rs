@@ -2202,6 +2202,10 @@ impl PyHierarchy {
 
     /// Parse an Open Images hierarchy JSON file.
     ///
+    /// A class listed under several parents has all of them. The outermost
+    /// node, "Entity" in the files Open Images ships, only holds the classes
+    /// together: it is an ancestor only when ``label_to_id`` names it.
+    ///
     /// Parameters
     /// ----------
     /// path : str
@@ -2258,7 +2262,8 @@ impl PyHierarchy {
         self.inner.children(cat_id).to_vec()
     }
 
-    /// Get the parent of a category, or ``None`` if root.
+    /// Get the parent of a category, or ``None`` if root. For a category with
+    /// several, the first: ``ancestors`` has them all.
     fn parent(&self, cat_id: u64) -> Option<u64> {
         self.inner.parent(cat_id)
     }
@@ -3013,7 +3018,10 @@ Examples
             },
         )?;
         if let Some(h) = &this.inner.hierarchy {
-            state.set_item("hierarchy", (h.parent_map(), &h.virtual_names))?;
+            let parents: HashMap<u64, &[u64]> = (h.all_ids().into_iter())
+                .map(|id| (id, h.parents(id)))
+                .collect();
+            state.set_item("hierarchy", (parents, &h.virtual_names))?;
         }
         if let Some(p) = replay.evaluated {
             state.set_item("evaluated", params_obj(p)?)?;
@@ -3048,7 +3056,7 @@ Examples
     }
 
     fn __setstate__(slf: &Bound<'_, Self>, state: &Bound<'_, PyDict>) -> PyResult<()> {
-        type Edges = (HashMap<u64, u64>, HashMap<u64, String>);
+        type Edges = (HashMap<u64, Vec<u64>>, HashMap<u64, String>);
         let py = slf.py();
         let params_at = |key: &str| -> PyResult<Option<hotcoco_core::Params>> {
             match state.get_item(key)? {
@@ -3074,7 +3082,7 @@ Examples
                     let hierarchy = match state.get_item("hierarchy")? {
                         Some(edges) => {
                             let (parents, names): Edges = edges.extract()?;
-                            let mut h = hotcoco_core::Hierarchy::from_parent_map(parents);
+                            let mut h = hotcoco_core::Hierarchy::from_parents(parents);
                             h.virtual_names = names;
                             Some(h)
                         }

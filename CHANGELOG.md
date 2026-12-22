@@ -34,6 +34,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- **Open Images: a class with two parents keeps both.** `Hierarchy.from_file` and
+  `from_dict` kept the last one read, so 53 of the 601 classes in the official file lost
+  an ancestor, and counted the file's outermost node, "Entity", as a class in the mean.
+  Name it in `label_to_id` to keep it. In Rust, `Hierarchy::from_parents` is new.
+- **Open Images: an expanded box follows the box it was made from**, as in the reference,
+  so a detection inside two group-of boxes goes to the same one.
 - **`Dataset.concat` keeps image ids.** It gave the images of every dataset after the
   first new ids, so their predictions scored against the wrong image or none: two
   datasets at AP 1.0 joined into one at 0.42. Two datasets that share an image id are

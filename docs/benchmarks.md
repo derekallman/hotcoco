@@ -320,22 +320,21 @@ a result. `scripts/parity_tide.py` runs both comparisons.
 **Reference:** the [TensorFlow Object Detection API](https://github.com/tensorflow/models/tree/master/research/object_detection) —
 the implementation the official protocol page points to.
 
-Open Images evaluation is compared over 70 cases covering group-of absorption, IoA
+Open Images evaluation is compared over 72 cases covering group-of absorption, IoA
 containment at and around the 0.5 boundary, undetected group-of boxes, overlapping
-group-of boxes, and randomized multi-class scenes. Both mAP and per-class AP are
+group-of boxes, ground truth expanded up a class tree, and randomized multi-class scenes. Both mAP and per-class AP are
 compared, and **every case agrees to within one ulp** (worst difference 1.11e-16). It
 runs in CI on every commit.
 
-Two things that comparison does **not** cover, and why `provenance` still reports
-`"extension"` for Open Images runs:
+The classes a box expands to are compared with the API's own expansion script,
+`oid_hierarchical_labels_expansion.py`, over 12 randomized class trees.
 
-- **Non-exhaustive image-level labels.** The challenge ignores detections of a class
-  not verified on an image, and counts detections of a negatively-labeled class as
-  false positives. hotcoco does not implement this — it needs per-image label data
-  that COCO-format JSON cannot carry. A real challenge submission would score
-  differently.
-- **Hierarchy expansion** is applied to annotations before evaluation rather than
-  inside it, so it sits outside the compared surface.
+One thing the comparison does **not** cover, and why `provenance` still reports
+`"extension"` for Open Images runs: **non-exhaustive image-level labels.** The
+challenge ignores detections of a class not verified on an image, and counts
+detections of a negatively-labeled class as false positives. hotcoco does not
+implement this — it needs per-image label data that COCO-format JSON cannot carry. A
+real challenge submission would score differently.
 
 ### Panoptic
 
