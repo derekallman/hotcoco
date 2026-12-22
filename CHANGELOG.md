@@ -41,10 +41,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   It and `Dataset.from_oid` keep the file's ids, such as the label `"/m/0cmf2"`; `to_oid`
   writes them back, and `Classes.with_oid_hierarchy` finds a class by them. In Rust,
   `convert::{oid_to_dataset, oid_to_predictions, dataset_to_oid}`.
+- **`Dataset` holds videos**: a COCO file's `videos`, `video_id`, `frame_index`, and
+  `track_id`. `Dataset.sequences` gives each as a new `Sequence`; `filter` takes
+  `sequence_ids` and `track_ids`; `split` and `sample` keep videos whole. `Predictions`
+  names a frame by `sequence_ids` and `frame_ids`. `labels` is optional for tracks, and
+  reads as `None` without them. In Rust, `data::Sequence`.
+- **`Dataset.from_mot` and `Predictions.from_mot` load MOTChallenge folders**, MOT15 to
+  MOT20, as a video dataset and the tracker's results on it. In Rust,
+  `convert::{mot_to_dataset, mot_to_predictions}`.
+- **`TrackingEval.update(gt, pred)`** takes a `Dataset` and `Predictions`, one `Sequence`,
+  or a list of each frame's objects from a loop, with TrackEval's numbers to the bit.
+  `TrackingEval(protocol="mot17")` is the new name of `benchmark`. In Rust,
+  `TrackingEval::update_sequences`, on `Dataset::sequence_pairs`.
 - **The names that go away in 2.0 warn**: a new `HotcocoDeprecationWarning`, also a
   `DeprecationWarning`, says what to use instead. They are what hotcoco added to `COCO`,
-  `COCOeval`, `Params`, and `mask`, and the panoptic and semantic readers that `compute()`
-  replaces; no pycocotools or lvis-api name warns. The list is in the docs, under
+  `COCOeval`, `Params`, and `mask`, and earlier names on the panoptic, semantic, and
+  tracking evaluators; no pycocotools or lvis-api name warns. The list is in the docs, under
   [Stability and versions](https://derekallman.github.io/hotcoco/getting-started/stability/#names-that-go-away-in-20).
 - **`plot.per_category_ap` draws the `Report` of a `DetectionEval`**, as well as the dict
   from `COCOeval.results(per_class=True)`.
@@ -76,6 +88,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   detection overlaps two of them equally. It named either.
 - **`healthcheck` lists classes in the order of their ids** in `affected_ids`. The order
   changed from run to run.
+- **`COCO.merge` and `Dataset.concat` relabel an image's LVIS lists.** When a dataset
+  numbered its classes in another order than the first, its `neg_category_ids` and
+  `not_exhaustive_category_ids` kept the old numbers, so they named other classes.
 - **`Dataset.concat` keeps image ids.** It gave the images of every dataset after the
   first new ids, so their predictions scored against the wrong image or none: two
   datasets at AP 1.0 joined into one at 0.42. Two datasets that share an image id are

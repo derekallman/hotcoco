@@ -101,6 +101,12 @@ SETUP = textwrap.dedent(
         ev.update_folders(tmp / "mot" / "gt", tmp / "mot" / "pred")
         ev.compute()
 
+    def tracking_native():
+        gt, pred = Dataset.from_mot(tmp / "mot" / "gt"), Predictions.from_mot(tmp / "mot" / "pred")
+        ev = tracking.TrackingEval(protocol="mot17")
+        ev.update(gt, pred)
+        ev.compute()
+
     def semantic_run():
         ev = semantic.SemanticEval(["a", "b", "c"])
         ev.update_folders(tmp / "gt", tmp / "pred")
@@ -150,6 +156,7 @@ SETUP = textwrap.dedent(
         "PanopticEval.update": panoptic_loop,
         "SemanticEval.update_folders": semantic_run,
         "TrackingEval.update_folders": tracking_run,
+        "from_mot and TrackingEval.update": tracking_native,
         "from_yolo with images_dir": lambda: COCO.from_yolo(str(tmp / "labels"), images_dir=str(tmp / "imgs")),
     }
     """
@@ -215,6 +222,7 @@ CASE_NAMES = [
     "PanopticEval.update",
     "SemanticEval.update_folders",
     "TrackingEval.update_folders",
+    "from_mot and TrackingEval.update",
     "from_yolo with images_dir",
 ]
 

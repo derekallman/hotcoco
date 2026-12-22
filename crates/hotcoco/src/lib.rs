@@ -78,6 +78,7 @@ mod image_ids;
 mod json;
 pub mod mask;
 pub mod metrics;
+mod motchallenge;
 pub mod panoptic;
 pub mod params;
 pub mod predictions;
@@ -123,7 +124,8 @@ pub use panoptic::{PanopticDataset, PanopticEval, PanopticResult, PanopticResult
 pub use params::{AreaRange, IouType, Params};
 pub use predictions::{BoxDetections, BoxFormat, Predictions};
 pub use quality::{
-    CategoryStats, DatasetStats, DatasetSummary, Finding, HealthReport, Layer, SummaryStats,
+    CategoryStats, DatasetStats, DatasetSummary, Finding, HealthReport, Layer, SequenceStats,
+    SummaryStats,
 };
 pub use report::{EvalReport, Provenance};
 pub use semantic::{SemanticEval, SemanticResults};

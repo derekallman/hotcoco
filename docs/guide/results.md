@@ -182,9 +182,9 @@ it. That covers more than geometry:
 - panoptic evaluation of categories without `isthing` — panopticapi requires it, so
   the things and stuff splits of such a run have no reference; see
   [Panoptic segmentation](panoptic.md#evaluate-without-png-files)
-- tracking with no `benchmark` that keeps a ground-truth row of confidence 0,
+- tracking with no `protocol` that keeps a ground-truth object marked `ignore`,
   which TrackEval drops even with its clean-up off; see
-  [What each benchmark setting cleans up](tracking.md#what-each-benchmark-setting-cleans-up)
+  [What each protocol cleans up](tracking.md#what-each-protocol-cleans-up)
 - any run with non-default IoU or recall thresholds, detection caps, area-range labels
   or bounds, categories pooled, or custom `kpt_oks_sigmas` — the metric is real,
   but nobody checked *that* configuration against a reference. The default

@@ -8,8 +8,8 @@ bbox, segm, keypoints, and OBB), which doubles as a drop-in
 [pycocotools](https://github.com/ppwwyyxx/cocoapi) replacement, tens of times faster
 on COCO val2017 (`docs/benchmarks.md` owns the current numbers), panoptic (PQ, SQ, RQ
 against panopticapi), semantic (mIoU, fwIoU, mAcc, aAcc against mmsegmentation), and
-tracking (HOTA, CLEAR, Identity against TrackEval, MOTChallenge 2D boxes only so far).
-The rest of tracking — MOTS, TAO and COCO-video — comes next on the same engine —
+tracking (HOTA, CLEAR, Identity against TrackEval, 2D boxes only so far).
+The rest of tracking — MOTS and TAO's protocol — comes next on the same engine —
 see `plans/PLAN.md` for the ladder, `plans/POSITIONING.md` for how the docs say so.
 
 ### Build and binding mechanics

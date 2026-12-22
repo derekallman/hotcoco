@@ -570,8 +570,9 @@ def test_constructor_errors(cls):
         cls(labels=[1], xyxy=[[0, 0, 1, 1]], xywh=[[0, 0, 1, 1]])
     with pytest.raises(TypeError, match="xywh= and cxcywh="):
         cls(labels=[1], cxcywh=[[0, 0, 1, 1]], xywh=[[0, 0, 1, 1]])
-    with pytest.raises(TypeError, match="missing required keyword argument 'labels'"):
-        cls(xyxy=[[0, 0, 1, 1]])
+    with pytest.raises(TypeError, match=rf"{name}\(\) needs labels= or another column"):
+        cls()
+    assert cls(xyxy=[[0, 0, 1, 1]]).labels is None, "a tracker's objects can have none"
     with pytest.raises(TypeError):
         cls([1], [[0, 0, 1, 1]])  # keyword-only
     with pytest.raises(TypeError, match=rf"{name}\(\) got an unexpected keyword argument 'box_format'"):

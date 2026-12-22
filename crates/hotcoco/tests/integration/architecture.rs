@@ -628,6 +628,9 @@ fn family_allowed() -> Vec<&'static str> {
             // The texts of ids that are text, which a loop's items and classes
             // bring: the data layer again, and no family's type.
             "crate::id_names",
+            // The reader of MOTChallenge's text files, which `convert` shares:
+            // it knows a row, and not what it is for.
+            "crate::motchallenge",
         ],
     ]
     .concat()

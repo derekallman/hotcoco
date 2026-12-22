@@ -426,6 +426,86 @@ pub struct Annotation {
     pub extra: Extra,
 }
 
+/// The record keys the columns of a video are read from.
+pub(crate) mod frame_key {
+    pub(crate) const SEQUENCE: &str = "video_id";
+    pub(crate) const FRAME: &str = "frame_index";
+    pub(crate) const TRACK: &str = "track_id";
+    pub(crate) const VISIBILITY: &str = "visibility";
+    pub(crate) const IGNORE: &str = "ignore";
+}
+
+/// Which of the fields a record always has a list of records came without.
+///
+/// A file of one class can leave out every `category_id` when each record has
+/// a `track_id`, and a results file every `image_id` when each record names
+/// its frame by `video_id` and `frame_index`. [`Lacking::of`] is that rule.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Lacking {
+    /// No record has a `category_id`: the objects have no labels.
+    pub labels: bool,
+    /// No record has an `image_id`.
+    pub image_ids: bool,
+}
+
+/// Which keys one record has, for [`Lacking::of`].
+#[derive(Debug, Clone, Copy)]
+pub struct GivenKeys {
+    image_id: Given,
+    category_id: Given,
+}
+
+/// Whether a record has a key it needs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Given {
+    Yes,
+    /// No, but it has the keys that let every record of a file go without.
+    Excused,
+    No,
+}
+
+impl GivenKeys {
+    /// The keys of a record that `has` answers for by name.
+    pub fn of(has: impl Fn(&str) -> bool) -> Self {
+        let given = |key: &str, excused: &[&str]| match has(key) {
+            true => Given::Yes,
+            false if excused.iter().all(|&key| has(key)) => Given::Excused,
+            false => Given::No,
+        };
+        GivenKeys {
+            image_id: given("image_id", &[frame_key::SEQUENCE, frame_key::FRAME]),
+            category_id: given("category_id", &[frame_key::TRACK]),
+        }
+    }
+}
+
+impl Lacking {
+    /// What the records of `rows` came without.
+    ///
+    /// # Errors
+    ///
+    /// The position of the first record without a key it needs, and the key.
+    pub fn of(rows: &[GivenKeys]) -> Result<Self, (usize, &'static str)> {
+        let excused = |key: fn(&GivenKeys) -> Given| {
+            !rows.is_empty() && rows.iter().all(|row| key(row) == Given::Excused)
+        };
+        let lacking = Lacking {
+            labels: excused(|row| row.category_id),
+            image_ids: excused(|row| row.image_id),
+        };
+        for (at, row) in rows.iter().enumerate() {
+            if row.image_id != Given::Yes && !lacking.image_ids {
+                return Err((at, "image_id"));
+            }
+            if row.category_id != Given::Yes && !lacking.labels {
+                return Err((at, "category_id"));
+            }
+        }
+        Ok(lacking)
+    }
+}
+
 /// An [`Annotation`] as it is written.
 #[derive(Serialize)]
 struct AnnotationOut<'a> {
@@ -433,7 +513,8 @@ struct AnnotationOut<'a> {
     id: Option<WrittenId<'a>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     image_id: Option<WrittenId<'a>>,
-    category_id: WrittenId<'a>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    category_id: Option<WrittenId<'a>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     bbox: Option<&'a [f64; 4]>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -456,28 +537,36 @@ struct AnnotationOut<'a> {
     extra: &'a Extra,
 }
 
+/// Which of the fields every [`Annotation`] holds a written one carries: the
+/// rows it came from may not have them.
+#[derive(Clone, Copy)]
+pub(crate) struct WrittenFields {
+    pub(crate) id: bool,
+    /// The ids the rows came without, which are not written.
+    pub(crate) lacking: Lacking,
+    /// Whether to write an `iscrowd` that is false. One that is true always
+    /// is.
+    pub(crate) false_iscrowd: bool,
+}
+
 impl Annotation {
     /// Writes the record with its optional fields that have a value, and
-    /// with `id`, `image_id`, and a false `iscrowd` only when asked: the
-    /// fields every record holds and the rows it came from may not. An
-    /// `iscrowd` that is true is always written. An id `names` has a text for
-    /// is written as the text.
-    pub(crate) fn serialize_keys<S: Serializer>(
+    /// with those every record holds only when `fields` asks. An id `names`
+    /// has a text for is written as the text.
+    pub(crate) fn serialize_fields<S: Serializer>(
         &self,
-        id: bool,
-        image_id: bool,
-        false_iscrowd: bool,
+        fields: WrittenFields,
         names: &IdNames,
         serializer: S,
     ) -> Result<S::Ok, S::Error> {
         AnnotationOut {
-            id: id.then(|| names.written(self.id)),
-            image_id: image_id.then(|| names.written(self.image_id)),
-            category_id: names.written(self.category_id),
+            id: fields.id.then(|| names.written(self.id)),
+            image_id: (!fields.lacking.image_ids).then(|| names.written(self.image_id)),
+            category_id: (!fields.lacking.labels).then(|| names.written(self.category_id)),
             bbox: self.bbox.as_ref(),
             area: self.area,
             segmentation: self.segmentation.as_ref(),
-            iscrowd: (false_iscrowd || self.iscrowd).then_some(u8::from(self.iscrowd)),
+            iscrowd: (fields.false_iscrowd || self.iscrowd).then_some(u8::from(self.iscrowd)),
             keypoints: self.keypoints.as_deref(),
             num_keypoints: self.num_keypoints,
             obb: self.obb.as_deref(),
@@ -491,7 +580,12 @@ impl Annotation {
 
 impl Serialize for Annotation {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        self.serialize_keys(true, true, true, &IdNames::default(), serializer)
+        let every = WrittenFields {
+            id: true,
+            lacking: Lacking::default(),
+            false_iscrowd: true,
+        };
+        self.serialize_fields(every, &IdNames::default(), serializer)
     }
 }
 

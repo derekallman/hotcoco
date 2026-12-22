@@ -130,6 +130,16 @@ pub(crate) fn read_oid_predictions(
         .map_err(to_pyerr)
 }
 
+pub(crate) fn read_mot_dataset(py: Python<'_>, folder: &Path) -> PyResult<data::Dataset> {
+    py.detach(|| convert::mot_to_dataset(folder))
+        .map_err(to_pyerr)
+}
+
+pub(crate) fn read_mot_predictions(py: Python<'_>, folder: &Path) -> PyResult<data::Predictions> {
+    py.detach(|| convert::mot_to_predictions(folder))
+        .map_err(to_pyerr)
+}
+
 pub(crate) fn write_yolo<'py>(
     py: Python<'py>,
     dataset: &Dataset,

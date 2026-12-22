@@ -12,9 +12,12 @@
 //!
 //! | Column | Rows |
 //! |---|---|
-//! | `labels`, `crowd` | Always present. |
+//! | `labels`, `crowd` | Always present. `labels` are 0 where [`has_labels`] says there are none. |
 //! | `image_ids`, `ids`, `scores` | Present for every row, or absent. |
 //! | boxes, masks, areas, keypoints, `num_keypoints`, oriented boxes, `group_of` | Absent, or present with some rows marked missing. |
+//! | `track_ids`, `sequence_ids`, `frame_ids`, `visibility`, `ignore` | As above. The columns of a video. |
+//!
+//! [`has_labels`]: Predictions::has_labels
 //!
 //! A COCO file can leave a field off some records only, so an optional column
 //! is read through a [`Column`], which says which rows have no value.
@@ -34,7 +37,7 @@
 //!
 //! # Records
 //!
-//! [`types::Annotation`](crate::types::Annotation) records are the file
+//! [`types::Annotation`] records are the file
 //! format. `from_records` followed by `to_records` gives back the records it
 //! was given: the same order, the same fields present or absent on each row,
 //! the same unknown keys, and each segmentation in the form it had.
@@ -47,16 +50,18 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use super::masks::{FileMasks, Masks};
-use crate::coco::{DetectionSource, NAN_SCORE_WHY, nan_score_error};
+use super::video::{VideoFields, by_frame};
+use crate::coco::{DetectionSource, NAN_SCORE_WHY, nan_score_error, no_labels};
 use crate::error::{Error, Result};
 use crate::id_names::{IdNames, reading};
 use crate::mask::MaskView;
 use crate::params::IouType;
 use crate::predictions::{self as engine, BoxDetections, BoxFormat};
 use crate::primitives::greedy::descending_score_key;
-use crate::primitives::sim::{ForkSafe, worth_parallel};
+use crate::primitives::sim::{self, ForkSafe, worth_parallel};
 use crate::table::{BoxColumn, FlagFields, GtFlags};
-use crate::types::{Annotation, Extra, Segmentation};
+use crate::table::{TrackClasses, TrackRow};
+use crate::types::{self, Annotation, Extra, Lacking, Segmentation, frame_key};
 
 /// Which of the fields every [`Annotation`] record holds a written record
 /// carries.
@@ -95,19 +100,22 @@ impl RecordKeys {
 pub(super) struct WrittenRecord<'a> {
     pub(super) record: &'a Annotation,
     pub(super) keys: RecordKeys,
+    /// Whether the rows have labels, which `category_id` holds.
+    pub(super) labeled: bool,
     pub(super) names: &'a IdNames,
 }
 
 impl Serialize for WrittenRecord<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
-        let keys = self.keys;
-        self.record.serialize_keys(
-            keys.id,
-            keys.image_id,
-            keys.false_iscrowd,
-            self.names,
-            serializer,
-        )
+        let keys = types::WrittenFields {
+            id: self.keys.id,
+            lacking: Lacking {
+                labels: !self.labeled,
+                image_ids: !self.keys.image_id,
+            },
+            false_iscrowd: self.keys.false_iscrowd,
+        };
+        self.record.serialize_fields(keys, self.names, serializer)
     }
 }
 
@@ -168,18 +176,38 @@ impl<'a, T> Column<'a, T> {
 
 /// An optional column: a value per row and, when some rows have none, a flag
 /// per row. `missing` is `None` when every row has a value.
-#[derive(Debug, Clone)]
-struct Sparse<T> {
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(super) struct Sparse<T> {
     values: Vec<T>,
     missing: Option<Vec<bool>>,
 }
 
 impl<T: Clone + Default> Sparse<T> {
-    fn full(values: Vec<T>) -> Self {
+    pub(super) fn full(values: Vec<T>) -> Self {
         Sparse {
             values,
             missing: None,
         }
+    }
+
+    /// The column of one `Option` per row, or `None` when no row has a value.
+    pub(super) fn of_rows(rows: impl ExactSizeIterator<Item = Option<T>>) -> Option<Self> {
+        let mut column = Fill::new(rows.len());
+        rows.for_each(|value| column.push(value));
+        column.finish()
+    }
+
+    /// A column of `rows` rows, none with a value.
+    fn absent(rows: usize) -> Self {
+        Sparse {
+            values: vec![T::default(); rows],
+            missing: (rows > 0).then(|| vec![true; rows]),
+        }
+    }
+
+    /// The values there are, without the rows that have none.
+    fn present(&self) -> impl Iterator<Item = &T> {
+        (0..self.values.len()).filter_map(|i| self.get(i))
     }
 
     fn view(&self) -> Column<'_, T> {
@@ -234,7 +262,7 @@ fn same_column<T: PartialEq>(a: Option<&Sparse<T>>, b: Option<&Sparse<T>>, rows:
 
 /// Builds a [`Sparse`] from one `Option` per row, allocating nothing until
 /// the first row that has a value.
-struct Fill<T> {
+pub(super) struct Fill<T> {
     n: usize,
     /// How many rows there will be, reserved when the first value arrives.
     rows: usize,
@@ -244,7 +272,7 @@ struct Fill<T> {
 
 impl<T: Clone + Default> Fill<T> {
     /// A builder of a column of `rows` rows.
-    fn new(rows: usize) -> Self {
+    pub(super) fn new(rows: usize) -> Self {
         Fill {
             n: 0,
             rows,
@@ -253,7 +281,7 @@ impl<T: Clone + Default> Fill<T> {
         }
     }
 
-    fn push(&mut self, value: Option<T>) {
+    pub(super) fn push(&mut self, value: Option<T>) {
         match value {
             Some(value) => {
                 if self.values.is_empty() {
@@ -285,7 +313,7 @@ impl<T: Clone + Default> Fill<T> {
     }
 
     /// The column, or `None` when no row had a value.
-    fn finish(self) -> Option<Sparse<T>> {
+    pub(super) fn finish(self) -> Option<Sparse<T>> {
         if self.values.is_empty() {
             return None;
         }
@@ -468,7 +496,10 @@ struct Columns {
     /// The texts of the labels, image ids, and ids that were text, and maybe
     /// of others: the rows of a dataset share the dataset's.
     names: IdNames,
+    /// All 0 when `unlabeled`.
     labels: Vec<u64>,
+    /// Whether the objects have no labels, as a tracker's of one class.
+    unlabeled: bool,
     crowd: Vec<bool>,
     image_ids: Option<Vec<u64>>,
     ids: Option<Vec<u64>>,
@@ -482,6 +513,15 @@ struct Columns {
     num_keypoints: Option<Sparse<u32>>,
     obbs: Option<Sparse<[f64; 5]>>,
     group_of: Option<Sparse<bool>>,
+    track_ids: Option<Sparse<u64>>,
+    /// The sequence and the frame each object is in. On `Predictions`, they
+    /// name its image in place of `image_ids`; on the `Annotations` of a
+    /// dataset, they are read from the images.
+    sequence_ids: Option<Sparse<u64>>,
+    frame_ids: Option<Sparse<u64>>,
+    /// `Annotations` only, as `ignore` is.
+    visibility: Option<Sparse<f64>>,
+    ignore: Option<Sparse<bool>>,
     /// `None` when no row has an unknown key.
     extra: Option<Vec<Extra>>,
 }
@@ -503,6 +543,7 @@ impl PartialEq for Columns {
             }
         };
         self.labels == other.labels
+            && self.unlabeled == other.unlabeled
             && self.crowd == other.crowd
             && self.image_ids == other.image_ids
             && self.ids == other.ids
@@ -517,6 +558,15 @@ impl PartialEq for Columns {
             )
             && same_column(self.obbs.as_ref(), other.obbs.as_ref(), rows)
             && same_column(self.group_of.as_ref(), other.group_of.as_ref(), rows)
+            && same_column(self.track_ids.as_ref(), other.track_ids.as_ref(), rows)
+            && same_column(
+                self.sequence_ids.as_ref(),
+                other.sequence_ids.as_ref(),
+                rows,
+            )
+            && same_column(self.frame_ids.as_ref(), other.frame_ids.as_ref(), rows)
+            && same_column(self.visibility.as_ref(), other.visibility.as_ref(), rows)
+            && same_column(self.ignore.as_ref(), other.ignore.as_ref(), rows)
             && match (&self.masks, &other.masks) {
                 (Some(a), Some(b)) => a == b,
                 (None, None) => true,
@@ -536,8 +586,8 @@ fn from_xywh(format: BoxFormat, b: [f64; 4]) -> [f64; 4] {
 }
 
 /// Which type a set of columns is being built for.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Role {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Role {
     Annotations,
     Predictions,
 }
@@ -548,9 +598,10 @@ impl Columns {
     }
 
     /// The columns of `records`. `size_of(row, record)` is the `(h, w)` a
-    /// polygon or box segmentation is drawn on; an RLE carries its own.
-    /// Without `keep_zero_ids`, records whose ids are all 0, as a results
-    /// file's are, give no `ids` column.
+    /// polygon or box segmentation is drawn on; an RLE carries its own. For
+    /// `Predictions`, records whose ids are all 0, as a results file's are,
+    /// give no `ids` column. `lacking` says which of the fields every record
+    /// has these were read without.
     ///
     /// [`unreadable_note`](Self::unreadable_note) is the load warning about
     /// segmentations that could not be read, when there are any. `parsed`
@@ -561,7 +612,7 @@ impl Columns {
         records: R,
         names: IdNames,
         size_of: impl Fn(usize, &Annotation) -> (u32, u32),
-        keep_zero_ids: bool,
+        (role, lacking): (Role, Lacking),
         parsed: bool,
     ) -> Result<Self>
     where
@@ -581,6 +632,7 @@ impl Columns {
         let mut num_keypoints = Fill::new(n);
         let mut obbs = Fill::new(n);
         let mut group_of = Fill::new(n);
+        let mut video = VideoFields::new(n, role, lacking, names);
         let mut extra: Vec<Extra> = Vec::new();
         let mut segmentations: Vec<(Segmentation, u32, u32)> = Vec::new();
         let mut mask_missing: Vec<bool> = Vec::new();
@@ -621,11 +673,12 @@ impl Columns {
                     }
                 }
             }
-            if !record.extra.is_empty() {
+            let kept = video.push(row, std::mem::take(&mut record.extra))?;
+            if !kept.is_empty() {
                 if extra.len() < row {
                     extra.resize(row, Extra::new());
                 }
-                extra.push(std::mem::take(&mut record.extra));
+                extra.push(kept);
             } else if !extra.is_empty() {
                 extra.push(Extra::new());
             }
@@ -671,12 +724,13 @@ impl Columns {
                 reasons,
             })
         };
-        let ids = (keep_zero_ids || ids.iter().any(|&id| id != 0)).then_some(ids);
+        let ids = (role == Role::Annotations || ids.iter().any(|&id| id != 0)).then_some(ids);
         let columns = Columns {
-            names,
+            names: video.names,
             labels,
+            unlabeled: lacking.labels,
             crowd,
-            image_ids: Some(image_ids),
+            image_ids: (!lacking.image_ids).then_some(image_ids),
             ids,
             scores: scores.finish(),
             boxes: boxes.finish(),
@@ -686,6 +740,11 @@ impl Columns {
             num_keypoints: num_keypoints.finish(),
             obbs: obbs.finish(),
             group_of: group_of.finish(),
+            track_ids: video.track_ids.finish(),
+            sequence_ids: video.sequence_ids.finish(),
+            frame_ids: video.frame_ids.finish(),
+            visibility: video.visibility.finish(),
+            ignore: video.ignore.finish(),
             extra: (!extra.is_empty()).then_some(extra),
         };
         columns.check_id_kinds()?;
@@ -703,14 +762,30 @@ impl Columns {
         self.names
             .check_one_kind("the image ids", column(&self.image_ids))?;
         self.names
-            .check_one_kind("the annotation ids", column(&self.ids))
+            .check_one_kind("the annotation ids", column(&self.ids))?;
+        for (what, ids) in [
+            ("the track ids", &self.track_ids),
+            ("the sequence ids", &self.sequence_ids),
+        ] {
+            if let Some(ids) = ids {
+                self.names.check_one_kind(what, ids.present().copied())?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Every id of these rows, of any kind.
+    fn every_id(&self) -> impl Iterator<Item = u64> + '_ {
+        let listed = [self.image_ids.as_ref(), self.ids.as_ref()];
+        let listed = listed.into_iter().flatten().flatten().chain(&self.labels);
+        let sparse = [self.track_ids.as_ref(), self.sequence_ids.as_ref()];
+        let sparse = sparse.into_iter().flatten().flat_map(Sparse::present);
+        listed.chain(sparse).copied()
     }
 
     /// The texts these rows use, and no others: what they are pickled with.
     fn own_names(&self) -> IdNames {
-        let ids = [self.image_ids.as_ref(), self.ids.as_ref()];
-        let ids = ids.into_iter().flatten().flatten().chain(&self.labels);
-        self.names.only(ids.copied())
+        self.names.only(self.every_id())
     }
 
     /// The load warning about the rows whose segmentation could not be read
@@ -754,6 +829,11 @@ impl Columns {
             ("num_keypoints", self.num_keypoints.is_some()),
             ("obbs", self.obbs.is_some()),
             ("group_of", self.group_of.is_some()),
+            ("track_ids", self.track_ids.is_some()),
+            ("sequence_ids", self.sequence_ids.is_some()),
+            ("frame_ids", self.frame_ids.is_some()),
+            ("visibility", self.visibility.is_some()),
+            ("ignore", self.ignore.is_some()),
         ];
         has.iter()
             .filter(|(_, there)| *there)
@@ -789,6 +869,11 @@ impl Columns {
                 "num_keypoints" => self.num_keypoints = Some(empty()),
                 "obbs" => self.obbs = Some(empty()),
                 "group_of" => self.group_of = Some(empty()),
+                "track_ids" => self.track_ids = Some(empty()),
+                "sequence_ids" => self.sequence_ids = Some(empty()),
+                "frame_ids" => self.frame_ids = Some(empty()),
+                "visibility" => self.visibility = Some(empty()),
+                "ignore" => self.ignore = Some(empty()),
                 _ => {}
             }
         }
@@ -799,6 +884,7 @@ impl Columns {
             id_names: names,
             image_ids,
             labels,
+            unlabeled,
             boxes,
             masks,
             scores,
@@ -806,9 +892,14 @@ impl Columns {
             areas,
             keypoints,
             group_of,
+            track_ids,
+            sequence_ids,
+            frame_ids,
+            visibility,
+            ignore,
         } = columns;
-        let n = labels.len();
-        for (name, len) in [
+        let lens = [
+            ("labels", (!unlabeled).then_some(labels.len())),
             ("image_ids", image_ids.as_ref().map(Vec::len)),
             ("boxes", boxes.as_ref().map(|(b, _)| b.len())),
             ("masks", masks.as_ref().map(Masks::len)),
@@ -817,13 +908,36 @@ impl Columns {
             ("areas", areas.as_ref().map(Vec::len)),
             ("keypoints", keypoints.as_ref().map(Vec::len)),
             ("group_of", group_of.as_ref().map(Vec::len)),
-        ] {
-            if let Some(len) = len.filter(|&len| len != n) {
-                return Err(Error::InvalidInput(format!(
-                    "{name} has {len} entries and labels has {n}: every column needs one \
-                     entry per object"
-                )));
-            }
+            ("track_ids", track_ids.as_ref().map(Vec::len)),
+            ("sequence_ids", sequence_ids.as_ref().map(Vec::len)),
+            ("frame_ids", frame_ids.as_ref().map(Vec::len)),
+            ("visibility", visibility.as_ref().map(Vec::len)),
+            ("ignore", ignore.as_ref().map(Vec::len)),
+        ];
+        // The labels say how many objects there are, and without them the
+        // first column there is.
+        let mut lens = lens.iter().filter_map(|&(name, len)| Some((name, len?)));
+        let Some((first, n)) = lens.next() else {
+            return Err(Error::InvalidInput(
+                "objects without labels need another column, which says how many there are".into(),
+            ));
+        };
+        if let Some((name, len)) = lens.find(|&(_, len)| len != n) {
+            return Err(Error::InvalidInput(format!(
+                "{name} has {len} entries and {first} has {n}: every column needs one \
+                 entry per object"
+            )));
+        }
+        by_frame(
+            role,
+            image_ids.is_some(),
+            sequence_ids.is_some(),
+            frame_ids.is_some(),
+        )?;
+        if role == Role::Predictions && (visibility.is_some() || ignore.is_some()) {
+            return Err(Error::InvalidInput(
+                "predictions have no visibility and no ignore: both belong to Annotations".into(),
+            ));
         }
         if let Some(scores) = &scores {
             if role == Role::Annotations {
@@ -852,7 +966,8 @@ impl Columns {
         let columns = Columns {
             names,
             crowd: crowd.unwrap_or_else(|| vec![false; n]),
-            labels,
+            labels: if unlabeled { vec![0; n] } else { labels },
+            unlabeled,
             image_ids,
             ids: None,
             scores: scores.map(Sparse::full),
@@ -869,6 +984,11 @@ impl Columns {
             num_keypoints: None,
             obbs: None,
             group_of: group_of.map(Sparse::full),
+            track_ids: track_ids.map(Sparse::full),
+            sequence_ids: sequence_ids.map(Sparse::full),
+            frame_ids: frame_ids.map(Sparse::full),
+            visibility: visibility.map(Sparse::full),
+            ignore: ignore.map(Sparse::full),
             extra: None,
         };
         columns.check_id_kinds()?;
@@ -913,11 +1033,45 @@ impl Columns {
                 .map(|obb| Box::new(*obb)),
             score: self.scores.as_ref().and_then(|c| c.get(i).copied()),
             is_group_of: self.group_of.as_ref().and_then(|c| c.get(i).copied()),
-            extra: self
-                .extra
-                .as_ref()
-                .map_or_else(Extra::new, |e| e[i].clone()),
+            extra: self.extra_at(i),
         }
+    }
+
+    /// The keys outside the COCO schema of row `i`'s record: those its
+    /// columns were read from, then the unknown ones. Where a row names its
+    /// image by id, the image says which sequence and frame it is.
+    fn extra_at(&self, i: usize) -> Extra {
+        fn at<T: Copy + Default>(column: Option<&Sparse<T>>, i: usize) -> Option<T> {
+            column?.get(i).copied()
+        }
+        let unknown = self.extra.as_ref().map(|rows| &rows[i]);
+        let id = |id: u64| match self.names.text(id) {
+            Some(text) => serde_json::Value::from(text),
+            None => serde_json::Value::from(id),
+        };
+        let framed = self.image_ids.is_none();
+        let sequence = at(self.sequence_ids.as_ref(), i).filter(|_| framed);
+        let frame = at(self.frame_ids.as_ref(), i).filter(|_| framed);
+        let read = [
+            (frame_key::SEQUENCE, sequence.map(id)),
+            (frame_key::FRAME, frame.map(serde_json::Value::from)),
+            (frame_key::TRACK, at(self.track_ids.as_ref(), i).map(id)),
+            (
+                frame_key::VISIBILITY,
+                at(self.visibility.as_ref(), i).map(serde_json::Value::from),
+            ),
+            (
+                frame_key::IGNORE,
+                at(self.ignore.as_ref(), i).map(|on| u8::from(on).into()),
+            ),
+        ];
+        if read.iter().all(|(_, value)| value.is_none()) {
+            return unknown.cloned().unwrap_or_default();
+        }
+        (read.into_iter())
+            .filter_map(|(key, value)| Some((key.to_owned(), value?)))
+            .chain(unknown.into_iter().flatten().cloned())
+            .collect()
     }
 
     /// What [`COCO::ann_to_rle`](crate::COCO::ann_to_rle) gives for row
@@ -992,6 +1146,7 @@ impl Columns {
         Ok(Columns {
             names: self.names.clone(),
             labels: take(&self.labels, rows),
+            unlabeled: self.unlabeled,
             crowd: take(&self.crowd, rows),
             image_ids: self.image_ids.as_ref().map(|v| take(v, rows)),
             ids: self.ids.as_ref().map(|v| take(v, rows)),
@@ -1003,6 +1158,11 @@ impl Columns {
             num_keypoints: self.num_keypoints.as_ref().map(|c| c.take(rows)),
             obbs: self.obbs.as_ref().map(|c| c.take(rows)),
             group_of: self.group_of.as_ref().map(|c| c.take(rows)),
+            track_ids: self.track_ids.as_ref().map(|c| c.take(rows)),
+            sequence_ids: self.sequence_ids.as_ref().map(|c| c.take(rows)),
+            frame_ids: self.frame_ids.as_ref().map(|c| c.take(rows)),
+            visibility: self.visibility.as_ref().map(|c| c.take(rows)),
+            ignore: self.ignore.as_ref().map(|c| c.take(rows)),
             extra: self.extra.as_ref().map(|v| take(v, rows)),
         })
     }
@@ -1054,8 +1214,13 @@ impl Columns {
     /// # Errors
     ///
     /// `Error::InvalidInput` when some of the labels are then numbers and
-    /// others text.
+    /// others text, and when the objects have no labels.
     fn map_named_labels(&self, map: &FxHashMap<u64, Option<u64>>, names: &IdNames) -> Result<Self> {
+        if self.unlabeled && self.len() > 0 {
+            return Err(Error::InvalidInput(
+                "map_labels: the objects have no labels to map".into(),
+            ));
+        }
         let mut columns = self.map_labels(map);
         columns.names.join(names)?;
         (columns.names).check_one_kind("the labels", columns.labels.iter().copied())?;
@@ -1078,10 +1243,48 @@ impl Columns {
         if let Some(wanted) = &filter.labels {
             let wanted: FxHashSet<u64> = wanted.iter().copied().collect();
             for (k, label) in keep.iter_mut().zip(&self.labels) {
-                *k &= wanted.contains(label);
+                *k &= !self.unlabeled && wanted.contains(label);
+            }
+        }
+        for (wanted, column) in [
+            (&filter.sequence_ids, &self.sequence_ids),
+            (&filter.track_ids, &self.track_ids),
+        ] {
+            let Some(wanted) = wanted else { continue };
+            let wanted: FxHashSet<u64> = wanted.iter().copied().collect();
+            for (i, k) in keep.iter_mut().enumerate() {
+                let id = column.as_ref().and_then(|ids| ids.get(i));
+                *k &= id.is_some_and(|id| wanted.contains(id));
             }
         }
         keep
+    }
+
+    /// An error for a condition of `filter` that these rows cannot answer,
+    /// which [`matches`](Self::matches) lets nothing meet, or that does not
+    /// say which objects it means.
+    fn check_filter(&self, filter: &ObjectFilter) -> Result<()> {
+        if filter.labels.is_some() && self.unlabeled && self.len() > 0 {
+            return Err(Error::InvalidInput(
+                "filter: the objects have no labels to filter by".into(),
+            ));
+        }
+        if filter.track_ids.is_none() || filter.sequence_ids.is_some() {
+            return Ok(());
+        }
+        // A track id means one object within its sequence only.
+        let mut sequences = self.sequence_ids.iter().flat_map(Sparse::present);
+        let first = sequences.next();
+        match sequences.find(|&id| Some(id) != first) {
+            Some(other) => Err(Error::InvalidInput(format!(
+                "filter: track_ids needs sequence_ids here, because a track id is only one \
+                 object within its sequence, and these objects are in more than one, such as \
+                 {} and {}",
+                self.names.show(*first.unwrap_or(other)),
+                self.names.show(*other)
+            ))),
+            None => Ok(()),
+        }
     }
 
     /// An error naming the first number JSON cannot hold: a NaN or an
@@ -1115,6 +1318,7 @@ impl Columns {
         column("scores", self.scores.as_ref(), std::slice::from_ref)?;
         column("boxes", self.boxes.as_ref(), |b| b.as_slice())?;
         column("areas", self.areas.as_ref(), std::slice::from_ref)?;
+        column("visibility", self.visibility.as_ref(), std::slice::from_ref)?;
         column("keypoints", self.keypoints.as_ref(), Vec::as_slice)?;
         column("obbs", self.obbs.as_ref(), |b| b.as_slice())?;
         // Only a segmentation that was not read can hold one: `Masks` refuses
@@ -1200,10 +1404,9 @@ impl Columns {
         };
         let mut names = IdNames::default();
         for part in &live {
-            let ids = [part.image_ids.as_ref(), part.ids.as_ref()];
-            let ids = ids.into_iter().flatten().flatten().chain(&part.labels);
-            names.join_some(&part.names, ids.copied())?;
+            names.join_some(&part.names, part.every_id())?;
         }
+        let labels = agree("labels", &live, |p| (!p.unlabeled).then_some(&p.labels))?;
         let extra = live.iter().any(|p| p.extra.is_some()).then(|| {
             let mut out = Vec::new();
             for part in &live {
@@ -1216,7 +1419,11 @@ impl Columns {
         });
         let columns = Columns {
             names,
-            labels: join(&live.iter().map(|p| &p.labels).collect::<Vec<_>>()),
+            unlabeled: labels.is_none(),
+            labels: match labels {
+                Some(labels) => join(&labels),
+                None => vec![0; live.iter().map(|p| p.len()).sum()],
+            },
             crowd: join(&live.iter().map(|p| &p.crowd).collect::<Vec<_>>()),
             image_ids,
             ids: agree("ids", &live, |p| p.ids.as_ref())?.map(|v| join(&v)),
@@ -1231,6 +1438,15 @@ impl Columns {
             obbs: agree("obbs", &live, |p| p.obbs.as_ref())?.map(|v| Sparse::concat(&v)),
             group_of: agree("group_of", &live, |p| p.group_of.as_ref())?
                 .map(|v| Sparse::concat(&v)),
+            track_ids: agree("track_ids", &live, |p| p.track_ids.as_ref())?
+                .map(|v| Sparse::concat(&v)),
+            sequence_ids: agree("sequence_ids", &live, |p| p.sequence_ids.as_ref())?
+                .map(|v| Sparse::concat(&v)),
+            frame_ids: agree("frame_ids", &live, |p| p.frame_ids.as_ref())?
+                .map(|v| Sparse::concat(&v)),
+            visibility: agree("visibility", &live, |p| p.visibility.as_ref())?
+                .map(|v| Sparse::concat(&v)),
+            ignore: agree("ignore", &live, |p| p.ignore.as_ref())?.map(|v| Sparse::concat(&v)),
             extra,
         };
         if image_of.is_none() {
@@ -1300,6 +1516,9 @@ pub struct ObjectColumns {
     pub image_ids: Option<Vec<u64>>,
     /// The class of each object: COCO's `category_id`.
     pub labels: Vec<u64>,
+    /// Whether the objects have no labels, as a tracker's of one class:
+    /// `labels` is then not read.
+    pub unlabeled: bool,
     /// One box per object, and how its four numbers are laid out.
     pub boxes: Option<(Vec<[f64; 4]>, BoxFormat)>,
     /// One mask per object.
@@ -1316,6 +1535,19 @@ pub struct ObjectColumns {
     /// Whether each object is an Open Images group-of box: one box around
     /// several instances.
     pub group_of: Option<Vec<bool>>,
+    /// The track each object is a part of, which is the same object only
+    /// within its sequence.
+    pub track_ids: Option<Vec<u64>>,
+    /// The sequence each object is in, which with `frame_ids` names its image
+    /// in place of `image_ids`. Predictions only.
+    pub sequence_ids: Option<Vec<u64>>,
+    /// The number each object's frame has in its sequence. Predictions only.
+    pub frame_ids: Option<Vec<u64>>,
+    /// How much of each object can be seen, from 0 to 1. Annotations only.
+    pub visibility: Option<Vec<f64>>,
+    /// Whether each object is one its file says to leave out. Annotations
+    /// only.
+    pub ignore: Option<Vec<bool>>,
 }
 
 impl ObjectColumns {
@@ -1327,7 +1559,16 @@ impl ObjectColumns {
         }
     }
 
-    /// Sets the texts of the image ids and labels that are text: each is the
+    /// Columns for objects without labels, all of one class: the first column
+    /// set says how many there are.
+    pub fn unlabeled() -> Self {
+        ObjectColumns {
+            unlabeled: true,
+            ..Self::default()
+        }
+    }
+
+    /// Sets the texts of the ids and labels that are text: each is the
     /// id [`IdNames::add`] gave its text.
     #[must_use]
     pub fn id_names(mut self, id_names: IdNames) -> Self {
@@ -1377,6 +1618,42 @@ impl ObjectColumns {
         self
     }
 
+    /// Sets the track each object is a part of.
+    #[must_use]
+    pub fn track_ids(mut self, track_ids: Vec<u64>) -> Self {
+        self.track_ids = Some(track_ids);
+        self
+    }
+
+    /// Sets the sequence each object is in, which goes with
+    /// [`frame_ids`](Self::frame_ids).
+    #[must_use]
+    pub fn sequence_ids(mut self, sequence_ids: Vec<u64>) -> Self {
+        self.sequence_ids = Some(sequence_ids);
+        self
+    }
+
+    /// Sets the number each object's frame has in its sequence.
+    #[must_use]
+    pub fn frame_ids(mut self, frame_ids: Vec<u64>) -> Self {
+        self.frame_ids = Some(frame_ids);
+        self
+    }
+
+    /// Sets how much of each object can be seen, from 0 to 1.
+    #[must_use]
+    pub fn visibility(mut self, visibility: Vec<f64>) -> Self {
+        self.visibility = Some(visibility);
+        self
+    }
+
+    /// Sets which objects their file says to leave out.
+    #[must_use]
+    pub fn ignore(mut self, ignore: Vec<bool>) -> Self {
+        self.ignore = Some(ignore);
+        self
+    }
+
     /// Sets the areas.
     #[must_use]
     pub fn areas(mut self, areas: Vec<f64>) -> Self {
@@ -1407,6 +1684,11 @@ pub struct ObjectFilter {
     pub image_ids: Option<Vec<u64>>,
     /// Keep objects with any of these labels.
     pub labels: Option<Vec<u64>>,
+    /// Keep objects in any of these sequences.
+    pub sequence_ids: Option<Vec<u64>>,
+    /// Keep objects of any of these tracks, in every sequence that has one:
+    /// name the sequences too where there is more than one.
+    pub track_ids: Option<Vec<u64>>,
 }
 
 impl ObjectFilter {
@@ -1427,6 +1709,95 @@ impl ObjectFilter {
     pub fn labels(mut self, labels: impl IntoIterator<Item = u64>) -> Self {
         self.labels = Some(labels.into_iter().collect());
         self
+    }
+
+    /// Keeps objects in any of `sequence_ids`.
+    #[must_use]
+    pub fn sequence_ids(mut self, sequence_ids: impl IntoIterator<Item = u64>) -> Self {
+        self.sequence_ids = Some(sequence_ids.into_iter().collect());
+        self
+    }
+
+    /// Keeps objects of any of `track_ids`.
+    #[must_use]
+    pub fn track_ids(mut self, track_ids: impl IntoIterator<Item = u64>) -> Self {
+        self.track_ids = Some(track_ids.into_iter().collect());
+        self
+    }
+}
+
+/// The columns a tracking evaluator reads.
+pub(super) struct TrackColumns<'a> {
+    columns: &'a Columns,
+    /// The texts of the ids that are text.
+    pub(super) names: &'a IdNames,
+}
+
+impl<'a> TrackColumns<'a> {
+    fn of(columns: &'a Columns, what: &str) -> Result<Self> {
+        let missing = |column: &str, why: &str| {
+            let what = if what.is_empty() { "the objects" } else { what };
+            Err(Error::InvalidInput(format!(
+                "{what} have no {column}: {why}"
+            )))
+        };
+        if columns.len() > 0 && columns.track_ids.is_none() {
+            return missing(
+                "track_ids",
+                "a tracking evaluator follows each object by its track",
+            );
+        }
+        if columns.len() > 0 && columns.boxes.is_none() {
+            return missing("boxes", "a tracking evaluator matches boxes");
+        }
+        Ok(TrackColumns {
+            columns,
+            names: &columns.names,
+        })
+    }
+
+    pub(super) fn len(&self) -> usize {
+        self.columns.len()
+    }
+
+    pub(super) fn classes(&self) -> TrackClasses {
+        match self.columns.labels.first() {
+            _ if self.columns.unlabeled => TrackClasses::None,
+            None => TrackClasses::None,
+            Some(&label) if self.names.text(label).is_some() => TrackClasses::Texts,
+            Some(_) => TrackClasses::Numbers,
+        }
+    }
+
+    /// Row `row`, in the frame at position `frame`. `named` is what a message
+    /// calls it.
+    pub(super) fn row(
+        &self,
+        row: usize,
+        frame: usize,
+        named: impl Fn(&IdNames) -> String,
+    ) -> Result<TrackRow> {
+        let columns = self.columns;
+        let missing = |what: &str, why: &str| {
+            let object = named(self.names);
+            Error::InvalidInput(format!("{object} has no {what}: {why}"))
+        };
+        let id = columns.track_ids.as_ref().and_then(|ids| ids.get(row));
+        let xywh = columns.boxes.as_ref().and_then(|boxes| boxes.get(row));
+        let ignored = columns.ignore.as_ref().and_then(|ignore| ignore.get(row));
+        Ok(TrackRow {
+            frame,
+            id: *id.ok_or_else(|| {
+                missing(
+                    "track_id",
+                    "a tracking evaluator follows each object by its track",
+                )
+            })?,
+            xywh: *xywh.ok_or_else(|| missing("box", "a tracking evaluator matches boxes"))?,
+            class: i64::try_from(columns.labels[row]).unwrap_or(i64::MAX),
+            // As MOTChallenge marks a row to leave out.
+            conf: if ignored == Some(&true) { 0.0 } else { 1.0 },
+        })
     }
 }
 
@@ -1460,9 +1831,34 @@ macro_rules! object_methods {
                 self.columns.ids.as_deref()
             }
 
-            /// The class of each object: COCO's `category_id`.
+            /// The class of each object: COCO's `category_id`. All 0 when
+            /// the objects have none ([`has_labels`](Self::has_labels)).
             pub fn labels(&self) -> &[u64] {
                 &self.columns.labels
+            }
+
+            /// Whether the objects have labels. Those of a tracker or a
+            /// dataset of one class can come without.
+            pub fn has_labels(&self) -> bool {
+                !self.columns.unlabeled
+            }
+
+            /// The track each object is a part of, or `None` when no object
+            /// has one. A track is one object within its sequence only.
+            pub fn track_ids(&self) -> Option<Column<'_, u64>> {
+                self.columns.track_ids.as_ref().map(Sparse::view)
+            }
+
+            /// The sequence each object is in, or `None` when there is no such
+            /// column.
+            pub fn sequence_ids(&self) -> Option<Column<'_, u64>> {
+                self.columns.sequence_ids.as_ref().map(Sparse::view)
+            }
+
+            /// The number of the frame each object is in, or `None` when there
+            /// is no such column.
+            pub fn frame_ids(&self) -> Option<Column<'_, u64>> {
+                self.columns.frame_ids.as_ref().map(Sparse::view)
             }
 
             /// Whether each object is a crowd region: COCO's `iscrowd`.
@@ -1560,11 +1956,24 @@ macro_rules! object_methods {
             }
 
             /// The rows that meet every condition of `filter`. An `image_ids`
-            /// condition matches nothing when the objects carry no image ids.
+            /// condition matches nothing when the objects carry no image ids,
+            /// and the same goes for the other columns;
+            /// [`check_filter`](Self::check_filter) says so first.
             #[must_use]
             pub fn filter(&self, filter: &ObjectFilter) -> Self {
                 let keep = self.columns.matches(filter);
                 Self::with(self, self.columns.keep(&keep))
+            }
+
+            /// An error for a condition of `filter` that needs a word first: one
+            /// on the labels of objects without any, and one on the tracks of
+            /// more than one sequence that does not name the sequences.
+            ///
+            /// # Errors
+            ///
+            /// `Error::InvalidInput`, as above.
+            pub fn check_filter(&self, filter: &ObjectFilter) -> Result<()> {
+                self.columns.check_filter(filter)
             }
 
             /// The objects as records, as a COCO file holds them. A column
@@ -1580,6 +1989,17 @@ macro_rules! object_methods {
             /// masks, keypoints, or oriented boxes.
             pub fn has_geometry(&self, iou_type: IouType) -> bool {
                 self.columns.has_geometry(iou_type)
+            }
+
+            /// What a tracking evaluator reads of these objects, which `what`
+            /// names in messages.
+            ///
+            /// # Errors
+            ///
+            /// `Error::InvalidInput` for objects without tracks or without
+            /// boxes.
+            pub(super) fn track_columns(&self, what: &str) -> Result<TrackColumns<'_>> {
+                TrackColumns::of(&self.columns, what)
             }
 
             /// An error naming the first NaN or infinity among the columns,
@@ -1641,7 +2061,13 @@ impl Annotations {
         records: Vec<Annotation>,
         sizes: impl Fn(u64) -> Option<(u32, u32)>,
     ) -> Result<Self> {
-        Self::from_records_read(records, IdNames::default(), sizes, false)
+        Self::from_records_read(
+            records,
+            IdNames::default(),
+            sizes,
+            Lacking::default(),
+            false,
+        )
     }
 
     /// [`from_records`](Self::from_records) of records whose ids can be text:
@@ -1657,20 +2083,72 @@ impl Annotations {
         names: IdNames,
         sizes: impl Fn(u64) -> Option<(u32, u32)>,
     ) -> Result<Self> {
-        Self::from_records_read(records, names, sizes, false)
+        Self::from_records_read(records, names, sizes, Lacking::default(), false)
     }
 
-    /// [`from_named_records`](Self::from_named_records), with `parsed` when
-    /// the records were read from a JSON file.
+    /// [`from_named_records`](Self::from_named_records), with what the
+    /// records came without, and `parsed` when they were read from a JSON
+    /// file.
     pub(super) fn from_records_read(
         records: Vec<Annotation>,
         names: IdNames,
         sizes: impl Fn(u64) -> Option<(u32, u32)>,
+        lacking: Lacking,
         parsed: bool,
     ) -> Result<Self> {
         let size_of = |_: usize, record: &Annotation| sizes(record.image_id).unwrap_or((0, 0));
-        Columns::from_records(records, names, size_of, true, parsed)
+        // An annotation is on the image it names, in every file.
+        let lacking = Lacking {
+            image_ids: false,
+            ..lacking
+        };
+        let role = (Role::Annotations, lacking);
+        Columns::from_records(records, names, size_of, role, parsed)
             .map(|columns| Annotations { columns })
+    }
+
+    /// These objects under `ids`, one per row.
+    pub(super) fn with_ids(mut self, ids: Vec<u64>) -> Self {
+        self.columns.ids = Some(ids);
+        self
+    }
+
+    /// These objects in the frames `frame_of(image id)` gives as a sequence
+    /// and a number, which a dataset knows of them and they do not.
+    pub(super) fn placed(mut self, frame_of: impl Fn(u64) -> Option<(u64, u64)> + Sync) -> Self {
+        let images = self.columns.image_ids.as_deref().unwrap_or_default();
+        // A video dataset without objects has the columns too.
+        let column = |part: fn((u64, u64)) -> u64| {
+            Sparse::of_rows(images.iter().map(|&id| frame_of(id).map(part)))
+                .unwrap_or_else(|| Sparse::absent(images.len()))
+        };
+        let (sequence_ids, frame_ids) =
+            sim::join(|| column(|place| place.0), || column(|place| place.1));
+        self.columns.sequence_ids = Some(sequence_ids);
+        self.columns.frame_ids = Some(frame_ids);
+        self
+    }
+
+    /// How much of each object can be seen, from 0 to 1, or `None` when no
+    /// object says.
+    pub fn visibility(&self) -> Option<Column<'_, f64>> {
+        self.columns.visibility.as_ref().map(Sparse::view)
+    }
+
+    /// Whether each object is one its file says to leave out, or `None` when
+    /// no object says.
+    pub fn ignore(&self) -> Option<Column<'_, bool>> {
+        self.columns.ignore.as_ref().map(Sparse::view)
+    }
+
+    /// Every id of these rows, of any kind.
+    pub(super) fn every_id(&self) -> impl Iterator<Item = u64> + '_ {
+        self.columns.every_id()
+    }
+
+    /// Which rows meet every condition of `filter`.
+    pub(super) fn matches(&self, filter: &ObjectFilter) -> Vec<bool> {
+        self.columns.matches(filter)
     }
 
     /// The load warning about the rows whose segmentation could not be read
@@ -1723,8 +2201,19 @@ impl Annotations {
     /// each row's area, or `None` for a row without one, its flags, and the
     /// box column.
     pub(super) fn matcher_columns(&self) -> MatcherColumns {
+        static LEFT_OUT: serde_json::Value = serde_json::Value::Bool(true);
+        static KEPT: serde_json::Value = serde_json::Value::Bool(false);
         let c = &self.columns;
         let n = c.len();
+        // The column holds the values that are plainly a yes or a no, and the
+        // record keeps any other.
+        let ignore = |i: usize| {
+            let read = c.ignore.as_ref().and_then(|ignore| ignore.get(i));
+            match read {
+                Some(&on) => Some(if on { &LEFT_OUT } else { &KEPT }),
+                None => c.extra.as_ref().and_then(|extra| extra[i].get("ignore")),
+            }
+        };
         let areas = (0..n)
             .map(|i| c.areas.as_ref().and_then(|areas| areas.get(i).copied()))
             .collect();
@@ -1733,7 +2222,7 @@ impl Annotations {
                 GtFlags::of_fields(FlagFields {
                     iscrowd: c.crowd[i],
                     is_group_of: c.group_of.as_ref().and_then(|g| g.get(i).copied()),
-                    ignore: c.extra.as_ref().and_then(|extra| extra[i].get("ignore")),
+                    ignore: ignore(i),
                     num_keypoints: c.num_keypoints.as_ref().and_then(|k| k.get(i).copied()),
                     keypoints: (c.keypoints.as_ref())
                         .and_then(|k| k.get(i))
@@ -1896,23 +2385,41 @@ impl Predictions {
         names: IdNames,
         sizes: impl Fn(u64) -> Option<(u32, u32)>,
     ) -> Result<Self> {
-        let size_of = |_: usize, record: &Annotation| sizes(record.image_id).unwrap_or((0, 0));
-        Self::from_records_sized(records, names, size_of, Vec::new(), false)
+        Self::from_records_lacking(records, names, Lacking::default(), sizes)
     }
 
-    /// `parsed` when the records were read from a JSON file.
+    /// [`from_named_records`](Self::from_named_records) of records that all
+    /// came without some field: without labels, or with a `video_id` and a
+    /// `frame_index` in place of an `image_id`.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`from_named_records`](Self::from_named_records).
+    pub fn from_records_lacking(
+        records: Vec<Annotation>,
+        names: IdNames,
+        lacking: Lacking,
+        sizes: impl Fn(u64) -> Option<(u32, u32)>,
+    ) -> Result<Self> {
+        let size_of = |_: usize, record: &Annotation| sizes(record.image_id).unwrap_or((0, 0));
+        Self::from_records_sized(records, names, size_of, lacking, (Vec::new(), false))
+    }
+
+    /// `warnings` is what the load noticed, and `parsed` whether the records
+    /// were read from a JSON file.
     fn from_records_sized<R>(
         records: R,
         names: IdNames,
         size_of: impl Fn(usize, &Annotation) -> (u32, u32),
-        mut warnings: Vec<String>,
-        parsed: bool,
+        lacking: Lacking,
+        (mut warnings, parsed): (Vec<String>, bool),
     ) -> Result<Self>
     where
         R: IntoIterator<Item = Annotation>,
         R::IntoIter: ExactSizeIterator,
     {
-        let columns = Columns::from_records(records, names, size_of, false, parsed)?;
+        let role = (Role::Predictions, lacking);
+        let columns = Columns::from_records(records, names, size_of, role, parsed)?;
         warnings.extend(columns.unreadable_note());
         let names = &columns.names;
         if let Some(scores) = &columns.scores {
@@ -1957,15 +2464,16 @@ impl Predictions {
         // becomes columns: the same predictions, without holding 200-byte
         // records.
         use crate::json::{BoxResults, BoxRow};
-        let ((results, warning), names) = reading(|| engine::read_results_rows_file(path, ""))?;
-        let warnings = warning.into_iter().collect();
+        let ((results, lacking, warning), names) =
+            reading(|| engine::read_native_results_file(path))?;
+        let read = (warning.into_iter().collect(), true);
         match results {
             BoxResults::Rows(rows) => {
                 let records = rows.into_iter().map(BoxRow::into_annotation);
-                Self::from_records_sized(records, names, |_, _| (0, 0), warnings, true)
+                Self::from_records_sized(records, names, |_, _| (0, 0), lacking, read)
             }
             BoxResults::Records(records) => {
-                Self::from_records_sized(records, names, |_, _| (0, 0), warnings, true)
+                Self::from_records_sized(records, names, |_, _| (0, 0), lacking, read)
             }
         }
     }
@@ -1975,8 +2483,8 @@ impl Predictions {
     #[cfg(test)]
     pub(crate) fn load_records(path: &Path) -> Result<Self> {
         let ((records, warning), names) = reading(|| engine::read_results_file(path, ""))?;
-        let warnings = warning.into_iter().collect();
-        Self::from_records_sized(records, names, |_, _| (0, 0), warnings, true)
+        let read = (warning.into_iter().collect(), true);
+        Self::from_records_sized(records, names, |_, _| (0, 0), Lacking::default(), read)
     }
 
     /// What loading noticed and did not refuse.
@@ -2015,6 +2523,7 @@ impl Predictions {
             .map(|record| WrittenRecord {
                 record,
                 keys,
+                labeled: self.has_labels(),
                 names: self.id_names(),
             })
             .collect();
@@ -2051,6 +2560,18 @@ impl Predictions {
     /// column and others do not.
     pub fn concat(parts: &[&Predictions]) -> Result<Self> {
         Self::joined(parts, None)
+    }
+
+    /// These predictions on the images `image_ids`, one per row, in place of
+    /// the sequence and frame each names. `names` has the texts of the image
+    /// ids.
+    pub(super) fn with_image_ids(&self, image_ids: Vec<u64>, names: &IdNames) -> Result<Self> {
+        let mut out = self.clone();
+        (out.columns.names).join_some(names, image_ids.iter().copied())?;
+        out.columns.image_ids = Some(image_ids);
+        out.columns.sequence_ids = None;
+        out.columns.frame_ids = None;
+        Ok(out)
     }
 
     fn joined(parts: &[&Predictions], image_of: Option<&[u64]>) -> Result<Self> {
@@ -2119,8 +2640,8 @@ impl Predictions {
     /// # Errors
     ///
     /// `Error::InvalidInput` without `image_ids`, which pair a prediction
-    /// with its image, and without scores, which rank the predictions.
-    /// Predictions with no rows need neither.
+    /// with its image, without scores, which rank the predictions, and
+    /// without labels. Predictions with no rows need none of them.
     pub fn to_engine(&self) -> Result<engine::Predictions> {
         self.engine(None)
     }
@@ -2157,6 +2678,9 @@ impl Predictions {
                     .into(),
             ));
         };
+        if c.unlabeled {
+            return Err(no_labels("the predictions have"));
+        }
         // Ids and areas are no bar: pairing a box result with a ground
         // truth numbers it anew and gives it its box's area, as `load_res`
         // does, whatever the record held.
@@ -2311,6 +2835,9 @@ struct PredictionsRepr {
     records: Vec<Annotation>,
     /// Whether there is an `image_ids` column; records always carry the field.
     image_ids: bool,
+    /// Whether the rows have no labels; records always carry the field.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    unlabeled: bool,
     /// `(row, h, w)` for each polygon or box segmentation drawn on a canvas
     /// other than 0×0.
     sizes: Vec<(usize, u32, u32)>,
@@ -2367,6 +2894,7 @@ impl Serialize for Predictions {
             names: self.columns.own_names(),
             records,
             image_ids: self.columns.image_ids.is_some(),
+            unlabeled: self.columns.unlabeled,
             sizes,
             warnings: self.warnings.clone(),
             columns: empty_columns(&self.columns),
@@ -2379,15 +2907,17 @@ impl<'de> Deserialize<'de> for Predictions {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
         let repr = PredictionsRepr::deserialize(deserializer)?;
         let size_of = canvas_of(&repr.sizes);
+        let lacking = Lacking {
+            labels: repr.unlabeled,
+            image_ids: !repr.image_ids,
+        };
+        let read = (Vec::new(), false);
         let mut predictions =
-            Predictions::from_records_sized(repr.records, repr.names, size_of, Vec::new(), false)
+            Predictions::from_records_sized(repr.records, repr.names, size_of, lacking, read)
                 .map_err(serde::de::Error::custom)?;
         // The warnings of the load, which already say what reading the
         // records again would.
         predictions.warnings = repr.warnings;
-        if !repr.image_ids {
-            predictions.columns.image_ids = None;
-        }
         predictions.columns.restore_empty_columns(&repr.columns);
         Ok(predictions)
     }
@@ -2405,6 +2935,13 @@ struct AnnotationsRepr {
     image_ids: bool,
     /// Whether there is an `ids` column; records always carry the field.
     ids: bool,
+    /// As [`PredictionsRepr`]'s.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    unlabeled: bool,
+    /// The sequence and the frame of each row, which a record leaves to its
+    /// image.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    frames: Option<(Sparse<u64>, Sparse<u64>)>,
     /// `(row, h, w)` for each polygon or box segmentation drawn on a canvas
     /// other than 0×0.
     sizes: Vec<(usize, u32, u32)>,
@@ -2423,6 +2960,8 @@ impl Serialize for Annotations {
             records,
             image_ids: self.columns.image_ids.is_some(),
             ids: self.columns.ids.is_some(),
+            unlabeled: self.columns.unlabeled,
+            frames: (self.columns.sequence_ids.clone()).zip(self.columns.frame_ids.clone()),
             sizes,
             columns: empty_columns(&self.columns),
         }
@@ -2434,8 +2973,17 @@ impl<'de> Deserialize<'de> for Annotations {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
         let repr = AnnotationsRepr::deserialize(deserializer)?;
         let sizes = canvas_of(&repr.sizes);
-        let mut columns = Columns::from_records(repr.records, repr.names, sizes, true, false)
+        let lacking = Lacking {
+            labels: repr.unlabeled,
+            image_ids: false,
+        };
+        let role = (Role::Annotations, lacking);
+        let mut columns = Columns::from_records(repr.records, repr.names, sizes, role, false)
             .map_err(serde::de::Error::custom)?;
+        if let Some((sequence_ids, frame_ids)) = repr.frames {
+            columns.sequence_ids = Some(sequence_ids);
+            columns.frame_ids = Some(frame_ids);
+        }
         if !repr.image_ids {
             columns.image_ids = None;
         }

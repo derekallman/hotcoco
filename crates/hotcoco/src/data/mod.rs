@@ -12,6 +12,7 @@
 //! | [`objects::Annotations`] | Labeled objects, as equal-length columns. |
 //! | [`objects::Predictions`] | A model's objects: the same columns, plus scores. |
 //! | [`dataset::Image`] | One image and its facts. |
+//! | [`video::Sequence`] | One video and its facts. Its frames are images. |
 //! | [`dataset::Dataset`] | Images, classes, and annotations: a ground truth. |
 //!
 //! Preview: nothing here is stable until 2.0.
@@ -20,9 +21,12 @@ pub mod classes;
 pub mod dataset;
 pub mod masks;
 pub mod objects;
+mod tracks;
+pub mod video;
 
 pub use crate::id_names::IdNames;
 pub use classes::{Class, ClassFilter, Classes};
-pub use dataset::{Dataset, Image, ImageKeys};
+pub use dataset::{Dataset, FileRecords, Image, ImageKeys};
 pub use masks::Masks;
 pub use objects::{Annotations, Column, ObjectColumns, ObjectFilter, Predictions, RecordKeys};
+pub use video::Sequence;

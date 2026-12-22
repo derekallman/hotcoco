@@ -1,5 +1,5 @@
 //! Python bindings for the data model: `Masks`, `Class`, `Classes`,
-//! `Annotations`, `Predictions`, `Image`, and `Dataset`.
+//! `Annotations`, `Predictions`, `Image`, `Sequence`, and `Dataset`.
 //!
 //! Each class is a thin shell over its core type in `hotcoco::data`. All of
 //! them are immutable, so one can be shared by several evaluators and read
@@ -21,17 +21,17 @@ use pyo3::types::{PyBytes, PyDict, PyList, PySlice, PyString, PyTuple};
 
 use hotcoco_core::data::{
     Annotations, Class, ClassFilter, Classes, Column, Dataset, IdNames, Masks, ObjectColumns,
-    ObjectFilter, Predictions, RecordKeys,
+    ObjectFilter, Predictions, RecordKeys, Sequence,
 };
 use hotcoco_core::{Annotation, BoxFormat, Error, GroundTruthColumns};
 
 use crate::convert::{
     NameList, RleDict, as_array, bool_vec, boxes_arg, count_arg, dataset_stats_to_py, dict_list,
     extra_to_py, extract_int, f64_vec, field_error, flag_vec, is_bool, keypoints_arg, mask_stack,
-    py_to_keyed_dataset, py_to_record_with, py_to_segmentation, record_list, record_to_py,
-    shaped_array, type_name, with_context,
+    native_records, py_to_file_records, py_to_segmentation, record_list, record_to_py,
+    sequence_stats_to_py, shaped_array, type_name, with_context,
 };
-use crate::ids::{IdReader, PyId, id_column, id_py, ids_py, int_column, told};
+use crate::ids::{IdReader, PyId, id_column, id_py, ids_py, int_column, sparse_id_column, told};
 use crate::{formats, serde_to_py, to_pyerr, warn_on_load};
 
 // ---------------------------------------------------------------------------
@@ -96,17 +96,6 @@ impl<'py> Keywords<'py> {
     pub(crate) fn get(&self, name: &str) -> Option<&Bound<'py, PyAny>> {
         let found = self.given.iter().find(|(given, _)| *given == name);
         found.map(|(_, value)| value)
-    }
-
-    /// The keyword `name`, or the `TypeError` Python raises for a missing
-    /// argument.
-    fn required(&self, name: &str) -> PyResult<&Bound<'py, PyAny>> {
-        self.get(name).ok_or_else(|| {
-            pyo3::exceptions::PyTypeError::new_err(format!(
-                "{}() missing required keyword argument '{name}'",
-                self.call
-            ))
-        })
     }
 }
 
@@ -256,23 +245,42 @@ fn condition_rows(condition: &Bound<'_, PyAny>, rows: &Bound<'_, PyAny>) -> PyRe
     }
 }
 
-/// The `image_ids=` and `labels=` keywords of a `filter` call, each beside
-/// the reader of its ids.
+/// One keyword of a `filter` call that names ids: its name, what it was
+/// given, and an id of the column it selects by, whose kind the ids given
+/// have.
+type IdKeyword<'a, 'py> = (&'static str, Option<&'a Bound<'py, PyAny>>, Option<u64>);
+
+/// The keywords of a `filter` call that name ids. `None` when none was given.
 fn object_filter(
-    image_ids: Option<(&Bound<'_, PyAny>, IdReader)>,
-    labels: Option<(&Bound<'_, PyAny>, IdReader)>,
+    names: &IdNames,
+    keywords: [IdKeyword<'_, '_>; 4],
 ) -> PyResult<Option<ObjectFilter>> {
-    if image_ids.is_none() && labels.is_none() {
-        return Ok(None);
+    let mut filter = None;
+    for (name, given, like) in keywords {
+        let Some(given) = given else { continue };
+        let wanted = ids_arg(given, name, name == "labels", &IdReader::like(names, like))?;
+        let so_far = filter.unwrap_or_else(ObjectFilter::new);
+        filter = Some(match name {
+            "image_ids" => so_far.image_ids(wanted),
+            "labels" => so_far.labels(wanted),
+            "sequence_ids" => so_far.sequence_ids(wanted),
+            _ => so_far.track_ids(wanted),
+        });
     }
-    let mut filter = ObjectFilter::new();
-    if let Some((given, ids)) = image_ids {
-        filter = filter.image_ids(ids_arg(given, "image_ids", false, &ids)?);
-    }
-    if let Some((given, ids)) = labels {
-        filter = filter.labels(ids_arg(given, "labels", true, &ids)?);
-    }
-    Ok(Some(filter))
+    Ok(filter)
+}
+
+/// The error for a `filter` keyword that selects by a column there is none of.
+fn no_column(name: &str) -> PyErr {
+    pyo3::exceptions::PyValueError::new_err(format!(
+        "{name}= selects by the {name} column, and these objects have none"
+    ))
+}
+
+/// The first id of a column that has one.
+fn first_id(column: Option<Column<'_, u64>>) -> Option<u64> {
+    let column = column?;
+    (0..column.len()).find_map(|i| column.get(i).copied())
 }
 
 // ---------------------------------------------------------------------------
@@ -953,7 +961,7 @@ impl PyClasses {
 // ---------------------------------------------------------------------------
 
 /// The column keywords `Annotations` and `Predictions` both take.
-const COLUMNS: [&str; 9] = [
+const COLUMNS: [&str; 10] = [
     "labels",
     "xyxy",
     "xywh",
@@ -963,6 +971,7 @@ const COLUMNS: [&str; 9] = [
     "crowd",
     "area",
     "keypoints",
+    "track_ids",
 ];
 
 /// A column as its reader takes it: an array-like that is neither a numpy
@@ -1002,9 +1011,17 @@ fn object_columns(given: &Keywords<'_>) -> PyResult<ObjectColumns> {
             .map(|value| column_array(value, name))
             .transpose()
     };
-    let labels = column_array(given.required("labels")?, "labels")?;
+    if given.given.is_empty() {
+        return Err(pyo3::exceptions::PyTypeError::new_err(format!(
+            "{}() needs labels= or another column: it says how many objects there are",
+            given.call
+        )));
+    }
     let ids = IdReader::either();
-    let mut columns = ObjectColumns::new(ids.stored_column(&labels, "labels")?);
+    let mut columns = match column("labels")? {
+        Some(labels) => ObjectColumns::new(ids.stored_column(&labels, "labels")?),
+        None => ObjectColumns::unlabeled(),
+    };
     if let Some((name, value, format)) = first {
         columns = columns.boxes(boxes_arg(&column_array(value, name)?, name)?, format);
     }
@@ -1023,7 +1040,35 @@ fn object_columns(given: &Keywords<'_>) -> PyResult<ObjectColumns> {
     if let Some(keypoints) = column("keypoints")? {
         columns = columns.keypoints(keypoints_arg(&keypoints, "keypoints")?);
     }
+    if let Some(track_ids) = column("track_ids")? {
+        columns = columns.track_ids(ids.stored_column(&track_ids, "track_ids")?);
+    }
+    if let Some(frame_ids) = column("frame_ids")? {
+        let frame_ids = IdReader::numbers().stored_column(&frame_ids, "frame_ids")?;
+        columns = columns.frame_ids(frame_ids);
+    }
+    if let Some(sequence_ids) = column("sequence_ids")? {
+        let rows = columns.frame_ids.as_ref().map_or(1, Vec::len);
+        let sequence_ids = sequence_column(&sequence_ids, rows, &ids)?;
+        columns = columns.sequence_ids(sequence_ids);
+    }
     Ok(columns.id_names(ids.into_names()))
+}
+
+/// The `sequence_ids` column: one id per row, or one id alone, which is that
+/// of all `rows` rows.
+fn sequence_column(given: &Bound<'_, PyAny>, rows: usize, ids: &IdReader) -> PyResult<Vec<u64>> {
+    const NAME: &str = "sequence_ids";
+    let one = match given.cast::<PyUntypedArray>() {
+        Ok(array) => array.ndim() == 0,
+        Err(_) => given.is_instance_of::<PyString>() || given.len().is_err(),
+    };
+    if !one {
+        return ids.stored_column(given, NAME);
+    }
+    let id = PyList::new(given.py(), [given])?;
+    let id = ids.stored_column(id.as_any(), NAME)?;
+    Ok(id.repeat(rows))
 }
 
 /// A float column with NaN in the rows that have no value.
@@ -1075,17 +1120,18 @@ fn keypoints_py(
 }
 
 /// Rows as COCO records, new dicts each call, each with the fields `keys`
-/// names: core's rule for a written record, which `save` follows too. `names`
-/// has the texts of their ids.
+/// names: core's rule for a written record, which `save` follows too. They
+/// have a class when `labeled`. `names` has the texts of their ids.
 fn records_py(
     py: Python<'_>,
     records: Vec<Annotation>,
     keys: RecordKeys,
+    labeled: bool,
     names: &IdNames,
 ) -> PyResult<Py<PyList>> {
     let list = PyList::empty(py);
     for record in records {
-        list.append(record_to_py(py, &record, keys, names)?)?;
+        list.append(record_to_py(py, &record, keys, labeled, names)?)?;
     }
     Ok(list.unbind())
 }
@@ -1132,10 +1178,14 @@ macro_rules! object_methods {
             }
 
             /// The class of each object: an ``(n,)`` int64 array, or an
-            /// object array of ``str`` where the labels are strings.
+            /// object array of ``str`` where the labels are strings, or
+            /// ``None`` when the objects have none, being all of one class.
             #[getter]
-            fn labels(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
-                id_column(py, self.inner.labels(), self.inner.id_names(), "labels")
+            fn labels(&self, py: Python<'_>) -> PyResult<Option<Py<PyAny>>> {
+                let inner = &self.inner;
+                (inner.has_labels())
+                    .then(|| id_column(py, inner.labels(), inner.id_names(), "labels"))
+                    .transpose()
             }
 
             /// The image each object is on: an ``(n,)`` int64 array, or an
@@ -1156,6 +1206,38 @@ macro_rules! object_methods {
                 let names = self.inner.id_names();
                 (self.inner.ids())
                     .map(|ids| id_column(py, ids, names, "ids"))
+                    .transpose()
+            }
+
+            /// The track each object is a part of, in an array as ``labels``
+            /// is, or ``None`` when no object has one. A row without a track
+            /// is -1, or ``None`` among strings. A track id means one object
+            /// within its sequence only.
+            #[getter]
+            fn track_ids(&self, py: Python<'_>) -> PyResult<Option<Py<PyAny>>> {
+                let names = self.inner.id_names();
+                (self.inner.track_ids())
+                    .map(|ids| sparse_id_column(py, ids, names, "track_ids"))
+                    .transpose()
+            }
+
+            /// The sequence each object is in, in an array as ``labels`` is,
+            /// or ``None`` when the objects are not from a video.
+            #[getter]
+            fn sequence_ids(&self, py: Python<'_>) -> PyResult<Option<Py<PyAny>>> {
+                let names = self.inner.id_names();
+                (self.inner.sequence_ids())
+                    .map(|ids| sparse_id_column(py, ids, names, "sequence_ids"))
+                    .transpose()
+            }
+
+            /// The number each object's frame has in its sequence: an
+            /// ``(n,)`` int64 array, or ``None`` when the objects are not
+            /// from a video.
+            #[getter]
+            fn frame_ids(&self, py: Python<'_>) -> PyResult<Option<Py<PyAny>>> {
+                (self.inner.frame_ids())
+                    .map(|ids| sparse_id_column(py, ids, &IdNames::new(), "frame_ids"))
                     .transpose()
             }
 
@@ -1219,26 +1301,43 @@ macro_rules! object_methods {
             /// The one positional argument is a boolean array with one entry
             /// per row, or a function that is called with these rows and
             /// returns one. Given both, a row must pass both.
-            #[pyo3(signature = (condition=None, /, *, image_ids=None, labels=None))]
+            ///
+            /// ``track_ids`` needs ``sequence_ids`` beside it when the rows
+            /// are in more than one sequence, because a track id means one
+            /// object within its sequence only.
+            #[pyo3(signature = (condition=None, /, *, image_ids=None, labels=None,
+                                sequence_ids=None, track_ids=None))]
             fn filter(
                 slf: &Bound<'_, Self>,
                 condition: Option<&Bound<'_, PyAny>>,
                 image_ids: Option<&Bound<'_, PyAny>>,
                 labels: Option<&Bound<'_, PyAny>>,
+                sequence_ids: Option<&Bound<'_, PyAny>>,
+                track_ids: Option<&Bound<'_, PyAny>>,
             ) -> PyResult<Self> {
                 let inner = &slf.get().inner;
-                if image_ids.is_some() && inner.image_ids().is_none() {
-                    return Err(pyo3::exceptions::PyValueError::new_err(
-                        "image_ids= selects by the image_ids column, and these objects have none",
-                    ));
+                for (name, given, absent) in [
+                    ("image_ids", image_ids, inner.image_ids().is_none()),
+                    ("sequence_ids", sequence_ids, inner.sequence_ids().is_none()),
+                    ("track_ids", track_ids, inner.track_ids().is_none()),
+                ] {
+                    if given.is_some() && absent {
+                        return Err(no_column(name));
+                    }
                 }
-                let like = |ids: Option<&[u64]>| {
-                    IdReader::like(inner.id_names(), ids.and_then(|ids| ids.first().copied()))
-                };
+                let first = |ids: Option<&[u64]>| ids.and_then(|ids| ids.first().copied());
                 let filter = object_filter(
-                    image_ids.map(|given| (given, like(inner.image_ids()))),
-                    labels.map(|given| (given, like(Some(inner.labels())))),
+                    inner.id_names(),
+                    [
+                        ("image_ids", image_ids, first(inner.image_ids())),
+                        ("labels", labels, first(Some(inner.labels()))),
+                        ("sequence_ids", sequence_ids, first_id(inner.sequence_ids())),
+                        ("track_ids", track_ids, first_id(inner.track_ids())),
+                    ],
                 )?;
+                if let Some(filter) = &filter {
+                    inner.check_filter(filter).map_err(to_pyerr)?;
+                }
                 let mut kept = None;
                 if let Some(condition) = condition {
                     let keep = condition_rows(condition, slf.as_any())?;
@@ -1257,8 +1356,8 @@ macro_rules! object_methods {
             /// are ``[x, y, width, height]``.
             fn to_records(&self, py: Python<'_>) -> PyResult<Py<PyList>> {
                 let inner = &self.inner;
-                let records = inner.to_records();
-                records_py(py, records, inner.record_keys(), inner.id_names())
+                let (records, keys) = (inner.to_records(), inner.record_keys());
+                records_py(py, records, keys, inner.has_labels(), inner.id_names())
             }
 
             fn __repr__(&self) -> String {
@@ -1289,8 +1388,9 @@ from arrays. The keyword names the box layout: ``xyxy=``, ``xywh=``, or
 
 Parameters
 ----------
-labels : array of int or str
-    The class of each object. Required.
+labels : array of int or str, optional
+    The class of each object. Leave it out when they are all of one class;
+    an evaluator that compares classes raises ``ValueError`` without it.
 xyxy, xywh, cxcywh : array of shape (n, 4), optional
     The boxes. Give at most one.
 masks : Masks or array of shape (n, H, W), optional
@@ -1306,6 +1406,14 @@ keypoints : array of shape (n, K, 3), optional
 group_of : array of bool, optional
     Whether each object is an Open Images group-of box, one box around
     several instances. Default: none is.
+track_ids : array of int or str, optional
+    The track each object is a part of. In a ``Dataset``, the sequence and the
+    frame of an object are those of its image.
+visibility : array of float, optional
+    How much of each object can be seen, from 0 to 1.
+ignore : array of bool, optional
+    Whether the ground truth says to leave each object out. Default: it does
+    not say.
 
 Example
 -------
@@ -1335,17 +1443,26 @@ object_methods!(PyAnnotations, "Annotations", {
     #[new]
     #[pyo3(
         signature = (**kwargs),
-        text_signature = "(*, labels, xyxy=None, xywh=None, cxcywh=None, masks=None, \
-                          image_ids=None, crowd=None, area=None, keypoints=None, group_of=None)"
+        text_signature = "(*, labels=None, xyxy=None, xywh=None, cxcywh=None, masks=None, \
+                          image_ids=None, crowd=None, area=None, keypoints=None, \
+                          group_of=None, track_ids=None, visibility=None, ignore=None)"
     )]
     fn new(kwargs: Option<&Bound<'_, PyDict>>) -> PyResult<Self> {
         let mut names = COLUMNS.to_vec();
-        names.push("group_of");
+        names.extend(["group_of", "visibility", "ignore"]);
         let given = Keywords::read("Annotations", &names, kwargs)?;
         let mut columns = object_columns(&given)?;
         if let Some(group_of) = given.get("group_of") {
             let group_of = column_array(group_of, "group_of")?;
             columns = columns.group_of(flag_vec(&group_of, "group_of")?);
+        }
+        if let Some(visibility) = given.get("visibility") {
+            let visibility = column_array(visibility, "visibility")?;
+            columns = columns.visibility(f64_vec(&visibility, "visibility")?);
+        }
+        if let Some(ignore) = given.get("ignore") {
+            let ignore = column_array(ignore, "ignore")?;
+            columns = columns.ignore(flag_vec(&ignore, "ignore")?);
         }
         Annotations::from_columns(columns)
             .map(Self::of)
@@ -1365,20 +1482,44 @@ object_methods!(PyAnnotations, "Annotations", {
                 .unbind(),
         )
     }
+
+    /// How much of each object can be seen, from 0 to 1: an ``(n,)``
+    /// float64 array, NaN where a row does not say, or ``None`` when no
+    /// object says.
+    #[getter]
+    fn visibility(&self, py: Python<'_>) -> Option<Py<PyAny>> {
+        (self.inner.visibility()).map(|column| float_column(py, column))
+    }
+
+    /// Whether the ground truth says to leave each object out: an ``(n,)``
+    /// bool array, or ``None`` when the objects do not say. MOTChallenge
+    /// marks such a row with a 0 in its seventh column. It is the
+    /// evaluator's protocol that decides what to do with one.
+    #[getter]
+    fn ignore(&self, py: Python<'_>) -> Option<Py<PyAny>> {
+        // A row that does not say holds the default, `false`.
+        let column = self.inner.ignore()?;
+        Some(
+            PyArray1::from_slice(py, column.values())
+                .into_any()
+                .unbind(),
+        )
+    }
 });
 
 #[doc = "A model's objects, as equal-length columns: a whole run's, or one
 image's.
 
-The same columns as ``Annotations`` but ``group_of``, plus ``scores``. Load a results file,
-or make them from a model's arrays. The keyword names the box layout:
+The columns of ``Annotations`` that a model has, plus ``scores``. Load a results
+file, or make them from a model's arrays. The keyword names the box layout:
 ``xyxy=``, ``xywh=``, or ``cxcywh=``. Scores are optional here; an evaluator
 that ranks predictions raises ``ValueError`` without them.
 
 Parameters
 ----------
-labels : array of int or str
-    The class of each object. Required.
+labels : array of int or str, optional
+    The class of each object. Leave it out when they are all of one class;
+    an evaluator that compares classes raises ``ValueError`` without it.
 xyxy, xywh, cxcywh : array of shape (n, 4), optional
     The boxes. Give at most one.
 scores : array of float, optional
@@ -1388,6 +1529,14 @@ masks : Masks or array of shape (n, H, W), optional
 image_ids : array of int or str, optional
     The image each object is on. An evaluator pairs a prediction with its
     image by this id.
+track_ids : array of int or str, optional
+    The track each object is a part of.
+sequence_ids : array of int or str, or one of them, optional
+    The sequence each object is in, one value for all of them included. With
+    ``frame_ids``, it names the image in place of ``image_ids``.
+frame_ids : array of int, optional
+    The number of each object's frame in its sequence, as the ground truth
+    counts them.
 crowd, area, keypoints : optional
     As for ``Annotations``.
 
@@ -1425,12 +1574,13 @@ object_methods!(PyPredictions, "Predictions", {
     #[new]
     #[pyo3(
         signature = (**kwargs),
-        text_signature = "(*, labels, xyxy=None, xywh=None, cxcywh=None, scores=None, \
-                          masks=None, image_ids=None, crowd=None, area=None, keypoints=None)"
+        text_signature = "(*, labels=None, xyxy=None, xywh=None, cxcywh=None, scores=None, \
+                          masks=None, image_ids=None, crowd=None, area=None, keypoints=None, \
+                          track_ids=None, sequence_ids=None, frame_ids=None)"
     )]
     fn new(kwargs: Option<&Bound<'_, PyDict>>) -> PyResult<Self> {
         let mut names = COLUMNS.to_vec();
-        names.push("scores");
+        names.extend(["scores", "sequence_ids", "frame_ids"]);
         let given = Keywords::read("Predictions", &names, kwargs)?;
         let mut columns = object_columns(&given)?;
         if let Some(scores) = given.get("scores") {
@@ -1463,6 +1613,10 @@ object_methods!(PyPredictions, "Predictions", {
     /// segmentation that cannot be read as a mask keeps its record, with a
     /// ``DatasetWarning``.
     ///
+    /// A record of a video can have a ``track_id``, and a ``video_id`` with a
+    /// ``frame_index`` in place of the ``image_id``. When every record has a
+    /// ``track_id``, all of them can do without a ``category_id``.
+    ///
     /// Raises ``ValueError`` naming the record and field of a bad value.
     #[staticmethod]
     fn from_records(py: Python<'_>, records: &Bound<'_, PyAny>) -> PyResult<Self> {
@@ -1473,8 +1627,9 @@ object_methods!(PyPredictions, "Predictions", {
             ))
         })?;
         let ids = IdReader::either();
-        let records = dict_list(&list, "records", |record| py_to_record_with(record, &ids))?;
-        let inner = Predictions::from_named_records(records, ids.into_names(), |_| None)
+        let (records, lacking) = native_records(&list, "records", &ids)?;
+        let names = ids.into_names();
+        let inner = Predictions::from_records_lacking(records, names, lacking, |_| None)
             .map_err(to_pyerr)?;
         Self::loaded(py, inner)
     }
@@ -1496,6 +1651,21 @@ object_methods!(PyPredictions, "Predictions", {
     #[pyo3(signature = (csv_path, images_dir=None))]
     fn from_oid(py: Python<'_>, csv_path: PathBuf, images_dir: Option<PathBuf>) -> PyResult<Self> {
         formats::read_oid_predictions(py, &csv_path, images_dir.as_deref()).map(Self::of)
+    }
+
+    /// Load a tracker's MOTChallenge results: a folder with one ``.txt`` file
+    /// per video.
+    ///
+    /// A file's name without ``.txt`` is the id of its sequence, and
+    /// ``frame_ids`` are the numbers in the file, which is how
+    /// ``Dataset.from_mot`` names both. ``labels`` is ``None`` when no file
+    /// names a class.
+    ///
+    /// Raises ``FileNotFoundError`` for a missing folder, and ``ValueError``
+    /// for a row that cannot be read.
+    #[staticmethod]
+    fn from_mot(py: Python<'_>, pred_folder: PathBuf) -> PyResult<Self> {
+        formats::read_mot_predictions(py, &pred_folder).map(Self::of)
     }
 
     /// Write the predictions to ``path`` as a COCO results file: the
@@ -1680,21 +1850,48 @@ impl PyImage {
         Ok(self.image()?.date_captured().map(str::to_owned))
     }
 
+    /// The id of the sequence this image is a frame of, or ``None`` for a
+    /// still.
+    #[getter]
+    fn sequence_id(&self) -> PyResult<Option<PyId<'_>>> {
+        let id = self.image()?.sequence_id();
+        Ok(id.map(|id| id_py(self.dataset.id_names(), id)))
+    }
+
+    /// The frame's number in its sequence, as the file has it, or ``None`` for
+    /// a still. Frames that have no numbers are counted from 0.
+    #[getter]
+    fn frame_id(&self) -> PyResult<Option<u64>> {
+        Ok(self.image()?.frame_id())
+    }
+
     /// The keys of the image record outside the COCO schema, as a new dict.
     #[getter]
     fn extra<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
-        extra_to_py(py, self.image()?.extra())
+        let image = self.image()?;
+        let extra = extra_to_py(py, image.extra())?;
+        if image.sequence_id().is_some() {
+            // Both are attributes of a frame.
+            for key in ["video_id", "frame_index"] {
+                extra.call_method1("pop", (key, py.None()))?;
+            }
+        }
+        Ok(extra)
     }
 
     fn __repr__(&self) -> PyResult<String> {
-        let image = self.image()?;
+        let (image, names) = (self.image()?, self.dataset.id_names());
         let size = match (image.width(), image.height()) {
             (Some(w), Some(h)) => format!(", {w}x{h}"),
             _ => String::new(),
         };
+        let place = match (image.sequence_id(), image.frame_id()) {
+            (Some(id), Some(frame)) => format!(", frame {frame} of {}", names.show(id)),
+            _ => String::new(),
+        };
         Ok(format!(
-            "Image(id={}{size}, {} objects)",
-            self.dataset.id_names().show(image.id()),
+            "Image(id={}{size}{place}, {} objects)",
+            names.show(image.id()),
             self.dataset.rows_of(self.at).len()
         ))
     }
@@ -1720,12 +1917,196 @@ impl PyImage {
     }
 }
 
+#[doc = "One video of a dataset: its frames in order, and its facts.
+
+Read them with ``gt.sequences``, a list in file order, or one by id,
+``gt.get(sequence_id=\"MOT17-02\")``. It reads as a list of its frames, each an
+``Image``: ``len(seq)``, ``seq[0]``, ``seq[10:20]``, ``for image in seq``. It is
+always the whole video: ``gt.filter(sequence_ids=...)`` is what narrows a
+dataset.
+
+Example
+-------
+::
+
+    from hotcoco import Dataset
+
+    gt = Dataset.load(\"video_annotations.json\")
+    for seq in gt.sequences:
+        seq.id, len(seq), seq.frame_rate
+        seq[0].annotations.track_ids     # the tracks in its first frame
+"]
+#[pyclass(name = "Sequence", module = "hotcoco", frozen)]
+pub(crate) struct PyVideo {
+    pub(crate) dataset: Arc<Dataset>,
+    /// The position among the dataset's sequences.
+    pub(crate) at: usize,
+}
+
+impl PyVideo {
+    fn sequence(&self) -> PyResult<&Sequence> {
+        self.dataset.sequences().get(self.at).ok_or_else(|| {
+            pyo3::exceptions::PyIndexError::new_err(format!(
+                "sequence position {} is out of range",
+                self.at
+            ))
+        })
+    }
+
+    /// The positions of the frames among the dataset's images.
+    fn frames(&self) -> &[usize] {
+        self.dataset.frames_of(self.at)
+    }
+
+    fn images(&self, frames: impl IntoIterator<Item = usize>) -> Vec<PyImage> {
+        let image = |at| PyImage {
+            dataset: Arc::clone(&self.dataset),
+            at: self.frames()[at],
+        };
+        frames.into_iter().map(image).collect()
+    }
+
+    /// The sequence alone, as a dataset of one: its frames with their
+    /// objects, its facts, and the class list.
+    fn alone(&self) -> PyResult<Dataset> {
+        let id = self.sequence()?.id();
+        Ok((self.dataset).filter(&ObjectFilter::new().sequence_ids([id])))
+    }
+}
+
+#[pymethods]
+impl PyVideo {
+    /// Whether ``other`` is the same sequence with the same frames and objects,
+    /// from this dataset or another. Defining ``==`` makes ``Sequence``
+    /// unhashable.
+    fn __eq__(&self, py: Python<'_>, other: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
+        let Ok(other) = other.cast::<Self>() else {
+            return Ok(py.NotImplemented());
+        };
+        let other = other.get();
+        let same = |a: &Self, b: &Self| {
+            let (left, right) = (a.frames(), b.frames());
+            left.len() == right.len()
+                && left.iter().zip(right).all(|(&i, &j)| {
+                    a.dataset.images().get(i) == b.dataset.images().get(j)
+                        && a.dataset.annotations_of(i) == b.dataset.annotations_of(j)
+                })
+        };
+        let facts = self.sequence()? == other.sequence()?;
+        Ok(equality(py, Some(facts && py.detach(|| same(self, other)))))
+    }
+
+    /// The number of frames.
+    fn __len__(&self) -> usize {
+        self.frames().len()
+    }
+
+    fn __getitem__(&self, py: Python<'_>, key: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
+        match rows_of(key, self.frames().len())? {
+            Rows::One(at) => {
+                let image = self.images([at]).into_iter().next();
+                Ok(image.into_pyobject(py)?.unbind())
+            }
+            Rows::Many(frames) => Ok(PyList::new(py, self.images(frames))?.into_any().unbind()),
+        }
+    }
+
+    fn __iter__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, pyo3::types::PyIterator>> {
+        PyList::new(py, self.images(0..self.frames().len()))?.try_iter()
+    }
+
+    /// The sequence's id, which its frames carry as ``sequence_id``.
+    #[getter]
+    fn id(&self) -> PyResult<PyId<'_>> {
+        Ok(id_py(self.dataset.id_names(), self.sequence()?.id()))
+    }
+
+    /// The sequence's name, or ``None`` when the file gives none.
+    #[getter]
+    fn name(&self) -> PyResult<Option<String>> {
+        Ok(self.sequence()?.name().map(str::to_owned))
+    }
+
+    /// The width in pixels, or ``None`` when the file gives none.
+    #[getter]
+    fn width(&self) -> PyResult<Option<u32>> {
+        Ok(self.sequence()?.width())
+    }
+
+    /// The height in pixels, or ``None`` when the file gives none.
+    #[getter]
+    fn height(&self) -> PyResult<Option<u32>> {
+        Ok(self.sequence()?.height())
+    }
+
+    /// The frames per second, or ``None`` when the file does not say.
+    #[getter]
+    fn frame_rate(&self) -> PyResult<Option<f64>> {
+        Ok(self.sequence()?.frame_rate())
+    }
+
+    /// The labels of the classes known to be absent from this sequence. A file
+    /// calls them ``neg_category_ids``.
+    #[getter]
+    fn absent_labels(&self) -> PyResult<Vec<PyId<'_>>> {
+        let labels = self.sequence()?.absent_labels();
+        Ok(ids_py(self.dataset.id_names(), labels))
+    }
+
+    /// The labels of the classes not fully marked in this sequence. A file
+    /// calls them ``not_exhaustive_category_ids``.
+    #[getter]
+    fn partial_labels(&self) -> PyResult<Vec<PyId<'_>>> {
+        let labels = self.sequence()?.partial_labels();
+        Ok(ids_py(self.dataset.id_names(), labels))
+    }
+
+    /// The objects in this sequence, in file order, as ``Annotations``.
+    #[getter]
+    fn annotations(&self) -> PyResult<PyAnnotations> {
+        self.sequence()?;
+        Ok(PyAnnotations::of(self.dataset.annotations_in(self.at)))
+    }
+
+    /// The other keys of the sequence's record, as a new dict.
+    #[getter]
+    fn extra<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        extra_to_py(py, self.sequence()?.extra())
+    }
+
+    fn __repr__(&self) -> PyResult<String> {
+        let id = self.sequence()?.id();
+        Ok(format!(
+            "Sequence(id={}, {} frames)",
+            self.dataset.id_names().show(id),
+            self.frames().len()
+        ))
+    }
+
+    fn __reduce__<'py>(slf: &Bound<'py, Self>) -> PyResult<Bound<'py, PyAny>> {
+        let bytes = json_bytes(slf.py(), &slf.get().alone()?)?;
+        reduce(slf, (bytes,))
+    }
+
+    /// Restore a pickled sequence.
+    #[staticmethod]
+    fn _from_json(data: &[u8]) -> PyResult<Self> {
+        let video = PyVideo {
+            dataset: Arc::new(from_json(data)?),
+            at: 0,
+        };
+        video.sequence()?;
+        Ok(video)
+    }
+}
+
 #[doc = "A ground truth: a list of images, the class list, and every annotation.
 
 A ``Dataset`` is made by a loader and never changes, so one can be passed to
 several evaluators. It reads as a list of images: ``len(gt)``, ``gt[0]``,
 ``gt[10:20]``, ``for image in gt``. ``gt.annotations`` is every object and
-``gt.classes`` is the class list.
+``gt.classes`` is the class list. In a video dataset the images are frames,
+and ``gt.sequences`` is the list of videos.
 
 Example
 -------
@@ -1778,6 +2159,10 @@ impl PyDataset {
         Self::loaded(py, inner)
     }
 
+    pub(crate) fn dataset(&self) -> &Arc<Dataset> {
+        &self.inner
+    }
+
     /// The dataset as an evaluator reads it.
     pub(crate) fn ground_truth(&self) -> Arc<GroundTruthColumns> {
         Arc::clone(&self.ground_truth)
@@ -1798,6 +2183,15 @@ impl PyDataset {
         )
     }
 
+    /// The reader of a sequence id to look up here.
+    fn sequence_ids(&self) -> IdReader {
+        IdReader::like(self.inner.id_names(), self.a_sequence())
+    }
+
+    fn a_sequence(&self) -> Option<u64> {
+        self.inner.sequences().first().map(Sequence::id)
+    }
+
     /// A label of the dataset: a class's, or with no class list an object's.
     fn a_label(&self) -> Option<u64> {
         let class = self.inner.classes().iter().next().map(Class::id);
@@ -1806,6 +2200,13 @@ impl PyDataset {
 
     fn image(&self, at: usize) -> PyImage {
         PyImage {
+            dataset: Arc::clone(&self.inner),
+            at,
+        }
+    }
+
+    fn video(&self, at: usize) -> PyVideo {
+        PyVideo {
             dataset: Arc::clone(&self.inner),
             at,
         }
@@ -1829,6 +2230,10 @@ impl PyDataset {
     /// for one that is not COCO JSON. What loading noticed and kept is a
     /// ``DatasetWarning``: duplicate annotation ids, classes that share a
     /// name, a segmentation that cannot be read as a mask.
+    ///
+    /// A file with a ``videos`` list is a video dataset. Each image has a
+    /// ``video_id``, and a ``frame_index`` or the frames are counted from 0
+    /// in file order. An annotation has a ``track_id``.
     #[staticmethod]
     fn load(py: Python<'_>, path: PathBuf) -> PyResult<Self> {
         let inner = py.detach(|| Dataset::load(&path)).map_err(to_pyerr)?;
@@ -1842,11 +2247,9 @@ impl PyDataset {
     /// Raises ``ValueError`` naming the record and field of a bad value.
     #[staticmethod]
     fn from_dict(py: Python<'_>, data: &Bound<'_, PyDict>) -> PyResult<Self> {
-        let ids = IdReader::either();
-        let (records, given) = py_to_keyed_dataset(data, &ids)?;
-        let names = ids.into_names();
+        let records = py_to_file_records(data)?;
         let inner = py
-            .detach(|| Dataset::from_named_records(records, &given, names))
+            .detach(|| Dataset::from_file_records(records))
             .map_err(to_pyerr)?;
         Self::loaded(py, inner)
     }
@@ -1942,6 +2345,26 @@ impl PyDataset {
     ) -> PyResult<Self> {
         let (names, images) = (class_descriptions.as_deref(), images_dir.as_deref());
         Self::loaded(py, formats::read_oid_dataset(py, &csv_path, names, images)?)
+    }
+
+    /// Load a MOTChallenge ground truth, MOT15 to MOT20: a folder with one
+    /// folder per video, such as ``MOT17/train/``.
+    ///
+    /// The id of a sequence is the name of its folder, and its files are
+    /// ``gt/gt.txt`` and ``seqinfo.ini`` there. Every frame that
+    /// ``seqinfo.ini`` counts is an image, one without objects too. Images are
+    /// numbered from 1 over all the videos, and ``frame_id`` is the frame's
+    /// number in the file, from 1 in each video.
+    ///
+    /// ``annotations.ignore`` marks the rows whose confidence is 0, and
+    /// ``annotations.visibility`` is the ninth column. ``annotations.labels``
+    /// is ``None`` when the files name no classes.
+    ///
+    /// Raises ``FileNotFoundError`` for a missing folder or file, and
+    /// ``ValueError`` for a row that cannot be read.
+    #[staticmethod]
+    fn from_mot(py: Python<'_>, gt_folder: PathBuf) -> PyResult<Self> {
+        Self::loaded(py, formats::read_mot_dataset(py, &gt_folder)?)
     }
 
     /// The dataset as a new COCO-shaped dict: the records it holds, key for
@@ -2065,20 +2488,49 @@ impl PyDataset {
             .map(|classes| classes.clone_ref(py))
     }
 
-    /// The image with id ``image_id``.
+    /// The videos, as a list of ``Sequence`` in file order. Empty for a
+    /// dataset of stills.
+    #[getter]
+    fn sequences(&self) -> Vec<PyVideo> {
+        (0..self.inner.sequences().len())
+            .map(|at| self.video(at))
+            .collect()
+    }
+
+    /// The image with id ``image_id``, or the ``Sequence`` with id
+    /// ``sequence_id``. Give one of the two.
     ///
-    /// Raises ``KeyError`` naming the id when no image has it.
-    #[pyo3(signature = (*, image_id))]
-    fn get(&self, image_id: &Bound<'_, PyAny>) -> PyResult<PyImage> {
-        let ids = self.image_ids();
-        let id = (ids.read(image_id)).map_err(|e| with_context(image_id.py(), "image_id", e))?;
-        self.inner
-            .position(id)
-            .map(|at| self.image(at))
-            .ok_or_else(|| {
-                let id = ids.names().show(id).to_string();
-                pyo3::exceptions::PyKeyError::new_err(format!("no image has id {id}"))
-            })
+    /// Raises ``KeyError`` naming the id when nothing has it.
+    #[pyo3(signature = (*, image_id=None, sequence_id=None))]
+    fn get(
+        &self,
+        py: Python<'_>,
+        image_id: Option<&Bound<'_, PyAny>>,
+        sequence_id: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<Py<PyAny>> {
+        let (name, given, kind, of) = match (image_id, sequence_id) {
+            (Some(id), None) => ("image_id", id, "image", self.image_ids()),
+            (None, Some(id)) => ("sequence_id", id, "sequence", self.sequence_ids()),
+            _ => {
+                return Err(pyo3::exceptions::PyTypeError::new_err(
+                    "get() takes one of image_id= and sequence_id=",
+                ));
+            }
+        };
+        let id = (of.read(given)).map_err(|e| with_context(py, name, e))?;
+        let found = if image_id.is_some() {
+            let at = self.inner.position(id);
+            at.map(|at| Py::new(py, self.image(at)).map(Py::into_any))
+        } else {
+            let at = self.inner.sequence_position(id);
+            at.map(|at| Py::new(py, self.video(at)).map(Py::into_any))
+        };
+        found.unwrap_or_else(|| {
+            let id = of.names().show(id).to_string();
+            Err(pyo3::exceptions::PyKeyError::new_err(format!(
+                "no {kind} has id {id}"
+            )))
+        })
     }
 
     /// The dataset narrowed by every condition given, as a new ``Dataset``.
@@ -2092,18 +2544,46 @@ impl PyDataset {
     /// positional argument is a boolean array with one entry per
     /// annotation, or a function that is called with ``annotations`` and
     /// returns one, such as ``lambda a: a.area > 1024``.
-    #[pyo3(signature = (condition=None, /, *, image_ids=None, labels=None))]
+    ///
+    /// ``sequence_ids`` selects videos, as ``image_ids`` selects images: the
+    /// others are dropped with their frames. ``track_ids`` drops the objects
+    /// of every other track, and needs ``sequence_ids`` beside it when the
+    /// dataset has several videos, because a track id means one object
+    /// within its video only.
+    #[pyo3(signature = (condition=None, /, *, image_ids=None, labels=None,
+                        sequence_ids=None, track_ids=None))]
     fn filter(
         &self,
         py: Python<'_>,
         condition: Option<&Bound<'_, PyAny>>,
         image_ids: Option<&Bound<'_, PyAny>>,
         labels: Option<&Bound<'_, PyAny>>,
+        sequence_ids: Option<&Bound<'_, PyAny>>,
+        track_ids: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Self> {
+        let inner = &self.inner;
+        if sequence_ids.is_some() && inner.sequences().is_empty() {
+            return Err(pyo3::exceptions::PyValueError::new_err(
+                "sequence_ids= selects videos, and this dataset has none",
+            ));
+        }
+        let tracks = inner.annotations().track_ids();
+        if track_ids.is_some() && tracks.is_none() {
+            return Err(no_column("track_ids"));
+        }
+        let first = inner.images().first().map(hotcoco_core::data::Image::id);
         let filter = object_filter(
-            image_ids.map(|given| (given, self.image_ids())),
-            labels.map(|given| (given, IdReader::like(self.inner.id_names(), self.a_label()))),
+            inner.id_names(),
+            [
+                ("image_ids", image_ids, first),
+                ("labels", labels, self.a_label()),
+                ("sequence_ids", sequence_ids, self.a_sequence()),
+                ("track_ids", track_ids, first_id(tracks)),
+            ],
         )?;
+        if let Some(filter) = &filter {
+            (inner.annotations().check_filter(filter)).map_err(to_pyerr)?;
+        }
         let mut kept = None;
         if let Some(condition) = condition {
             let annotations = self.annotations_object(py)?;
@@ -2131,6 +2611,8 @@ impl PyDataset {
     /// The shuffle is fixed by ``seed``, and is the one ``COCO.split``
     /// makes: the same images land in the same part. Each part keeps its
     /// images and annotations in file order, and the whole class list.
+    ///
+    /// A video dataset is split by video: each one is whole in one part.
     ///
     /// Raises ``ValueError`` for a fraction outside 0 to 1, and when the
     /// two add up to more than 1.
@@ -2163,6 +2645,8 @@ impl PyDataset {
     /// keeps its images and annotations in file order, and the whole class
     /// list.
     ///
+    /// From a video dataset it picks whole videos, and ``n`` counts them.
+    ///
     /// Raises ``ValueError`` for a ``frac`` outside 0 to 1, and when both
     /// ``n`` and ``frac`` are given or neither is.
     #[pyo3(signature = (n=None, frac=None, seed=None), text_signature = "($self, n=None, frac=None, seed=42)")]
@@ -2192,8 +2676,9 @@ impl PyDataset {
     /// first one's labels, so relabel its predictions too, with
     /// ``Predictions.map_labels``.
     ///
-    /// Raises ``ValueError`` when the class lists differ, and when two
-    /// datasets have an image with the same id.
+    /// Raises ``ValueError`` when the class lists differ, when two datasets
+    /// have an image or a video with the same id, and for a dataset of video
+    /// beside one of stills.
     #[staticmethod]
     fn concat(py: Python<'_>, datasets: Vec<Bound<'_, PyDataset>>) -> PyResult<Self> {
         let held: Vec<Arc<Dataset>> = datasets
@@ -2210,15 +2695,26 @@ impl PyDataset {
 
     /// Counts and size summaries of the dataset, as the dict
     /// ``COCO.stats()`` returns for the same data.
+    ///
+    /// A video dataset has four more keys: ``sequence_count``,
+    /// ``track_count``, ``frames_per_sequence``, and ``track_length``, the
+    /// number of annotations of each track.
     fn stats(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         let inner = &self.inner;
-        dataset_stats_to_py(py, &py.detach(|| inner.stats()), inner.id_names())
+        let (stats, video) = py.detach(|| (inner.stats(), inner.sequence_stats()));
+        let dict = dataset_stats_to_py(py, &stats, inner.id_names())?;
+        if let Some(video) = video {
+            sequence_stats_to_py(dict.bind(py).cast::<PyDict>()?, &video)?;
+        }
+        Ok(dict)
     }
 
     /// Check the dataset for structural errors and quality warnings.
     ///
     /// Returns the dict ``COCO.healthcheck()`` returns for the same data,
-    /// with ``"errors"``, ``"warnings"``, and ``"summary"`` keys.
+    /// with ``"errors"``, ``"warnings"``, and ``"summary"`` keys. In a video
+    /// dataset it also finds a track that is twice in one frame, and a frame
+    /// number that is twice in one video.
     fn healthcheck(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         let inner = &self.inner;
         let names = inner.id_names();
@@ -2257,11 +2753,16 @@ impl PyDataset {
     }
 
     fn __repr__(&self) -> String {
+        let inner = &self.inner;
+        let sequences = match inner.sequences().len() {
+            0 => String::new(),
+            n => format!("{n} sequences, "),
+        };
         format!(
-            "Dataset({} images, {} annotations, {} classes)",
-            self.inner.len(),
-            self.inner.annotations().len(),
-            self.inner.classes().len()
+            "Dataset({sequences}{} images, {} annotations, {} classes)",
+            inner.len(),
+            inner.annotations().len(),
+            inner.classes().len()
         )
     }
 

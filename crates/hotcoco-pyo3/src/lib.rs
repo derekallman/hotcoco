@@ -4281,6 +4281,7 @@ fn hotcoco(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<data::PyAnnotations>()?;
     m.add_class::<data::PyPredictions>()?;
     m.add_class::<data::PyImage>()?;
+    m.add_class::<data::PyVideo>()?;
     m.add_class::<data::PyDataset>()?;
     m.add_class::<native::PyDetectionEval>()?;
     m.add_function(wrap_pyfunction!(init_as_pycocotools, m)?)?;

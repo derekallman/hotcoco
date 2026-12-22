@@ -89,6 +89,62 @@ pub(crate) struct TrackRow {
     pub(crate) conf: f64,
 }
 
+/// What the labels of a side are, which decides whether a protocol's classes
+/// can be read from them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TrackClasses {
+    /// There are none: every object is of one class.
+    None,
+    Numbers,
+    Texts,
+}
+
+impl TrackClasses {
+    pub(crate) fn describe(self) -> &'static str {
+        match self {
+            TrackClasses::None => "no labels",
+            TrackClasses::Numbers => "labels that are numbers",
+            TrackClasses::Texts => "labels that are strings",
+        }
+    }
+}
+
+/// One side of a sequence before it is a [`TrackTable`].
+#[derive(Debug)]
+pub(crate) struct TrackSide {
+    /// Rows of one frame are in the order they were given.
+    pub(crate) rows: Vec<TrackRow>,
+    /// How a message shows the id of each track, by the number `rows` has for
+    /// it. Empty for ids that are numbers, which show as they are.
+    pub(crate) texts: Vec<String>,
+}
+
+/// One sequence of [`SequencePairs`].
+#[derive(Debug)]
+pub(crate) struct SequencePair {
+    /// `None` for one the evaluator numbers.
+    pub(crate) name: Option<String>,
+    /// The number of each frame, in order.
+    pub(crate) frames: Vec<u64>,
+    pub(crate) gt: TrackSide,
+    pub(crate) pred: TrackSide,
+}
+
+/// Sequences to evaluate, each a ground truth and the predictions on it.
+///
+/// [`Dataset::sequence_pairs`](crate::data::Dataset::sequence_pairs) and
+/// [`SequencePairs::from_frames`] make one, and
+/// [`TrackingEval::update_sequences`](crate::tracking::TrackingEval::update_sequences)
+/// evaluates it.
+///
+/// Preview: nothing here is stable until 2.0.
+#[derive(Debug)]
+pub struct SequencePairs {
+    pub(crate) sequences: Vec<SequencePair>,
+    pub(crate) gt_classes: TrackClasses,
+    pub(crate) pred_classes: TrackClasses,
+}
+
 /// One side of one tracking sequence — its ground truth or its predictions:
 /// a box per row, grouped by frame, with each frame's rows in one contiguous
 /// run in the order they were given.
@@ -142,6 +198,12 @@ impl TrackTable {
         Some(Self::from_order(rows.len(), frame_start, |k| {
             rows[order[k]]
         }))
+    }
+
+    /// The table with every row of the class `class`.
+    pub(crate) fn of_class(mut self, class: i64) -> Self {
+        self.class.fill(class);
+        self
     }
 
     /// The rows where `keep` is true, still grouped by frame, renumbered

@@ -84,13 +84,12 @@ def _update_semantic(ev):
 
 
 def _tracking():
-    return tracking.TrackingEval("MOT17")
+    return tracking.TrackingEval("box", protocol="mot17")
 
 
 def _update_tracking(ev):
-    gt = np.array([[1, 1, 0, 0, 10, 10, 1, 1, 1]], dtype=np.float64)
-    pred = np.array([[1, 5, 0, 0, 10, 10, 0.9]], dtype=np.float64)
-    ev.update("seq", gt, pred, num_frames=1)
+    frame = {"boxes": [[0, 0, 10, 10]], "track_ids": [1], "labels": [1]}
+    ev.update([frame], [frame], sequence_id="seq")
 
 
 # family -> (a fresh evaluator, the step that gives it something to report)
@@ -183,7 +182,16 @@ NOT_RESULT_READERS = {
         "num_classes",
         "class_names",
     },
-    "tracking": {"update", "update_folders", "merge", "benchmark", "clear_threshold", "identity_threshold"},
+    "tracking": {
+        "update",
+        "update_folders",
+        "merge",
+        "geometry",
+        "protocol",
+        "benchmark",
+        "clear_threshold",
+        "identity_threshold",
+    },
     # `classes` is the evaluator's own state: None until something fixes them.
     "detection-native": {"update", "merge", "geometry", "protocol", "classes"},
 }
@@ -251,10 +259,9 @@ def test_results_carries_the_same_three_keys(family):
 
 def test_the_three_keys_report_a_deviation():
     """A list that is always empty would pass the test above."""
-    ev = tracking.TrackingEval()  # no benchmark: a ground-truth row with conf 0 is kept
-    gt = np.array([[1, 1, 0, 0, 10, 10, 0, 1, 1]], dtype=np.float64)
-    pred = np.array([[1, 5, 0, 0, 10, 10, 0.9]], dtype=np.float64)
-    ev.update("seq", gt, pred, num_frames=1)
+    ev = tracking.TrackingEval()  # no protocol: ground truth marked ignore is kept
+    frame = {"boxes": [[0, 0, 10, 10]], "track_ids": [1]}
+    ev.update([{**frame, "ignore": [True]}], [frame])
     with pytest.warns(hotcoco.ReferenceDeviationWarning, match="conf"):
         report = ev.compute()
     assert report.provenance == "extension"
@@ -342,9 +349,9 @@ def test_a_negative_mota_stays_a_number():
     """MOTA can be negative; "not computed" is decided where a family makes its
     numbers, never by the sign, so a negative MOTA is not None."""
     ev = tracking.TrackingEval()
-    gt = np.array([[1, 1, 0, 0, 10, 10, 1, 1, 1]], dtype=np.float64)
-    pred = np.array([[1, k, 50 * k, 50 * k, 10, 10, 0.9] for k in range(2, 6)], dtype=np.float64)
-    ev.update("seq", gt, pred, num_frames=1)
+    wrong = [[50 * k, 50 * k, 50 * k + 10, 50 * k + 10] for k in range(2, 6)]
+    gt = {"boxes": [[0, 0, 10, 10]], "track_ids": [1]}
+    ev.update([gt], [{"boxes": wrong, "track_ids": [2, 3, 4, 5]}], sequence_id="seq")
     report = ev.compute()
     assert report.metrics["MOTA"] is not None and report.metrics["MOTA"] < 0
     assert report.per_group["seq"]["MOTA"] == report.metrics["MOTA"]

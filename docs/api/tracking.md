@@ -1,7 +1,7 @@
 # tracking
 
 Multi-object tracking — HOTA, CLEAR (MOTA, MOTP), and Identity (IDF1) —
-against TrackEval, on MOTChallenge 2D boxes.
+against TrackEval, on 2D boxes.
 
 === "Python"
 
@@ -12,12 +12,12 @@ against TrackEval, on MOTChallenge 2D boxes.
 === "Rust"
 
     ```rust
-    use hotcoco::tracking::{Benchmark, TrackingEval};
+    use hotcoco::tracking::{Benchmark, SequencePairs, TrackingEval};
     ```
 
 The [tracking guide](../guide/tracking.md) covers what the metrics measure,
-the two input forms, what each benchmark cleans up, and what is not covered
-yet. This page is the signatures and return shapes.
+the ways to give an evaluator its videos, what each protocol cleans up, and what
+is not covered yet. This page is the signatures and return shapes.
 
 ---
 
@@ -27,8 +27,9 @@ yet. This page is the signatures and return shapes.
 
     ```python
     TrackingEval(
-        benchmark: str | None = None,
+        geometry: str = "box",
         *,
+        protocol: str | None = None,
         clear_threshold: float = 0.5,
         identity_threshold: float = 0.5,
     )
@@ -36,7 +37,8 @@ yet. This page is the signatures and return shapes.
 
     | Parameter | Description |
     |-----------|-------------|
-    | `benchmark` | `"MOT15"`, `"MOT16"`, `"MOT17"`, or `"MOT20"`, in any case: the MOTChallenge clean-up to apply. `None` evaluates every row as given. An unknown name raises `ValueError` |
+    | `geometry` | What is compared: `"box"`, the only one so far. Another name raises `ValueError` |
+    | `protocol` | `"mot15"`, `"mot16"`, `"mot17"`, or `"mot20"`, in any case: the MOTChallenge [clean-up](../guide/tracking.md#what-each-protocol-cleans-up) to apply. `None` evaluates every object. An unknown name raises `ValueError` |
     | `clear_threshold` | The IoU at which CLEAR counts a match, TrackEval's `THRESHOLD` option |
     | `identity_threshold` | The same for Identity. Either threshold outside 0 to 1 raises `ValueError` |
 
@@ -44,33 +46,104 @@ yet. This page is the signatures and return shapes.
 
     ```rust
     TrackingEval::new(benchmark: Option<Benchmark>, clear_threshold: f64, identity_threshold: f64) -> Result<TrackingEval>
-    "MOT17".parse::<Benchmark>() -> Result<Benchmark>      // any case; Benchmark::Mot15, Mot16, Mot17, Mot20
+    "mot17".parse::<Benchmark>() -> Result<Benchmark>      // any case; Benchmark::Mot15, Mot16, Mot17, Mot20
     ```
 
 ### Methods
 
 | Method | Returns | Description |
 |--------|---------|-------------|
-| `update(name, gt, pred, *, num_frames)` | `None` | Evaluate one sequence and keep its result. `gt` and `pred` are 2-D arrays of MOTChallenge rows, `frame, id, x, y, w, h, conf, class, visibility`, as a numpy array of any integer or float dtype or a list of rows. Ground truth needs 8 columns with a benchmark and 6 without; predictions need 6. Frames run from 1 to `num_frames`. The rows are copied and evaluated without the GIL. `ValueError`, naming the sequence, on a name already evaluated, too few columns, a frame outside `1..num_frames`, a `num_frames` too large to index, a fractional or negative frame or id, a box or confidence that is not finite, a box whose far edge or area passes the largest float, a track id twice in one frame, or a benchmark's class rule; nothing is kept then. `TypeError` for an array that is not 2-D |
-| `update_folders(gt_folder, pred_folder, *, seqmap=None)` | `int` | Evaluate every sequence of a benchmark in TrackEval's layout, in parallel; returns how many. Sequence `s` is `{gt_folder}/{s}/gt/gt.txt` with the `seqLength` of `{gt_folder}/{s}/seqinfo.ini`, against `{pred_folder}/{s}.txt`. The sequences are those `seqmap` names after its header line, or every folder in `gt_folder` not starting with a dot. `FileNotFoundError` naming a missing folder or file; `ValueError` for a line that is not numbers, a `seqinfo.ini` with no `seqLength`, a sequence already evaluated, or anything `update` refuses. Nothing is kept then |
-| `merge(other)` | `None` | Add another evaluator's sequences — the shards of a distributed run. `ValueError` if the two differ in benchmark or thresholds, share a sequence, or are the same evaluator |
+| [`update(gt, pred, *, sequence_id=None)`](#update) | `None` | Evaluate whole videos and keep their results |
+| `merge(other)` | `None` | Add another evaluator's videos — the shards of a distributed run. `ValueError` if the two differ in protocol or thresholds, share a video, are the same evaluator, or numbered their videos for want of a `sequence_id` |
 | `compute()` | `Report` | The run as a [`Report`](report.md); see [`compute()`](#compute) |
-| `sequence_curves(name)` | `dict` | The per-threshold values of the sequence named; see [`sequence_curves()`](#sequence_curves). `KeyError` for a sequence not evaluated |
-| `benchmark`, `clear_threshold`, `identity_threshold` | | The configuration; `benchmark` is the upper-case name or `None` |
+| `sequence_curves(name)` | `dict` | The per-threshold values of the video with that id; see [`sequence_curves()`](#sequence_curves). `KeyError` for a video not evaluated |
+| `geometry`, `protocol`, `clear_threshold`, `identity_threshold` | | The configuration; `protocol` is the lower-case name or `None` |
 
-`compute()` and `sequence_curves()` raise `RuntimeError` before any sequence is
+`compute()` and `sequence_curves()` raise `RuntimeError` before any video is
 added. An evaluator pickles; `pickle.loads(pickle.dumps(ev))` carries the
-configuration and every sequence's result.
+configuration and every video's result.
 
-In Rust, `report()` returns the `EvalReport` that `compute()` wraps, and
-`Result` where Python raises. `update` takes each side as a row-major `&[f64]`
-with its column count, `update(name, gt, gt_ncols, pred, pred_ncols, num_frames)`;
-`update_folders` takes `&Path`s and an `Option<&Path>` seqmap; `results()` returns
+### `update`
+
+=== "Python"
+
+    ```python
+    update(gt, pred, *, sequence_id=None) -> None
+    ```
+
+=== "Rust"
+
+    ```rust
+    fn update_sequences(&mut self, pairs: &SequencePairs) -> Result<usize>      // how many
+
+    Dataset::sequence_pairs(&self, predictions: &Predictions) -> Result<SequencePairs>
+    Dataset::sequence_pair(&self, position: usize, predictions: &Predictions) -> Result<SequencePairs>
+    SequencePairs::from_frames(name: Option<String>, frames: &[(&Annotations, &Predictions)]) -> Result<SequencePairs>
+    ```
+
+!!! note "Preview"
+    `update(gt, pred)` is new in 1.8 and might change before 2.0; see
+    [Stability and versions](../getting-started/stability.md).
+
+`gt` and `pred` are one of three things:
+
+| `gt` | `pred` | Evaluates |
+|---|---|---|
+| A [`Dataset`](data.md#videos) with videos | A `Predictions` that names its images by `image_ids`, or by `sequence_ids` and `frame_ids` | Every video, in parallel. One without predictions counts: everything in it is missed |
+| One [`Sequence`](data.md#sequence) of a dataset | A `Predictions` on that video alone, such as `pred.filter(sequence_ids=[seq.id])` | That video |
+| A list with one item per frame, in order | A list of the same length | One video, whose id is `sequence_id` |
+
+An item of a list is an `Annotations`, an `Image`, or a dict for the ground truth, and a
+`Predictions` or a dict for the predictions. A dict holds arrays:
+
+| Key | Value |
+|-----|-------|
+| `boxes` | Shape `(n, 4)`, `[x1, y1, x2, y2]` corners |
+| `track_ids` | The track of each box, an `int` or a `str` |
+| `labels` | Optional. MOTChallenge's class numbers, read under a protocol. Predictions without labels are pedestrians |
+| `ignore` | Optional, ground truth only: whether a protocol leaves the object out |
+
+Any other key is ignored. An array is a numpy array or anything `numpy.asarray`
+reads, such as a CPU tensor. A frame without objects has empty arrays. `sequence_id` is
+an `int` or a `str`. Without it the videos are numbered from 1 as they arrive, and one
+evaluator takes either numbered videos or named ones: `RuntimeError` for a mix.
+
+Arrays are read with the GIL held, and videos are evaluated without it. Nothing is kept
+when `update` raises:
+
+- `ValueError`, naming the video, for one already evaluated, a track twice in one frame,
+  a box or a score that is not finite, a box whose far edge or area passes the largest
+  float, an object without a box or a track, ground truth without labels under a
+  protocol that reads them, and a label that breaks the protocol's rules.
+- `ValueError` for a dataset without videos, a prediction on an image, a video, or a
+  frame that `gt` does not have, and lists of different lengths.
+- `TypeError` for a `Dataset` beside a list, and for an item of another kind.
+
+### Earlier names
+
+!!! warning "These go away in 2.0"
+    The forms that take MOTChallenge rows and folders work through 1.x and give a
+    `HotcocoDeprecationWarning`. [The list](../getting-started/stability.md#names-that-go-away-in-20)
+    says what to use instead.
+
+| Name | Returns | Description |
+|--------|---------|-------------|
+| `TrackingEval(benchmark="MOT17")`, `TrackingEval("MOT17")` | | The earlier name of `protocol`. `ev.benchmark` is the upper-case name or `None` |
+| `update(name, gt, pred, *, num_frames)` | `None` | Evaluate one video of arrays. `gt` and `pred` are 2-D arrays of MOTChallenge rows, `frame, id, x, y, w, h, conf, class, visibility`, or lists of rows. Ground truth needs 8 columns with a protocol and 6 without; predictions need 6. Frames run from 1 to `num_frames`. `ValueError` for what `update` above refuses, and for too few columns, a frame outside `1..num_frames`, and a fractional or negative frame or id; `TypeError` for an array that is not 2-D |
+| `update_folders(gt_folder, pred_folder, *, seqmap=None)` | `int` | Evaluate the videos of a benchmark in TrackEval's [layout](../guide/tracking.md#evaluate-a-motchallenge-folder); returns how many. They are those a TrackEval `seqmap` names after its header line, or every folder in `gt_folder` not starting with a dot. `FileNotFoundError` naming a missing folder or file |
+
+### In Rust
+
+`report()` returns the `EvalReport` that `compute()` wraps, and `Result` where
+Python raises. `convert::{mot_to_dataset, mot_to_predictions}` read MOTChallenge
+folders. `update(name, gt, gt_ncols, pred, pred_ncols, num_frames)` takes each side as
+row-major `&[f64]` MOTChallenge rows; `update_folders` takes `&Path`s and an
+`Option<&Path>` seqmap; `results()` returns
 the combined `TrackingResult`, with `hota`, `clear`, `identity`, and `count`
 fields (the `metrics::tracking` types `HotaResult`, `ClearResult`,
 `IdentityResult`, and `CountResult`), which serializes flat under TrackEval's
 names; `sequence_results()` returns a `&BTreeMap<String, TrackingResult>`;
-`curves()` is the combined run's, and `TrackingResult::curves()` a sequence's;
+`curves()` is the combined run's, and `TrackingResult::curves()` a video's;
 and `summarize_lines()` is the printed tables.
 
 ### `compute()`
@@ -78,12 +151,12 @@ and `summarize_lines()` is the printed tables.
 | Attribute | Contents |
 |-----|----------|
 | `metrics` | The combined run, TrackEval's `COMBINED_SEQ`: the 44 `METRIC_NAMES` values under TrackEval's field names, every one a float, counts included |
-| `per_group` | Sequence name → its 44 values and `Frames`, its frame count |
-| `per_class` | Empty; only pedestrians are scored |
+| `per_group` | A video's id, as text → its 44 values and `Frames`, its frame count |
+| `per_class` | Empty: nothing is scored by class |
 | `curves` | HOTA's per-threshold values for the combined run: `alphas`, then `HOTA`, `DetA`, `AssA`, `DetRe`, `DetPr`, `AssRe`, `AssPr`, `LocA`, `OWTA`, `HOTA_TP`, `HOTA_FN`, `HOTA_FP` |
-| `params` | `benchmark`, `clear_threshold`, `identity_threshold`, `n_sequences`, `num_alphas` |
-| `provenance`, `deviations` | `"parity_verified"`, or `"extension"` with one entry when `benchmark` is `None` and a ground-truth row has `conf` 0, which TrackEval never evaluates |
-| `print(report)` | TrackEval's HOTA, CLEAR, Identity, and Count tables: a row per sequence and a `COMBINED` row, scores in percent |
+| `params` | `protocol`, `clear_threshold`, `identity_threshold`, `n_sequences`, `num_alphas`, and `benchmark`, the protocol's earlier name |
+| `provenance`, `deviations` | `"parity_verified"`, or `"extension"` with one entry when `protocol` is `None` and a ground-truth object is marked `ignore`, which TrackEval never evaluates |
+| `print(report)` | TrackEval's HOTA, CLEAR, Identity, and Count tables: a row per video and a `COMBINED` row, scores in percent |
 
 ```python
 report.metrics

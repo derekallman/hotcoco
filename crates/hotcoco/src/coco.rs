@@ -182,6 +182,44 @@ pub(crate) fn split_image_ids(
     })
 }
 
+/// The id in `canonical` of each category of `categories`, matched by name
+/// and supercategory: what a merge gives the ids of a later dataset.
+///
+/// # Errors
+///
+/// `Error::InvalidInput` when the two do not have the same categories.
+pub(crate) fn category_remap(
+    canonical: &[Category],
+    categories: &[Category],
+) -> crate::error::Result<HashMap<u64, u64>> {
+    if std::ptr::eq(canonical, categories) {
+        return Ok(canonical.iter().map(|c| (c.id, c.id)).collect());
+    }
+    if categories.len() != canonical.len() {
+        return Err(Error::InvalidInput(format!(
+            "Cannot merge: datasets have different numbers of categories ({} vs {})",
+            canonical.len(),
+            categories.len()
+        )));
+    }
+    let id_of: HashMap<(&str, Option<&str>), u64> = canonical
+        .iter()
+        .map(|c| ((c.name.as_str(), c.supercategory.as_deref()), c.id))
+        .collect();
+    categories
+        .iter()
+        .map(|c| {
+            let id = id_of.get(&(c.name.as_str(), c.supercategory.as_deref()));
+            id.map(|&id| (c.id, id)).ok_or_else(|| {
+                Error::InvalidInput(format!(
+                    "Cannot merge: category '{}' not found in first dataset",
+                    c.name
+                ))
+            })
+        })
+        .collect()
+}
+
 /// Which images a sample holds: the one rule behind [`COCO::sample`] and
 /// [`data::Dataset::sample`](crate::data::Dataset::sample). `img_ids` is
 /// every image's id, in file order.
@@ -1732,41 +1770,10 @@ impl COCO {
         }
 
         let canonical_cats = &datasets[0].categories;
-        let canonical_key_to_id: HashMap<(String, Option<String>), u64> = canonical_cats
+        let cat_remaps = datasets
             .iter()
-            .map(|c| ((c.name.clone(), c.supercategory.clone()), c.id))
-            .collect();
-
-        // Build per-dataset category ID remaps (dataset[0] is identity)
-        let mut cat_remaps: Vec<HashMap<u64, u64>> = Vec::new();
-        let identity: HashMap<u64, u64> = canonical_cats.iter().map(|c| (c.id, c.id)).collect();
-        cat_remaps.push(identity);
-
-        for ds in datasets.iter().skip(1) {
-            if ds.categories.len() != canonical_cats.len() {
-                return Err(Error::InvalidInput(format!(
-                    "Cannot merge: datasets have different numbers of categories ({} vs {})",
-                    canonical_cats.len(),
-                    ds.categories.len()
-                )));
-            }
-            let mut remap = HashMap::new();
-            for cat in &ds.categories {
-                let key = (cat.name.clone(), cat.supercategory.clone());
-                match canonical_key_to_id.get(&key) {
-                    Some(&canonical_id) => {
-                        remap.insert(cat.id, canonical_id);
-                    }
-                    None => {
-                        return Err(Error::InvalidInput(format!(
-                            "Cannot merge: category '{}' not found in first dataset",
-                            cat.name
-                        )));
-                    }
-                }
-            }
-            cat_remaps.push(remap);
-        }
+            .map(|ds| category_remap(canonical_cats, &ds.categories))
+            .collect::<crate::error::Result<Vec<_>>>()?;
 
         let mut all_images: Vec<Image> = Vec::new();
         let mut all_anns: Vec<Annotation> = Vec::new();
@@ -1798,6 +1805,13 @@ impl COCO {
                     .id
                     .checked_add(img_offset)
                     .ok_or_else(|| id_overflow("image", img.id, img_offset))?;
+                let lists = [
+                    &mut new_img.neg_category_ids,
+                    &mut new_img.not_exhaustive_category_ids,
+                ];
+                for id in lists.into_iter().flatten() {
+                    *id = *cat_remap.get(id).unwrap_or(id);
+                }
                 all_images.push(new_img);
                 max_img_id = max_img_id.max(img.id);
             }
@@ -2103,6 +2117,9 @@ pub(crate) trait GroundTruthSource:
     /// What [`COCO::check_mask_dims`] says of [`to_coco`](Self::to_coco).
     fn check_mask_dims(&self, img_ids: &[u64], cat_ids: Option<&[u64]>)
     -> crate::error::Result<()>;
+    /// Whether the annotations have labels. Without them every one has the
+    /// category 0, which is no class.
+    fn has_labels(&self) -> bool;
     /// The texts of the ids that are text: everything else here has their
     /// numbers.
     fn id_names(&self) -> &crate::id_names::IdNames;
@@ -2113,6 +2130,14 @@ pub(crate) trait GroundTruthSource:
     /// with a size of its own, is not the size of its image; `None` when
     /// there is none.
     fn mask_size_note(&self) -> Option<String>;
+}
+
+/// The error for objects without labels, whose owner `who` names, such as
+/// "the predictions have".
+pub(crate) fn no_labels(who: &str) -> Error {
+    Error::InvalidInput(format!(
+        "{who} no labels: a detection evaluator compares each class with itself"
+    ))
 }
 
 /// The warning about ground-truth masks that are not the size of their
@@ -2190,6 +2215,11 @@ enum Drawn {
 }
 
 impl GroundTruthColumns {
+    /// Whether the annotations have labels.
+    pub(crate) fn has_labels(&self) -> bool {
+        self.source.has_labels()
+    }
+
     /// The texts of the ids that are text.
     pub(crate) fn id_names(&self) -> &crate::id_names::IdNames {
         self.source.id_names()

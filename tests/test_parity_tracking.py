@@ -4,10 +4,13 @@ The fixture (`fixtures/trackeval_expected.json`) holds MOTChallenge rows and
 what TrackEval `12c8791` computed for them under numpy 1.23.5 and scipy 1.15.3;
 `scripts/gen_tracking_fixtures.py` regenerates it (`just gen-tracking-fixtures`).
 This file owns TrackEval parity: it checks the core through the bindings, on
-the two input paths they add:
+every input path they add:
 
-- `TrackingEval.update` on numpy arrays, one sequence per call, and on lists;
-- `update_folders` on the MOTChallenge folder layout, written to a temp dir.
+- `TrackingEval.update(gt, pred)` on what `from_mot` reads from the MOTChallenge
+  folder layout, written to a temp dir: the whole dataset, one sequence at a time,
+  and one frame at a time;
+- the forms that go away in 2.0: `update(name, gt, pred, num_frames=)` on numpy
+  arrays and on lists, and `update_folders`.
 
 Every field TrackEval reports, combined and per sequence, is held to exact
 equality, floats to the bit. A `Report` holds every value as a float, counts
@@ -28,7 +31,7 @@ import sys
 import numpy as np
 import pytest
 from helpers import FIXTURES_DIR
-from hotcoco import tracking
+from hotcoco import Annotations, Dataset, Predictions, tracking
 from hotcoco.tracking import TrackingEval
 
 FIXTURE = json.loads((FIXTURES_DIR / "trackeval_expected.json").read_text())
@@ -87,9 +90,8 @@ def mismatches(at, scalars, curves, want):
     return found
 
 
-@pytest.mark.parametrize("case", CASES, ids=lambda c: c["name"])
-def test_matches_trackeval_on_every_field(case):
-    ev = evaluator(case)
+def check(case, ev):
+    """Every field of ``ev`` is TrackEval's, combined and per sequence."""
     found = mismatches("combined", metrics(ev), curves(ev), case["expected"]["combined"])
     rows = per_sequence(ev)
     assert sorted(rows) == sorted(case["expected"]["per_sequence"])
@@ -98,6 +100,11 @@ def test_matches_trackeval_on_every_field(case):
         if "Frames" in want:
             assert rows[seq]["Frames"] == want["Frames"], seq
     assert not found, "\n".join(found)
+
+
+@pytest.mark.parametrize("case", CASES, ids=lambda c: c["name"])
+def test_matches_trackeval_on_every_field(case):
+    check(case, evaluator(case))
 
 
 def test_the_comparison_tells_a_wrong_number_apart():
@@ -178,6 +185,100 @@ def write_benchmark(root, case):
         )
         write_rows(pred_root / f"{s['name']}.txt", s["pred"])
     return gt_root, pred_root
+
+
+def whole_dataset(ev, gt, pred):
+    ev.update(gt, pred)
+
+
+def by_image_ids(ev, gt, pred):
+    """The predictions name their images by id, not by sequence and frame."""
+    ids = {(image.sequence_id, image.frame_id): image.id for image in gt}
+    places = zip(pred.sequence_ids.tolist(), pred.frame_ids.tolist()) if len(pred) else ()
+    image_ids = np.array([ids[place] for place in places], dtype=np.int64)
+    ev.update(gt, tracks(pred, image_ids=image_ids))
+
+
+def by_sequence(ev, gt, pred):
+    for seq in reversed(gt.sequences):
+        ev.update(seq, pred.filter(sequence_ids=[seq.id]) if len(pred) else pred)
+
+
+def by_frame(ev, gt, pred):
+    """A loop: the objects of one frame per item."""
+    for seq in gt.sequences:
+        outputs = []
+        for image in seq:
+            here = len(pred) and (pred.sequence_ids == seq.id) & (pred.frame_ids == image.frame_id)
+            outputs.append(tracks(pred.filter(here) if len(pred) else pred))
+        ev.update([image.annotations for image in seq], outputs, sequence_id=seq.id)
+
+
+def by_text_track_ids(ev, gt, pred):
+    """The tracks named by strings that sort as their numbers do."""
+
+    def named(ids):
+        return None if ids is None else [f"track {i:09d}" for i in ids.tolist()]
+
+    for seq in gt.sequences:
+        targets, outputs = [], []
+        for image in seq:
+            here = image.annotations
+            targets.append(
+                Annotations(xywh=here.xywh, labels=here.labels, track_ids=named(here.track_ids), ignore=here.ignore)
+                if len(here)
+                else here
+            )
+            keep = len(pred) and (pred.sequence_ids == seq.id) & (pred.frame_ids == image.frame_id)
+            found = pred.filter(keep) if len(pred) else pred
+            outputs.append(tracks(found, track_ids=named(found.track_ids)) if len(found) else tracks(found))
+        ev.update(targets, outputs, sequence_id=seq.id)
+
+
+def tracks(pred, **columns):
+    """``pred`` without the columns that place it, and with ``columns``."""
+    given = {"xywh": pred.xywh, "labels": pred.labels, "track_ids": pred.track_ids, "scores": pred.scores}
+    given = {name: column for name, column in given.items() if column is not None}
+    return Predictions(**{**given, **columns}) if given else pred
+
+
+ROUTES = [whole_dataset, by_image_ids, by_sequence, by_frame, by_text_track_ids]
+
+
+def loaded(root, case, route):
+    """The case written as a benchmark, read by ``from_mot``, and evaluated."""
+    gt_root, pred_root = write_benchmark(root, case)
+    ev = TrackingEval(protocol=case["benchmark"])
+    route(ev, Dataset.from_mot(gt_root), Predictions.from_mot(pred_root))
+    return ev
+
+
+@pytest.mark.parametrize("route", ROUTES)
+@pytest.mark.parametrize("case", CASES, ids=lambda c: c["name"])
+def test_a_dataset_matches_trackeval_on_every_field(tmp_path, case, route):
+    ev = loaded(tmp_path, case, route)
+    check(case, ev)
+    assert ev.compute().to_dict() == evaluator(case).compute().to_dict()
+
+
+# The others look each prediction's frame up here, not in hotcoco.
+NAMES_FRAMES = [whole_dataset, by_sequence]
+
+
+@pytest.mark.parametrize(
+    ("case", "route"),
+    [
+        pytest.param(case, route, id=f"{case['name']}-{route.__name__}")
+        for case in ERROR_CASES
+        for route in (NAMES_FRAMES if case["name"].startswith("tracker_frame") else ROUTES)
+    ],
+)
+def test_a_dataset_refuses_what_trackeval_refuses(tmp_path, case, route):
+    if case["name"] in DELIBERATELY_ACCEPTED:
+        loaded(tmp_path, case, route)
+        return
+    with pytest.raises(ValueError, match="seq-a"):
+        loaded(tmp_path, case, route)
 
 
 @pytest.mark.parametrize("name", ["multi_sequence", "random_mot17", "tracker_column_counts"])
@@ -294,6 +395,7 @@ def test_report_contract():
         assert sorted(row) == sorted([*tracking.METRIC_NAMES, "Frames"])
     assert {"alphas", "HOTA", "DetA", "AssA", "LocA"} <= set(report.curves)
     assert report.params == {
+        "protocol": "mot17",
         "benchmark": "MOT17",
         "clear_threshold": 0.5,
         "identity_threshold": 0.5,

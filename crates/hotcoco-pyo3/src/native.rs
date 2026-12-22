@@ -5,6 +5,7 @@
 //! converted at the door to what the core evaluator reads, and so is a
 //! training loop's batch, one item per image.
 
+use std::borrow::Cow;
 use std::sync::Arc;
 
 use pyo3::prelude::*;
@@ -123,16 +124,26 @@ pub(crate) fn dict_image_id(dict: &Bound<'_, PyDict>, ids: &IdReader) -> PyResul
         .map_err(|e| crate::convert::field_error(py, "image_id", e))
 }
 
+/// What a run reads of an item, which decides the keys of a dict.
+#[derive(Clone, Copy)]
+pub(crate) enum Reads {
+    /// A detection run: one geometry.
+    Detection(IouType),
+    /// A tracking run: boxes and tracks.
+    Tracks,
+}
+
 /// The columns of a dict item, torchvision style: `boxes` (xyxy), `labels`,
-/// and what `geometry` or the side asks for. Any other key is ignored. A
+/// and what the run or the side asks for. Any other key is ignored. A
 /// value is an array, or anything `numpy.asarray` reads.
 ///
-/// Only `labels` is required here. Which geometry a run reads, and that
-/// predictions need scores, are core's rules (`DetectionEval::update_images`),
-/// checked there for a dict as for the types.
+/// Only a detection run's `labels` are required here. Which geometry a run
+/// reads, that predictions need scores, and that a tracking run needs tracks
+/// are core's rules (`DetectionEval::update_images`,
+/// `SequencePairs::from_frames`), checked there for a dict as for the types.
 fn dict_columns(
     dict: &Bound<'_, PyDict>,
-    geometry: IouType,
+    reads: Reads,
     prediction: bool,
 ) -> PyResult<ObjectColumns> {
     let ids = IdReader::either();
@@ -142,18 +153,41 @@ fn dict_columns(
     let get = |key: &str| raw(key)?.map(|value| as_array(&value, key)).transpose();
     // A key that is another spelling of one read here would be ignored
     // with the rest, and the run would go on without the column.
+    let (tracks, geometry) = match reads {
+        Reads::Detection(geometry) => (false, geometry),
+        Reads::Tracks => (true, IouType::Bbox),
+    };
     for (given, read) in MISSPELLED_KEYS {
-        if dict.contains(given)? {
+        let is_read = match read {
+            "boxes" | "labels" => true,
+            "track_ids" => tracks,
+            _ => !tracks,
+        };
+        if is_read && dict.contains(given)? {
             return Err(pyo3::exceptions::PyValueError::new_err(format!(
                 "key '{given}' is not read from a dict item, which spells it '{read}'"
             )));
         }
     }
-    let labels = get("labels")?.ok_or_else(|| {
-        pyo3::exceptions::PyValueError::new_err("missing key 'labels', which every run reads")
-    })?;
-    let labels = ids.stored_column(&labels, "labels")?;
-    let mut columns = ObjectColumns::new(labels).id_names(ids.into_names());
+    let labels = (get("labels")?)
+        .map(|labels| ids.stored_column(&labels, "labels"))
+        .transpose()?;
+    let track_ids = (if tracks { get("track_ids")? } else { None })
+        .map(|track_ids| ids.stored_column(&track_ids, "track_ids"))
+        .transpose()?;
+    let mut columns = match labels {
+        Some(labels) => ObjectColumns::new(labels),
+        None if tracks => ObjectColumns::unlabeled(),
+        None => {
+            return Err(pyo3::exceptions::PyValueError::new_err(
+                "missing key 'labels', which every run reads",
+            ));
+        }
+    };
+    columns = columns.id_names(ids.into_names());
+    if let Some(track_ids) = track_ids {
+        columns = columns.track_ids(track_ids);
+    }
     if let Some(boxes) = get("boxes")? {
         columns = columns.boxes(boxes_arg(&boxes, "boxes")?, BoxFormat::Xyxy);
     }
@@ -182,7 +216,11 @@ fn dict_columns(
             ));
         }
     }
-    if prediction {
+    if tracks {
+        if let Some(ignore) = get("ignore")?.filter(|_| !prediction) {
+            columns = columns.ignore(flag_vec(&ignore, "ignore")?);
+        }
+    } else if prediction {
         if let Some(scores) = get("scores")? {
             columns = columns.scores(f64_vec(&scores, "scores")?);
         }
@@ -203,7 +241,7 @@ fn dict_columns(
 /// Keys a dict item does not read, each beside the torchvision key that
 /// holds the same column: the names of the types' own columns, and of a COCO
 /// record's fields.
-const MISSPELLED_KEYS: [(&str, &str); 11] = [
+const MISSPELLED_KEYS: [(&str, &str); 12] = [
     ("crowd", "iscrowd"),
     ("xyxy", "boxes"),
     ("xywh", "boxes"),
@@ -215,6 +253,7 @@ const MISSPELLED_KEYS: [(&str, &str); 11] = [
     ("mask", "masks"),
     ("segmentation", "masks"),
     ("is_group_of", "group_of"),
+    ("track_id", "track_ids"),
 ];
 
 /// The `TypeError` for an `Annotations` and a `Predictions` on each other's
@@ -227,7 +266,7 @@ fn swapped(got: &str) -> PyErr {
 
 /// Item `i` of the ground-truth list: an `Annotations`, an `Image`, or a
 /// dict.
-fn gt_item(obj: &Bound<'_, PyAny>, geometry: IouType) -> PyResult<GtItem> {
+fn gt_item(obj: &Bound<'_, PyAny>, reads: Reads) -> PyResult<GtItem> {
     let item = |rows, image, names| GtItem {
         rows,
         image,
@@ -247,8 +286,11 @@ fn gt_item(obj: &Bound<'_, PyAny>, geometry: IouType) -> PyResult<GtItem> {
         return Ok(item(Arc::new(rows), Some(of), names));
     }
     if let Ok(dict) = obj.cast::<PyDict>() {
-        let columns = dict_columns(dict, geometry, false)?;
+        let columns = dict_columns(dict, reads, false)?;
         let annotations = Annotations::from_columns(columns).map_err(to_pyerr)?;
+        if matches!(reads, Reads::Tracks) {
+            return Ok(item(Arc::new(annotations), None, IdNames::new()));
+        }
         let ids = IdReader::either();
         return Ok(GtItem {
             rows: Arc::new(annotations),
@@ -267,20 +309,24 @@ fn gt_item(obj: &Bound<'_, PyAny>, geometry: IouType) -> PyResult<GtItem> {
     )))
 }
 
-/// Item `i` of the prediction list: a `Predictions` or a dict, and a dict's
-/// `image_id`, read by `ids`.
+/// Item `i` of the prediction list: a `Predictions` or a dict, and the
+/// `image_id` of a detection run's dict, read by `ids`.
 fn pred_item(
     obj: &Bound<'_, PyAny>,
-    geometry: IouType,
+    reads: Reads,
     ids: &IdReader,
 ) -> PyResult<(Arc<Predictions>, Option<u64>)> {
     if let Ok(predictions) = obj.cast::<PyPredictions>() {
         return Ok((Arc::clone(&predictions.get().inner), None));
     }
     if let Ok(dict) = obj.cast::<PyDict>() {
-        let columns = dict_columns(dict, geometry, true)?;
+        let columns = dict_columns(dict, reads, true)?;
         let predictions = Predictions::from_columns(columns).map_err(to_pyerr)?;
-        return Ok((Arc::new(predictions), dict_image_id(dict, ids)?));
+        let id = match reads {
+            Reads::Detection(_) => dict_image_id(dict, ids)?,
+            Reads::Tracks => None,
+        };
+        return Ok((Arc::new(predictions), id));
     }
     if obj.is_instance_of::<PyAnnotations>() || obj.is_instance_of::<PyImage>() {
         return Err(swapped(&format!(
@@ -298,26 +344,52 @@ fn pred_item(
     )))
 }
 
-/// The two lists of `update` as one item per image.
+/// An error unless the two lists of `update` have one item per `what` each.
+fn same_length(gt: &Bound<'_, PyList>, pred: &Bound<'_, PyList>, what: &str) -> PyResult<()> {
+    if gt.len() != pred.len() {
+        return Err(pyo3::exceptions::PyValueError::new_err(format!(
+            "gt has {} items and pred has {}: the lists match by position, one item per {what}",
+            gt.len(),
+            pred.len()
+        )));
+    }
+    Ok(())
+}
+
+/// The two lists of `TrackingEval.update`, one item per frame of a video.
+pub(crate) fn frame_items(
+    gt: &Bound<'_, PyList>,
+    pred: &Bound<'_, PyList>,
+) -> PyResult<Vec<(Arc<Annotations>, Arc<Predictions>)>> {
+    let py = gt.py();
+    same_length(gt, pred, "frame")?;
+    let ids = IdReader::either();
+    (gt.iter().zip(pred.iter()).enumerate())
+        .map(|(i, (gt, pred))| {
+            let gt = gt_item(&gt, Reads::Tracks)
+                .map_err(|e| with_context(py, format_args!("gt[{i}]"), e))?;
+            let (pred, _) = pred_item(&pred, Reads::Tracks, &ids)
+                .map_err(|e| with_context(py, format_args!("pred[{i}]"), e))?;
+            Ok((gt.rows, pred))
+        })
+        .collect()
+}
+
+/// The two lists of `DetectionEval.update` as one item per image.
 fn items(
     gt: &Bound<'_, PyList>,
     pred: &Bound<'_, PyList>,
     geometry: IouType,
 ) -> PyResult<Vec<Item>> {
     let py = gt.py();
-    if gt.len() != pred.len() {
-        return Err(pyo3::exceptions::PyValueError::new_err(format!(
-            "gt has {} items and pred has {}: the lists match by position, one item per image",
-            gt.len(),
-            pred.len()
-        )));
-    }
+    let reads = Reads::Detection(geometry);
+    same_length(gt, pred, "image")?;
     (gt.iter().zip(pred.iter()).enumerate())
         .map(|(i, (gt, pred))| {
             let gt =
-                gt_item(&gt, geometry).map_err(|e| with_context(py, format_args!("gt[{i}]"), e))?;
+                gt_item(&gt, reads).map_err(|e| with_context(py, format_args!("gt[{i}]"), e))?;
             let ids = IdReader::either();
-            let (pred, pred_id) = pred_item(&pred, geometry, &ids)
+            let (pred, pred_id) = pred_item(&pred, reads, &ids)
                 .map_err(|e| with_context(py, format_args!("pred[{i}]"), e))?;
             let mut names = gt.names;
             names.join(&ids.into_names()).map_err(to_pyerr)?;
@@ -565,11 +637,18 @@ impl PyDetectionEval {
         pred: &Bound<'_, PyAny>,
     ) -> PyResult<()> {
         if let (Ok(gt), Ok(pred)) = (gt.cast::<PyDataset>(), pred.cast::<PyPredictions>()) {
-            let gt = gt.get().ground_truth();
+            let (dataset, gt) = (gt.get().dataset(), gt.get().ground_truth());
             let pred = Arc::clone(&pred.get().inner);
             let inner = &mut self.inner;
             let warnings = py
-                .detach(|| inner.update_columns(&gt, pred.to_engine_shared()?))
+                .detach(|| {
+                    // Predictions can name an image by its place in a video.
+                    let pred = match dataset.on_images(&pred)? {
+                        Cow::Borrowed(_) => pred.to_engine_shared()?,
+                        Cow::Owned(pred) => Arc::new(pred).to_engine_shared()?,
+                    };
+                    inner.update_columns(&gt, pred)
+                })
                 .map_err(|e| told([self.inner.id_names()], e))?;
             return warn_on_load(py, &warnings);
         }

@@ -1,6 +1,7 @@
-//! Format converters: COCO ↔ YOLO, Pascal VOC, CVAT, DOTA, and Open Images.
+//! Format converters: COCO ↔ YOLO, Pascal VOC, CVAT, DOTA, and Open Images,
+//! and MOTChallenge → COCO.
 //!
-//! Five formats, one design. Every converter follows the same policies, so
+//! Six formats, one design. Every converter follows the same policies, so
 //! learning one is learning all of them.
 //!
 //! # Malformed input is an error; inexpressible input is a counted skip
@@ -51,16 +52,19 @@
 //! Open Images is the format with ids of its own, and they are text. The
 //! records here hold numbers, so [`oid_to_dataset`], [`oid_to_predictions`],
 //! and [`dataset_to_oid`] read and write the [`data`](crate::data) types
-//! instead, which keep a text id as it is.
+//! instead, which keep a text id as it is. So do [`mot_to_dataset`] and
+//! [`mot_to_predictions`]: a sequence's id is the name of its folder.
 
 mod cvat;
 mod dota;
+mod mot;
 mod oid;
 mod voc;
 mod yolo;
 
 pub use cvat::{CvatImportStats, CvatStats, coco_to_cvat, cvat_to_coco};
 pub use dota::{DotaStats, coco_to_dota, dota_to_coco};
+pub use mot::{mot_to_dataset, mot_to_predictions};
 pub use oid::{
     OidStats, coco_to_oid, dataset_to_oid, oid_results_to_anns, oid_to_coco, oid_to_dataset,
     oid_to_predictions, read_class_descriptions,

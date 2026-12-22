@@ -42,6 +42,21 @@ pub struct DatasetStats {
     pub annotation_area: SummaryStats,
 }
 
+/// What a video dataset has beside [`DatasetStats`]. See
+/// [`data::Dataset::sequence_stats`](crate::data::Dataset::sequence_stats).
+#[non_exhaustive]
+#[derive(Debug, Clone)]
+pub struct SequenceStats {
+    /// The number of sequences.
+    pub sequence_count: usize,
+    /// The number of tracks: of the pairs of a sequence and a track id.
+    pub track_count: usize,
+    /// The number of images of each sequence.
+    pub frames_per_sequence: SummaryStats,
+    /// The number of annotations of each track.
+    pub track_length: SummaryStats,
+}
+
 impl COCO {
     /// Compute dataset health-check statistics.
     pub fn stats(&self) -> DatasetStats {
@@ -92,6 +107,13 @@ impl COCO {
             image_height: summary_stats(heights),
             annotation_area: summary_stats(areas),
         }
+    }
+}
+
+impl SummaryStats {
+    /// The summary of `values`, all 0 for none.
+    pub(crate) fn of(values: Vec<f64>) -> Self {
+        summary_stats(values)
     }
 }
 

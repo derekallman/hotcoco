@@ -41,6 +41,7 @@ from hotcoco import (
     mask,
     panoptic,
     semantic,
+    tracking,
 )
 
 lvis = pytest.importorskip("lvis")
@@ -118,6 +119,16 @@ def _semantic():
     return ev
 
 
+FRAME = {"boxes": [[0, 0, 10, 10]], "track_ids": [1]}
+ROWS_OF_A_FRAME = [[1, 1, 0, 0, 10, 10]]
+
+
+def _tracking():
+    ev = tracking.TrackingEval(protocol="mot17")
+    ev.update([{**FRAME, "labels": [1]}], [FRAME], sequence_id="walk")
+    return ev
+
+
 # What makes each surface, by the name its warnings give it.
 SURFACES = {
     "COCO": _gt,
@@ -126,6 +137,7 @@ SURFACES = {
     "mask": lambda: mask,
     "PanopticEval": _panoptic,
     "SemanticEval": _semantic,
+    "TrackingEval": _tracking,
 }
 
 
@@ -137,6 +149,11 @@ def _call_on_nothing(member, _):
     """Reads a file that is not there. The warning comes first."""
     with pytest.raises((OSError, ValueError)):
         member("missing")
+
+
+def _call_on_nothing_twice(member, _):
+    with pytest.raises(OSError):
+        member("missing", "missing")
 
 
 def _read(member, _):
@@ -249,11 +266,18 @@ GOES = {
         "run": (_call(), "print() on the Report from PanopticEval.compute()"),
     },
     "SemanticEval": _family_readers("SemanticEval"),
+    "TrackingEval": {
+        "benchmark": (_read, "TrackingEval.protocol"),
+        "update_folders": (
+            _call_on_nothing_twice,
+            "Dataset.from_mot() and Predictions.from_mot(), and give both to TrackingEval.update()",
+        ),
+    },
 }
 
 # surface -> name -> why it does not warn, though the reference does not have it. The
 # classes `StreamingEval`, `Hierarchy`, `CocoDetection`, and `CocoEvaluator` do not warn
-# either, and `TrackingEval` has no old names until its replacement is here.
+# either.
 _NATIVE = "the native API"
 STAYS = {
     "COCO": {"browse": "experimental, and leaves with the browser's own package", "image_dir": "the browser's"},
@@ -271,6 +295,11 @@ STAYS = {
         + ["update", "update_folders", "update_png"],
         _NATIVE,
     ),
+    "TrackingEval": dict.fromkeys(
+        ["clear_threshold", "compute", "geometry", "identity_threshold", "merge", "protocol"]
+        + ["sequence_curves", "update"],
+        _NATIVE,
+    ),
 }
 
 # Forms of a call that go away while the name stays.
@@ -285,6 +314,14 @@ FORMS = {
         'DetectionEval(protocol="openimages")',
     ),
     "compare() on two COCOeval": (lambda: hotcoco.compare(_ev(), _ev()), "it on two DetectionEval"),
+    "TrackingEval(benchmark=)": (
+        lambda: tracking.TrackingEval(benchmark="MOT17"),
+        'TrackingEval(protocol=), such as protocol="mot17"',
+    ),
+    "TrackingEval.update(name, gt, pred, num_frames=)": (
+        lambda: tracking.TrackingEval().update("walk", ROWS_OF_A_FRAME, ROWS_OF_A_FRAME, num_frames=1),
+        "TrackingEval.update(gt, pred), with a Dataset and Predictions or a list of each frame's objects",
+    ),
 }
 
 
@@ -353,7 +390,16 @@ def test_every_name_pycocotools_does_not_have_is_decided(surface, tmp_path):
     assert added == set(GOES[surface]) | set(STAYS[surface]), "put the new name in GOES or in STAYS"
 
 
-@pytest.mark.parametrize("surface", ["PanopticEval", "SemanticEval"])
+@pytest.mark.parametrize("first", ["MOT17", "mot17", None])
+def test_a_benchmark_by_position_is_the_old_form(first):
+    """It came first, where the geometry is now."""
+    form = "TrackingEval(benchmark=)"
+    (seen,) = _old_name_warnings(lambda: tracking.TrackingEval(first))
+    assert str(seen.message) == f"hotcoco: {form} goes away in hotcoco 2.0; use {FORMS[form][1]}"
+    assert _old_name_warnings(lambda: tracking.TrackingEval("box", protocol="mot17")) == []
+
+
+@pytest.mark.parametrize("surface", ["PanopticEval", "SemanticEval", "TrackingEval"])
 def test_every_name_of_a_family_evaluator_is_decided(surface):
     assert _public(SURFACES[surface]()) == set(GOES[surface]) | set(STAYS[surface])
 
@@ -506,7 +552,7 @@ def _resolve(dotted, surface):
         for part in rest.split("."):
             obj = getattr(obj, part)
         return obj
-    for space in (hotcoco, detection, panoptic, semantic, builtins):
+    for space in (hotcoco, detection, panoptic, semantic, tracking, builtins):
         if hasattr(space, first):
             obj = getattr(space, first)
             return getattr(obj, rest) if rest else obj
@@ -569,7 +615,12 @@ def test_the_docs_list_the_names_that_go_away():
 
 # What a page's examples call these, where nothing on the page assigns them.
 _USUAL = {"coco": "COCO", "coco_gt": "COCO", "coco_dt": "COCO", "ev": "COCOeval", "coco_eval": "COCOeval"}
-_OLD_ARGUMENTS = {"COCOeval": {"lvis_style", "oid_style", "hierarchy"}, "loadRes": {"segmentation"}}
+_OLD_ARGUMENTS = {
+    "COCOeval": {"lvis_style", "oid_style", "hierarchy"},
+    "TrackingEval": {"benchmark"},
+    "loadRes": {"segmentation"},
+    "update": {"num_frames"},
+}
 _PAGES = sorted(
     path.relative_to(WORKSPACE).as_posix()
     for path in (WORKSPACE / "README.md", *(WORKSPACE / "docs").rglob("*.md"))
@@ -595,7 +646,7 @@ class _OldNames(ast.NodeVisitor):
         if not isinstance(node, ast.Attribute):
             return None
         on = self.kind(node.value)
-        if on in ("hotcoco", "panoptic", "semantic"):
+        if on in ("hotcoco", "panoptic", "semantic", "tracking"):
             return node.attr
         if on == "COCOeval":
             return {"params": "Params", "cocoGt": "COCO", "cocoDt": "COCO"}.get(node.attr)
@@ -617,6 +668,9 @@ class _OldNames(ast.NodeVisitor):
         name = getattr(node.func, "attr", getattr(node.func, "id", None))
         old = _OLD_ARGUMENTS.get(name, set()) & {keyword.arg for keyword in node.keywords}
         self.found |= {(name, argument) for argument in old}
+        # A benchmark by position, where the geometry is now.
+        if name == "TrackingEval" and node.args and getattr(node.args[0], "value", None) != "box":
+            self.found.add((name, "benchmark"))
         self.generic_visit(node)
 
 
@@ -675,6 +729,13 @@ def test_no_example_uses_a_name_that_goes_away(page):
         ("README.md", "ev.params.max_dets = [1]", {("Params", "max_dets")}),
         ("README.md", "e = COCOeval(gt, dt, 'bbox', oid_style=True)", {("COCOeval", "oid_style")}),
         ("README.md", "ev.cocoGt.stats()\nev.stats[0]", {("COCO", "stats")}),
+        (
+            "README.md",
+            "t = TrackingEval('MOT17')\nt.update_folders('a', 'b')",
+            {("TrackingEval", "benchmark"), ("TrackingEval", "update_folders")},
+        ),
+        ("README.md", "t = tracking.TrackingEval()\nt.update('a', g, p, num_frames=3)", {("update", "num_frames")}),
+        ("README.md", "t = TrackingEval('box', protocol='mot17')\nt.update(g, p, sequence_id='a')", set()),
     ],
 )
 def test_an_old_name_in_an_example_is_found(page, example, old):

@@ -12,6 +12,7 @@ use pyo3::types::{
 };
 
 use hotcoco_core::data::IdNames;
+use hotcoco_core::types::{GivenKeys, Lacking};
 
 use crate::ids::{IdReader, id_py, ids_py};
 use crate::to_pyerr;
@@ -537,16 +538,17 @@ pub(crate) fn extra_to_py<'py>(py: Python<'py>, extra: &Extra) -> PyResult<Bound
 
 pub fn annotation_to_py(py: Python<'_>, ann: &Annotation) -> PyResult<Py<PyAny>> {
     let keys = hotcoco_core::data::RecordKeys::ALL;
-    record_to_py(py, ann, keys, &IdNames::new())
+    record_to_py(py, ann, keys, true, &IdNames::new())
 }
 
 /// A record as a dict with the fields it holds and `keys` names: the rule a
-/// saved file follows, which core owns (`record_keys`). `names` has the texts
-/// of its ids.
+/// saved file follows, which core owns (`record_keys`). It has a
+/// `category_id` when `labeled`. `names` has the texts of its ids.
 pub(crate) fn record_to_py(
     py: Python<'_>,
     ann: &Annotation,
     keys: hotcoco_core::data::RecordKeys,
+    labeled: bool,
     names: &IdNames,
 ) -> PyResult<Py<PyAny>> {
     let dict = PyDict::new(py);
@@ -556,8 +558,10 @@ pub(crate) fn record_to_py(
     if keys.image_id {
         dict.set_item(pyo3::intern!(py, "image_id"), id_py(names, ann.image_id))?;
     }
-    let category_id = id_py(names, ann.category_id);
-    dict.set_item(pyo3::intern!(py, "category_id"), category_id)?;
+    if labeled {
+        let category_id = id_py(names, ann.category_id);
+        dict.set_item(pyo3::intern!(py, "category_id"), category_id)?;
+    }
     if let Some(ref bbox) = ann.bbox {
         dict.set_item(pyo3::intern!(py, "bbox"), &bbox[..])?;
     }
@@ -740,16 +744,92 @@ pub fn py_to_annotation(dict: &Bound<'_, PyDict>) -> PyResult<Annotation> {
 /// needs a `category_id` too, as the JSON file it could be saved to does. A
 /// lone annotation handed to `ann_to_rle` needs only what pycocotools reads.
 pub fn py_to_record(dict: &Bound<'_, PyDict>) -> PyResult<Annotation> {
-    py_to_record_with(dict, &IdReader::numbers())
-}
-
-/// [`py_to_record`], its ids read by `ids`.
-pub(crate) fn py_to_record_with(dict: &Bound<'_, PyDict>, ids: &IdReader) -> PyResult<Annotation> {
     req!(dict, "image_id");
     req!(dict, "category_id");
     let mut ann = Annotation::default();
-    merge_ann_dict(&mut ann, dict, ids)?;
+    merge_ann_dict(&mut ann, dict, &IdReader::numbers())?;
     Ok(ann)
+}
+
+/// The records of `list`, named `what`, for a native type: their ids read by
+/// `ids`, and what they all came without. A record that lacks a key the
+/// others have is a `ValueError` naming it, as it is in a file.
+pub(crate) fn native_records(
+    list: &Bound<'_, PyList>,
+    what: &str,
+    ids: &IdReader,
+) -> PyResult<(Vec<Annotation>, Lacking)> {
+    let (records, given): (Vec<_>, Vec<_>) = dict_list(list, what, |dict| {
+        let (mut ann, mut has) = (Annotation::default(), Vec::with_capacity(8));
+        ann.extra = extract_native_extra(dict, |key, value| {
+            // The keys `GivenKeys` asks for: these and the ones of a frame.
+            has.push(key.to_owned());
+            set_ann_field(&mut ann, key, value, ids)
+        })?;
+        let given = GivenKeys::of(|key| has.iter().any(|k| k == key));
+        Ok((ann, given))
+    })?
+    .into_iter()
+    .unzip();
+    match Lacking::of(&given) {
+        Ok(lacking) => Ok((records, lacking)),
+        Err((at, key)) => Err(pyo3::exceptions::PyValueError::new_err(format!(
+            "{what}[{at}]: dict missing '{key}'"
+        ))),
+    }
+}
+
+/// [`extract_extra`] for a record of a native type, which places an image in a
+/// video and an object in a track by keys outside the COCO schema: under those
+/// a numpy value is the number or the list it holds.
+fn extract_native_extra(
+    dict: &Bound<'_, PyDict>,
+    mut known: impl FnMut(&str, &Bound<'_, PyAny>) -> PyResult<bool>,
+) -> PyResult<Extra> {
+    const PLACES: [&str; 5] = [
+        "video_id",
+        "frame_index",
+        "track_id",
+        "visibility",
+        "ignore",
+    ];
+    let mut placed = Vec::new();
+    let rest = extract_extra(dict, |key, value| {
+        if known(key, value)? {
+            return Ok(true);
+        }
+        let json = if PLACES.contains(&key) {
+            plain_json(value)?
+        } else {
+            None
+        };
+        let read = json.is_some();
+        placed.extend(json.map(|json| (key.to_owned(), json)));
+        Ok(read)
+    })?;
+    if placed.is_empty() {
+        return Ok(rest);
+    }
+    Ok(placed.into_iter().chain(rest).collect())
+}
+
+/// `value` as JSON, a numpy scalar or array as what its `tolist` gives. `None`
+/// for a value JSON does not have.
+fn plain_json(value: &Bound<'_, PyAny>) -> PyResult<Option<serde_json::Value>> {
+    if let Some(json) = to_json(value, MAX_JSON_DEPTH) {
+        return Ok(Some(json));
+    }
+    let tolist = pyo3::intern!(value.py(), "tolist");
+    if value.hasattr(tolist)? {
+        return Ok(to_json(&value.call_method0(tolist)?, MAX_JSON_DEPTH));
+    }
+    if value.is_instance_of::<PyList>() || value.is_instance_of::<PyTuple>() {
+        let items = value.try_iter()?.map(|item| plain_json(&item?));
+        return Ok(items
+            .collect::<PyResult<Option<Vec<_>>>>()?
+            .map(serde_json::Value::Array));
+    }
+    Ok(None)
 }
 
 pub fn py_to_segmentation(obj: &Bound<'_, PyAny>) -> PyResult<Segmentation> {
@@ -911,19 +991,41 @@ pub fn dataset_stats_to_py(
     )?;
     dict.set_item("per_category", per_cat)?;
 
-    let summary_to_dict = |s: &hotcoco_core::SummaryStats| -> PyResult<Py<PyAny>> {
-        let d = PyDict::new(py);
-        d.set_item("min", s.min)?;
-        d.set_item("max", s.max)?;
-        d.set_item("mean", s.mean)?;
-        d.set_item("median", s.median)?;
-        Ok(d.into_any().unbind())
-    };
-    dict.set_item("image_width", summary_to_dict(&stats.image_width)?)?;
-    dict.set_item("image_height", summary_to_dict(&stats.image_height)?)?;
-    dict.set_item("annotation_area", summary_to_dict(&stats.annotation_area)?)?;
+    dict.set_item("image_width", summary_to_py(py, &stats.image_width)?)?;
+    dict.set_item("image_height", summary_to_py(py, &stats.image_height)?)?;
+    dict.set_item(
+        "annotation_area",
+        summary_to_py(py, &stats.annotation_area)?,
+    )?;
 
     Ok(dict.into_any().unbind())
+}
+
+fn summary_to_py<'py>(
+    py: Python<'py>,
+    s: &hotcoco_core::SummaryStats,
+) -> PyResult<Bound<'py, PyDict>> {
+    let d = PyDict::new(py);
+    d.set_item("min", s.min)?;
+    d.set_item("max", s.max)?;
+    d.set_item("mean", s.mean)?;
+    d.set_item("median", s.median)?;
+    Ok(d)
+}
+
+/// Adds what a video dataset has beside [`dataset_stats_to_py`]'s `dict`.
+pub(crate) fn sequence_stats_to_py(
+    dict: &Bound<'_, PyDict>,
+    stats: &hotcoco_core::SequenceStats,
+) -> PyResult<()> {
+    let py = dict.py();
+    dict.set_item("sequence_count", stats.sequence_count)?;
+    dict.set_item("track_count", stats.track_count)?;
+    dict.set_item(
+        "frames_per_sequence",
+        summary_to_py(py, &stats.frames_per_sequence)?,
+    )?;
+    dict.set_item("track_length", summary_to_py(py, &stats.track_length)?)
 }
 
 /// Return an RLE in pycocotools format: `{"size": [h, w], "counts": b"..."}`.
@@ -1208,7 +1310,7 @@ fn set_category_field(
 /// Read every key of `dict` in one pass: schema keys set their fields, the
 /// rest are the image's custom keys.
 pub fn py_to_image(dict: &Bound<'_, PyDict>) -> PyResult<Image> {
-    py_to_keyed_image(dict, &IdReader::numbers()).map(|(img, _)| img)
+    py_to_keyed_image(dict, &IdReader::numbers(), false).map(|(img, _)| img)
 }
 
 /// [`py_to_image`], and the keys the dict has among those an image record
@@ -1216,6 +1318,7 @@ pub fn py_to_image(dict: &Bound<'_, PyDict>) -> PyResult<Image> {
 fn py_to_keyed_image(
     dict: &Bound<'_, PyDict>,
     ids: &IdReader,
+    native: bool,
 ) -> PyResult<(Image, hotcoco_core::data::ImageKeys)> {
     // Only `id` is required. pycocotools' assignment flow (`coco.dataset = d;
     // coco.createIndex()`) builds images as bare `{"id": …}` — that is what
@@ -1225,10 +1328,28 @@ fn py_to_keyed_image(
     req!(dict, "id");
     let mut img = Image::default();
     let mut given = hotcoco_core::data::ImageKeys::default();
-    img.extra = extract_extra(dict, |key, value| {
+    let field = |key: &str, value: &Bound<'_, PyAny>| {
         set_image_field(&mut img, &mut given, key, value, ids)
-    })?;
+    };
+    img.extra = if native {
+        extract_native_extra(dict, field)?
+    } else {
+        extract_extra(dict, field)?
+    };
     Ok((img, given))
+}
+
+/// One entry of the `videos` list of a native dataset, as the JSON core reads
+/// it from.
+fn py_to_video(dict: &Bound<'_, PyDict>) -> PyResult<Extra> {
+    let mut plain = Vec::new();
+    let rest = extract_extra(dict, |key, value| {
+        let json = plain_json(value)?;
+        let read = json.is_some();
+        plain.extend(json.map(|json| (key.to_owned(), json)));
+        Ok(read)
+    })?;
+    Ok(plain.into_iter().chain(rest).collect())
 }
 
 /// [`py_to_image`] for a category.
@@ -1400,30 +1521,59 @@ fn extract_dict_list<'py, T>(
 ) -> PyResult<Vec<T>> {
     match dict.get_item(key)? {
         None => Ok(Vec::new()),
-        Some(v) => {
-            let list = record_list(&v).ok_or_else(|| {
-                pyo3::exceptions::PyValueError::new_err(format!("'{key}' must be a list of dicts"))
-            })?;
-            dict_list(&list, key, convert_fn)
-        }
+        Some(v) => dict_list(&records_of(&v, key)?, key, convert_fn),
     }
 }
 
-pub fn py_to_dataset(dict: &Bound<'_, PyDict>) -> PyResult<Dataset> {
-    py_to_keyed_dataset(dict, &IdReader::numbers()).map(|(dataset, _)| dataset)
+/// The value of the dataset key `key` as a list of records.
+fn records_of<'py>(value: &Bound<'py, PyAny>, key: &str) -> PyResult<Bound<'py, PyList>> {
+    record_list(value).ok_or_else(|| {
+        pyo3::exceptions::PyValueError::new_err(format!("'{key}' must be a list of dicts"))
+    })
 }
 
-/// [`py_to_dataset`], and the keys each image dict has: what the native
-/// `Dataset.from_dict` reads. Every id is read by `ids`.
-pub(crate) fn py_to_keyed_dataset(
+pub fn py_to_dataset(dict: &Bound<'_, PyDict>) -> PyResult<Dataset> {
+    let images = extract_dict_list(dict, "images", py_to_image)?;
+    let annotations = extract_dict_list(dict, "annotations", py_to_record)?;
+    dataset_of(dict, images, annotations, &IdReader::numbers())
+}
+
+/// [`py_to_dataset`] for the native `Dataset.from_dict`: ids can be strings,
+/// there can be a `videos` list, and the records come with what they cannot
+/// say of themselves.
+pub(crate) fn py_to_file_records(
     dict: &Bound<'_, PyDict>,
-    ids: &IdReader,
-) -> PyResult<(Dataset, Vec<hotcoco_core::data::ImageKeys>)> {
+) -> PyResult<hotcoco_core::data::FileRecords> {
+    let ids = IdReader::either();
+    let videos = match dict.get_item("videos")? {
+        Some(videos) if videos.is_none() => Vec::new(),
+        _ => extract_dict_list(dict, "videos", py_to_video)?,
+    };
     let (images, given): (Vec<_>, Vec<_>) =
-        extract_dict_list(dict, "images", |image| py_to_keyed_image(image, ids))?
+        extract_dict_list(dict, "images", |image| py_to_keyed_image(image, &ids, true))?
             .into_iter()
             .unzip();
-    let annotations = extract_dict_list(dict, "annotations", |ann| py_to_record_with(ann, ids))?;
+    let (annotations, lacking) = match dict.get_item("annotations")? {
+        None => (Vec::new(), Lacking::default()),
+        Some(list) => native_records(&records_of(&list, "annotations")?, "annotations", &ids)?,
+    };
+    let mut records =
+        hotcoco_core::data::FileRecords::new(dataset_of(dict, images, annotations, &ids)?);
+    records.image_keys = Some(given);
+    records.videos = videos;
+    records.lacking = lacking;
+    records.id_names = ids.into_names();
+    Ok(records)
+}
+
+/// The dataset of `images`, `annotations`, and the categories and blocks of
+/// `dict`.
+fn dataset_of(
+    dict: &Bound<'_, PyDict>,
+    images: Vec<Image>,
+    annotations: Vec<Annotation>,
+    ids: &IdReader,
+) -> PyResult<Dataset> {
     let categories = extract_dict_list(dict, "categories", |cat| py_to_category_with(cat, ids))?;
 
     // `info` and `licenses` ride along, so reading `coco.dataset` and saving
@@ -1443,14 +1593,13 @@ pub(crate) fn py_to_keyed_dataset(
     let blocks: Dataset = serde_json::from_value(blocks.into())
         .map_err(|e| pyo3::exceptions::PyValueError::new_err(e.to_string()))?;
 
-    let dataset = Dataset {
+    Ok(Dataset {
         info: blocks.info,
         images,
         annotations,
         categories,
         licenses: blocks.licenses,
-    };
-    Ok((dataset, given))
+    })
 }
 
 /// A serializable block of the dataset — `info`, `licenses` — as the Python

@@ -3,32 +3,32 @@
 The fourth metric family, beside :mod:`hotcoco.detection`,
 :mod:`hotcoco.panoptic`, and :mod:`hotcoco.semantic`, on the same engine: the
 assignment is ``primitives.lsap``, the formulas live in ``metrics``, and this
-module drives them over MOTChallenge sequences and reports an ``EvalReport``.
+module drives them over the sequences of a video dataset and reports a ``Report``.
 The numbers and the field names are TrackEval's.
 
-The evaluator takes one sequence per ``update``, as rows in MOTChallenge
-column order — ``frame, id, x, y, w, h, conf, class, visibility`` — with the
-sequence's frame count::
+``update`` takes a whole dataset of videos and the predictions on it, such as a
+MOTChallenge benchmark in the folders TrackEval reads::
 
-    import numpy as np
+    from hotcoco import Dataset, Predictions
     from hotcoco.tracking import TrackingEval
 
-    ev = TrackingEval("MOT17")                      # MOT17's clean-up; None for your own data
-    gt = np.loadtxt("MOT17-02-FRCNN/gt/gt.txt", delimiter=",", ndmin=2)
-    pred = np.loadtxt("MyTracker/data/MOT17-02-FRCNN.txt", delimiter=",", ndmin=2)
-    ev.update("MOT17-02-FRCNN", gt, pred, num_frames=600)
+    gt = Dataset.from_mot("gt/mot_challenge/MOT17-train")
+    pred = Predictions.from_mot("trackers/mot_challenge/MOT17-train/MyTracker/data")
+
+    ev = TrackingEval(protocol="mot17")             # MOT17's clean-up; none for your own data
+    ev.update(gt, pred)
     report = ev.compute()
     print(report)                                   # TrackEval's HOTA, CLEAR, Identity, Count tables
     report.metrics["HOTA"]
 
-Or a whole benchmark in the folder layout TrackEval reads::
+Or one video at a time from a loop, as a list of each frame's objects::
 
-    ev.update_folders("gt/mot_challenge/MOT17-train", "trackers/mot_challenge/MOT17-train/MyTracker/data")
+    ev = TrackingEval()
+    ev.update(targets, outputs, sequence_id="walk-01")
 
 Each sequence is evaluated when it is added and only its result is kept, so an
 evaluator pickles and two evaluators over different sequences ``merge()``.
-Only MOTChallenge 2D boxes are covered so far; see the tracking guide for what
-is not.
+Only 2D boxes are covered so far; see the tracking guide for what is not.
 """
 
 from .hotcoco import tracking as _tracking

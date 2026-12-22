@@ -327,7 +327,10 @@ pub(crate) fn dataset_records_to_py(
         py,
         &dataset.to_records(),
         images,
-        |py, a| crate::convert::record_to_py(py, a, RecordKeys::ALL, names),
+        |py, a| {
+            let labeled = dataset.annotations().has_labels();
+            crate::convert::record_to_py(py, a, RecordKeys::ALL, labeled, names)
+        },
         |py, c| crate::convert::category_record_to_py(py, c, names),
     )?;
     if let Some(info) = dataset.info_record() {
@@ -337,6 +340,11 @@ pub(crate) fn dataset_records_to_py(
     if !licenses.is_empty() {
         let licenses = serde_json::Value::Array(licenses);
         dict.set_item("licenses", crate::convert::json_to_py(py, &licenses)?)?;
+    }
+    let videos = dataset.video_records();
+    if !videos.is_empty() {
+        let videos = (videos.iter()).map(|video| crate::convert::extra_to_py(py, video));
+        dict.set_item("videos", videos.collect::<PyResult<Vec<_>>>()?)?;
     }
     Ok(dict.unbind())
 }

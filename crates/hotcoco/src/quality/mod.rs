@@ -11,4 +11,4 @@ pub mod stats;
 pub use healthcheck::{
     DatasetSummary, Finding, HealthReport, Layer, healthcheck, healthcheck_compatibility,
 };
-pub use stats::{CategoryStats, DatasetStats, SummaryStats};
+pub use stats::{CategoryStats, DatasetStats, SequenceStats, SummaryStats};

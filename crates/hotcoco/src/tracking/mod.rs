@@ -1,5 +1,4 @@
-//! The tracking metric family: HOTA, CLEAR, and Identity on MOTChallenge
-//! 2D boxes.
+//! The tracking metric family: HOTA, CLEAR, and Identity on 2D boxes.
 //!
 //! [`TrackingEval`] is the driver — a port of TrackEval's `MotChallenge2DBox`
 //! dataset and its `HOTA`, `CLEAR`, `Identity`, and `Count` metrics, checked
@@ -12,30 +11,37 @@
 //!
 //! ```no_run
 //! use std::path::Path;
+//! use hotcoco::convert::{mot_to_dataset, mot_to_predictions};
 //! use hotcoco::tracking::{Benchmark, TrackingEval};
 //! # fn main() -> hotcoco::error::Result<()> {
+//! let gt = mot_to_dataset(Path::new("data/gt/mot_challenge/MOT17-train"))?;
+//! let pred = mot_to_predictions(Path::new(
+//!     "data/trackers/mot_challenge/MOT17-train/MyTracker/data",
+//! ))?;
 //! let mut ev = TrackingEval::new(Some(Benchmark::Mot17), 0.5, 0.5)?;
-//! ev.update_folders(
-//!     Path::new("data/gt/mot_challenge/MOT17-train"),
-//!     Path::new("data/trackers/mot_challenge/MOT17-train/MyTracker/data"),
-//!     None,
-//! )?;
+//! ev.update_sequences(&gt.sequence_pairs(&pred)?)?;
 //! ev.summarize();
 //! let hota = ev.results()?.stats()[0];
 //! # Ok(())
 //! # }
 //! ```
 //!
-//! # Two ways in
+//! # Three ways in
 //!
-//! [`TrackingEval::update`] takes one sequence as MOTChallenge rows —
+//! [`TrackingEval::update_sequences`] takes [`SequencePairs`]: the videos of a
+//! [`data::Dataset`](crate::data::Dataset) and the predictions on them, or one
+//! video given frame by frame.
+//!
+//! Two come from before there was such a dataset. [`TrackingEval::update`]
+//! takes one sequence as MOTChallenge rows —
 //! `frame, id, x, y, w, h, conf, class, visibility`, row-major — for each
 //! side, with the sequence's frame count, which the rows cannot say: a frame
 //! with no boxes still counts. [`TrackingEval::update_folders`] reads a
-//! benchmark laid out as TrackEval expects it, and evaluates its sequences in
-//! parallel. Each sequence is evaluated when it is added and only its result
-//! is kept, so two evaluators over different sequences
-//! [`merge`](TrackingEval::merge).
+//! benchmark laid out as TrackEval expects it.
+//!
+//! The sequences of one call are evaluated in parallel. Each is evaluated when
+//! it is added and only its result is kept, so two evaluators over different
+//! sequences [`merge`](TrackingEval::merge).
 //!
 //! # Benchmarks
 //!
@@ -74,9 +80,14 @@ use crate::error::{Error, Result};
 use crate::metrics::tracking::{
     ClearResult, CountResult, HotaResult, IdentityResult, NUM_ALPHAS, hota_alphas, mean_over_alphas,
 };
+use crate::motchallenge::{SeqInfo, read_rows_file};
 use crate::report::{EvalReport, Provenance};
 
-use self::preprocess::Side;
+use crate::table::{SequencePair, TrackSide, TrackTable};
+
+use self::preprocess::{Naming, Side};
+
+pub use crate::table::SequencePairs;
 
 /// The single numbers a run reports, in the order [`TrackingResult::stats`]
 /// gives them, under TrackEval's names: HOTA's per-threshold fields as their
@@ -329,10 +340,50 @@ impl Config {
             rows.num_frames,
             self.benchmark,
         )?;
-        preprocess::check_unique_ids(name, &gt, &pred)?;
-        let (gt, pred) = preprocess::clean(name, self.benchmark, gt, pred)?;
-        let result = evaluate::evaluate(&gt, &pred, self.clear_threshold, self.identity_threshold);
+        let result = self.evaluate_tables(&Naming::of_rows(name), gt, pred)?;
         Ok((result, kept_zero_marked))
+    }
+
+    /// [`evaluate`](Self::evaluate) for a sequence of `pairs`, under `name`.
+    fn evaluate_pair(
+        &self,
+        name: &str,
+        pair: &SequencePair,
+        pairs: &SequencePairs,
+    ) -> Result<(TrackingResult, bool)> {
+        let naming = Naming {
+            seq: name,
+            frames: Some(&pair.frames),
+            gt_texts: &pair.gt.texts,
+            pred_texts: &pair.pred.texts,
+        };
+        let read = |side, rows: &TrackSide, classes| {
+            let frames = pair.frames.len();
+            preprocess::read_side(&naming, side, &rows.rows, classes, frames, self.benchmark)
+        };
+        let gt = read(Side::GroundTruth, &pair.gt, pairs.gt_classes)?;
+        let pred = read(Side::Prediction, &pair.pred, pairs.pred_classes)?;
+        let kept_zero_marked =
+            self.benchmark.is_none() && pair.gt.rows.iter().any(|row| row.conf == 0.0);
+        let result = self.evaluate_tables(&naming, gt, pred)?;
+        Ok((result, kept_zero_marked))
+    }
+
+    /// Check, clean, and evaluate the tables of one sequence.
+    fn evaluate_tables(
+        &self,
+        naming: &Naming<'_>,
+        gt: TrackTable,
+        pred: TrackTable,
+    ) -> Result<TrackingResult> {
+        preprocess::check_unique_ids(naming, &gt, &pred)?;
+        let (gt, pred) = preprocess::clean(naming, self.benchmark, gt, pred)?;
+        Ok(evaluate::evaluate(
+            &gt,
+            &pred,
+            self.clear_threshold,
+            self.identity_threshold,
+        ))
     }
 }
 
@@ -346,6 +397,10 @@ pub struct TrackingEval {
     /// see [`reference_deviations`](Self::reference_deviations).
     #[serde(default)]
     kept_zero_marked: bool,
+    /// How many sequences came without a name and got a number for one:
+    /// `1..=numbered`. An evaluator has one or the other kind.
+    #[serde(default)]
+    numbered: usize,
 }
 
 impl TrackingEval {
@@ -379,6 +434,7 @@ impl TrackingEval {
             },
             sequences: BTreeMap::new(),
             kept_zero_marked: false,
+            numbered: 0,
         })
     }
 
@@ -424,6 +480,7 @@ impl TrackingEval {
         pred_ncols: usize,
         num_frames: usize,
     ) -> Result<()> {
+        self.check_named()?;
         self.check_new(name)?;
         let (result, kept_zero_marked) = self.config.evaluate(&SequenceRows {
             name,
@@ -463,14 +520,15 @@ impl TrackingEval {
         seqmap: Option<&Path>,
     ) -> Result<usize> {
         let sequences = folders::sequences(gt_folder, pred_folder, seqmap)?;
+        self.check_named()?;
         for s in &sequences {
             self.check_new(&s.name)?;
         }
         let config = self.config;
         let one = |s: &folders::SequenceFiles| {
-            let gt = folders::read_rows_file(&s.gt, "ground-truth")?;
-            let pred = folders::read_rows_file(&s.pred, "prediction")?;
-            let num_frames = folders::seq_length(&s.seqinfo)?;
+            let gt = read_rows_file(&s.gt, "ground-truth")?;
+            let pred = read_rows_file(&s.pred, "prediction")?;
+            let num_frames = SeqInfo::read(&s.seqinfo)?.length()?;
             config.evaluate(&SequenceRows {
                 name: &s.name,
                 gt: &gt.values,
@@ -495,6 +553,79 @@ impl TrackingEval {
         Ok(n)
     }
 
+    /// Evaluate the sequences of a [`data::Dataset`](crate::data::Dataset)
+    /// against its predictions, or one sequence of a loop, in parallel, and
+    /// return how many there were.
+    ///
+    /// ```no_run
+    /// use std::path::Path;
+    /// use hotcoco::convert::{mot_to_dataset, mot_to_predictions};
+    /// use hotcoco::tracking::{Benchmark, TrackingEval};
+    /// # fn main() -> hotcoco::error::Result<()> {
+    /// let gt = mot_to_dataset(Path::new("MOT17/train"))?;
+    /// let pred = mot_to_predictions(Path::new("trackers/MyTracker/data"))?;
+    /// let mut ev = TrackingEval::new(Some(Benchmark::Mot17), 0.5, 0.5)?;
+    /// ev.update_sequences(&gt.sequence_pairs(&pred)?)?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// The result of each is kept under its id, as text. One without an id is
+    /// numbered as it arrives, from 1.
+    ///
+    /// A benchmark reads the labels as MOTChallenge's classes, by number, and
+    /// predictions without labels are pedestrians. It drops the annotations
+    /// marked `ignore`. Without a benchmark every object is evaluated.
+    ///
+    /// # Errors
+    ///
+    /// `Error::InvalidInput`, naming the sequence, for one that is already
+    /// evaluated, for a box that is not finite, for a track twice in one
+    /// frame, for ground truth without labels under a benchmark that reads
+    /// them, and for a class that breaks the benchmark's rules.
+    /// `Error::InvalidState` for a sequence without an id where the earlier
+    /// ones had one, and the other way round. Nothing is kept on an error.
+    pub fn update_sequences(&mut self, pairs: &SequencePairs) -> Result<usize> {
+        let mut numbered = self.numbered;
+        let mut names = Vec::with_capacity(pairs.sequences.len());
+        for pair in &pairs.sequences {
+            if let Some(name) = &pair.name {
+                self.check_named()?;
+                self.check_new(name)?;
+                names.push(name.clone());
+            } else {
+                if self.numbered == 0 && !self.sequences.is_empty() {
+                    return Err(mixed("no sequence_id", "one"));
+                }
+                numbered += 1;
+                names.push(numbered.to_string());
+            }
+        }
+        let config = self.config;
+        // In order, for the reason `update_folders` has.
+        let results: Vec<Result<(TrackingResult, bool)>> = (pairs.sequences.par_iter().fork_safe())
+            .zip(&names)
+            .map(|(pair, name)| config.evaluate_pair(name, pair, pairs))
+            .collect();
+        let results = results.into_iter().collect::<Result<Vec<_>>>()?;
+        let n = names.len();
+        for (name, (result, kept_zero_marked)) in names.into_iter().zip(results) {
+            self.sequences.insert(name, result);
+            self.kept_zero_marked |= kept_zero_marked;
+        }
+        self.numbered = numbered;
+        Ok(n)
+    }
+
+    /// An error if the sequences so far were numbered here: a name could be
+    /// one of the numbers.
+    fn check_named(&self) -> Result<()> {
+        if self.numbered > 0 {
+            return Err(mixed("a sequence_id", "none"));
+        }
+        Ok(())
+    }
+
     /// An error if a sequence of this name is already evaluated.
     fn check_new(&self, name: &str) -> Result<()> {
         if self.sequences.contains_key(name) {
@@ -510,12 +641,21 @@ impl TrackingEval {
     ///
     /// # Errors
     ///
-    /// If the two differ in benchmark or thresholds, or share a sequence
-    /// name. Nothing is added on an error.
+    /// If the two differ in benchmark or thresholds, share a sequence name, or
+    /// numbered sequences that came without one, which are the same numbers in
+    /// each shard. Nothing is added on an error.
     pub fn merge(&mut self, other: &TrackingEval) -> Result<()> {
         if self.config != other.config {
             return Err(Error::InvalidInput(
                 "cannot merge evaluators with different benchmark or threshold settings".into(),
+            ));
+        }
+        let both = !self.sequences.is_empty() && !other.sequences.is_empty();
+        if both && self.numbered + other.numbered > 0 {
+            return Err(Error::InvalidInput(
+                "cannot merge evaluators that numbered their sequences, because each counts \
+                 from 1: give every update a sequence_id when evaluating across processes"
+                    .into(),
             ));
         }
         if let Some(name) = other
@@ -530,6 +670,7 @@ impl TrackingEval {
         self.sequences
             .extend(other.sequences.iter().map(|(k, v)| (k.clone(), v.clone())));
         self.kept_zero_marked |= other.kept_zero_marked;
+        self.numbered += other.numbered;
         Ok(())
     }
 
@@ -548,7 +689,7 @@ impl TrackingEval {
     pub fn results(&self) -> Result<TrackingResult> {
         if self.sequences.is_empty() {
             return Err(Error::InvalidState(
-                "add a sequence with update() or update_folders() before reading results".into(),
+                "add a sequence with update() before reading results".into(),
             ));
         }
         Ok(TrackingResult::combine(self.sequences.values()))
@@ -583,8 +724,9 @@ impl TrackingEval {
     pub fn reference_deviations(&self) -> Vec<String> {
         if self.kept_zero_marked {
             vec![
-                "benchmark is None, so ground-truth rows whose confidence is 0 were evaluated; \
-                 TrackEval drops them even with its clean-up off"
+                "no protocol was given, so ground truth marked ignore, which is a row whose \
+                 confidence is 0 in a MOTChallenge file, was evaluated; TrackEval drops it even \
+                 with its clean-up off"
                     .into(),
             ]
         } else {
@@ -617,12 +759,14 @@ impl TrackingEval {
             .unwrap_or(0)
             .max(10)
             + 2;
-        let rows: Vec<(&str, [f64; 44])> = self
-            .sequences
-            .iter()
+        let mut rows: Vec<(&str, [f64; 44])> = (self.sequences.iter())
             .map(|(n, r)| (n.as_str(), r.stats()))
-            .chain(std::iter::once(("COMBINED", combined.stats())))
             .collect();
+        // Ids that are numbers read as numbers: 2 before 10.
+        if rows.iter().all(|(n, _)| n.parse::<u64>().is_ok()) {
+            rows.sort_by_key(|(n, _)| n.parse::<u64>().ok());
+        }
+        rows.push(("COMBINED", combined.stats()));
         let mut out = Vec::new();
         for (table, fields) in SUMMARY_TABLES {
             // Each column as wide as its name, and at least 9.
@@ -686,6 +830,7 @@ impl TrackingEval {
             .with_deviations(self.reference_deviations())
             .with_summary(self.summarize_lines())
             .with_params(serde_json::json!({
+                "protocol": self.config.benchmark.map(|b| b.as_str().to_lowercase()),
                 "benchmark": self.config.benchmark,
                 "clear_threshold": self.config.clear_threshold,
                 "identity_threshold": self.config.identity_threshold,
@@ -705,6 +850,16 @@ impl TrackingEval {
         }
         Ok(report)
     }
+}
+
+/// The error for one evaluator given a sequence's id by some updates and none by
+/// others.
+fn mixed(this: &str, earlier: &str) -> Error {
+    Error::InvalidState(format!(
+        "this update gives {this}, and the evaluator's earlier updates gave {earlier}: a \
+         sequence numbered here could take an id the data gives. Give every update one or \
+         none, or use one evaluator for each."
+    ))
 }
 
 /// TrackEval's summary tables: each metric's `summary_fields`.

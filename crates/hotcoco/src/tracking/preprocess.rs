@@ -5,7 +5,7 @@
 //!
 //! - **Rows** ([`read_rows`]): `frame, id, x, y, w, h[, conf[, class, …]]`. A
 //!   frame is a whole number in `1..=num_frames` and an id a whole number 0
-//!   or more, both by [`id_from_f64`]; a box, a confidence, and a class read
+//!   or more, both by the one rule for ids; a box, a confidence, and a class read
 //!   with a benchmark are finite. Ground truth needs 8 columns with a
 //!   benchmark, 6 without; predictions need 6. A prediction row with fewer
 //!   than 8 columns has class 1. A class is truncated toward zero, as
@@ -26,10 +26,10 @@
 //!      class is 1.
 
 use crate::error::{Error, Result};
+use crate::motchallenge::{self, Reading, check_box};
 use crate::primitives::assign::lsap;
-use crate::primitives::sim::{bbox_iou_corners_flat, corner_area};
-use crate::table::{TrackRow, TrackTable};
-use crate::types::id_from_f64;
+use crate::primitives::sim::bbox_iou_corners_flat;
+use crate::table::{TrackClasses, TrackRow, TrackTable};
 
 use super::Benchmark;
 
@@ -64,6 +64,99 @@ impl Side {
     }
 }
 
+/// How messages name a sequence, its frames, and its tracks. The rows of a
+/// table count frames from 0, and have a number for a track whose id is text.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Naming<'a> {
+    pub(super) seq: &'a str,
+    /// The number of each frame, `None` when they count from 1.
+    pub(super) frames: Option<&'a [u64]>,
+    /// The ids of each side that are text; see `TrackSide::texts`.
+    pub(super) gt_texts: &'a [String],
+    pub(super) pred_texts: &'a [String],
+}
+
+impl<'a> Naming<'a> {
+    /// Of a sequence whose rows are MOTChallenge's.
+    pub(super) fn of_rows(seq: &'a str) -> Self {
+        Naming {
+            seq,
+            frames: None,
+            gt_texts: &[],
+            pred_texts: &[],
+        }
+    }
+
+    /// The start of a message about the frame at position `f`.
+    fn at(&self, f: usize) -> String {
+        let number = self.frames.map_or(f as u64 + 1, |frames| frames[f]);
+        format!("sequence {}, frame {number}", self.seq)
+    }
+
+    /// The id of a track of `side`.
+    fn track(&self, side: Side, id: u64) -> String {
+        let texts = match side {
+            Side::GroundTruth => self.gt_texts,
+            Side::Prediction => self.pred_texts,
+        };
+        let text = usize::try_from(id).ok().and_then(|id| texts.get(id));
+        text.map_or_else(|| id.to_string(), String::clone)
+    }
+}
+
+/// The table of one side of a [`SequencePair`](crate::table::SequencePair),
+/// whose labels are `classes`, over its frames.
+///
+/// The labels are read only when `benchmark` reads them of that side: MOT15
+/// reads no ground-truth class.
+pub(super) fn read_side(
+    naming: &Naming<'_>,
+    side: Side,
+    rows: &[TrackRow],
+    classes: TrackClasses,
+    num_frames: usize,
+    benchmark: Option<Benchmark>,
+) -> Result<TrackTable> {
+    let bad = |msg: String| {
+        Error::InvalidInput(format!("sequence {}: {} {msg}", naming.seq, side.name()))
+    };
+    let reads_class = match (side, benchmark) {
+        (_, None) => false,
+        (Side::GroundTruth, Some(benchmark)) => benchmark != Benchmark::Mot15,
+        (Side::Prediction, Some(_)) => true,
+    };
+    if let (Some(benchmark), true, false) = (benchmark, reads_class, rows.is_empty()) {
+        let protocol = benchmark.as_str().to_lowercase();
+        if classes == TrackClasses::Texts {
+            return Err(bad(format!(
+                "labels are strings, and {protocol}'s classes are numbers, 1 the pedestrian: \
+                 map_labels() gives them numbers"
+            )));
+        }
+        if classes == TrackClasses::None && side == Side::GroundTruth {
+            return Err(bad(format!(
+                "has no labels, and {protocol} scores class 1 (pedestrian) alone: give labels, \
+                 or leave out the protocol to score every object"
+            )));
+        }
+    }
+    for row in rows {
+        check_box(row.xywh).map_err(|why| {
+            Error::InvalidInput(format!(
+                "{}: {} track {}: {why}",
+                naming.at(row.frame),
+                side.name(),
+                naming.track(side, row.id)
+            ))
+        })?;
+    }
+    let table = table(naming.seq, num_frames, rows)?;
+    Ok(match classes {
+        TrackClasses::Numbers if reads_class => table,
+        _ => table.of_class(PEDESTRIAN),
+    })
+}
+
 /// The table of one side's MOTChallenge rows: `values` row-major, `ncols`
 /// to a row.
 pub(super) fn read_rows(
@@ -74,86 +167,22 @@ pub(super) fn read_rows(
     num_frames: usize,
     benchmark: Option<Benchmark>,
 ) -> Result<TrackTable> {
-    let bad = |msg: String| Error::InvalidInput(format!("sequence {seq}: {} {msg}", side.name()));
-    if values.is_empty() {
-        return table(seq, num_frames, &[]);
-    }
-    let min = match (side, benchmark) {
-        (Side::GroundTruth, Some(_)) => 8,
-        _ => 6,
+    let reading = Reading {
+        what: &format!("sequence {seq}: {}", side.name()),
+        num_frames: Some(num_frames),
+        needs_class: benchmark.is_some() && side == Side::GroundTruth,
+        reads_class: benchmark.is_some(),
     };
-    if ncols < min {
-        let columns = if min == 8 {
-            "frame, id, x, y, w, h, conf, class"
-        } else {
-            "frame, id, x, y, w, h"
-        };
-        return Err(bad(format!(
-            "rows need at least {min} columns ({columns}), got {ncols}"
-        )));
-    }
-    if values.len() % ncols != 0 {
-        return Err(bad(format!(
-            "has {} values, which is not a whole number of {ncols}-column rows",
-            values.len()
-        )));
-    }
-    let reads_class = benchmark.is_some() && ncols > 7;
-    let mut rows = Vec::with_capacity(values.len() / ncols);
-    for (i, row) in values.chunks_exact(ncols).enumerate() {
-        let at = |msg: String| bad(format!("row {i}: {msg}"));
-        let frame = id_from_f64(row[0])
-            .filter(|&f| f >= 1 && f <= num_frames as u64)
-            .ok_or_else(|| {
-                at(format!(
-                    "frame {} is not a whole number from 1 to {num_frames}",
-                    row[0]
-                ))
-            })?;
-        let id = id_from_f64(row[1]).ok_or_else(|| {
-            at(format!(
-                "track id {} is not a whole number 0 or more",
-                row[1]
-            ))
-        })?;
-        let xywh = [row[2], row[3], row[4], row[5]];
-        if let Some(v) = xywh.iter().find(|v| !v.is_finite()) {
-            return Err(at(format!("box value {v} is not a finite number")));
-        }
-        // Finite values whose far edge or area is not, the area taken from
-        // the corners as the IoU kernel takes it: two such boxes make an IoU
-        // of inf / inf, NaN, which the assignment refuses. Refused here, as a
-        // box that is not finite is; TrackEval raises on the NaN only.
-        if !corner_area(xywh).is_finite() {
-            let [x, y, w, h] = xywh;
-            return Err(at(format!(
-                "box [{x:?}, {y:?}, {w:?}, {h:?}] reaches past the largest float, so its IoU is not a number"
-            )));
-        }
-        let conf = match row.get(6) {
-            Some(&c) if !c.is_finite() => {
-                return Err(at(format!("confidence {c} is not a finite number")));
-            }
-            Some(&c) => c,
-            None => 1.0,
-        };
-        let class = if reads_class {
-            let c = row[7];
-            if !c.is_finite() {
-                return Err(at(format!("class {c} is not a finite number")));
-            }
-            c.trunc() as i64
-        } else {
-            PEDESTRIAN
-        };
-        rows.push(TrackRow {
-            frame: frame as usize - 1,
-            id,
-            xywh,
-            class,
-            conf,
-        });
-    }
+    let rows: Vec<TrackRow> = motchallenge::rows(values, ncols, &reading)?
+        .into_iter()
+        .map(|row| TrackRow {
+            frame: row.frame as usize - 1,
+            id: row.id,
+            xywh: row.xywh,
+            class: row.class.map_or(PEDESTRIAN, |class| class.trunc() as i64),
+            conf: row.conf,
+        })
+        .collect();
     table(seq, num_frames, &rows)
 }
 
@@ -170,7 +199,11 @@ fn table(seq: &str, num_frames: usize, rows: &[TrackRow]) -> Result<TrackTable> 
 /// TrackEval's `_check_unique_ids`: an error naming the sequence, the frame,
 /// and the ids, at the first frame where a track id repeats — predictions
 /// checked before ground truth, as the reference checks them.
-pub(super) fn check_unique_ids(seq: &str, gt: &TrackTable, pred: &TrackTable) -> Result<()> {
+pub(super) fn check_unique_ids(
+    naming: &Naming<'_>,
+    gt: &TrackTable,
+    pred: &TrackTable,
+) -> Result<()> {
     let mut seen_gt = vec![usize::MAX; gt.num_tracks()];
     let mut seen_pred = vec![usize::MAX; pred.num_tracks()];
     for f in 0..gt.num_frames() {
@@ -188,10 +221,12 @@ pub(super) fn check_unique_ids(seq: &str, gt: &TrackTable, pred: &TrackTable) ->
             if !repeated.is_empty() {
                 repeated.sort_unstable();
                 repeated.dedup();
-                let ids: Vec<String> = repeated.iter().map(u64::to_string).collect();
+                let ids: Vec<String> = (repeated.into_iter())
+                    .map(|id| naming.track(side, id))
+                    .collect();
                 return Err(Error::InvalidInput(format!(
-                    "sequence {seq}, frame {}: {} track id(s) {} appear more than once",
-                    f + 1,
+                    "{}: {} track id(s) {} appear more than once",
+                    naming.at(f),
                     side.name(),
                     ids.join(", ")
                 )));
@@ -204,7 +239,7 @@ pub(super) fn check_unique_ids(seq: &str, gt: &TrackTable, pred: &TrackTable) ->
 /// The tables TrackEval evaluates: `benchmark`'s clean-up applied to the raw
 /// ones, or the raw ones unchanged without a benchmark.
 pub(super) fn clean(
-    seq: &str,
+    naming: &Naming<'_>,
     benchmark: Option<Benchmark>,
     gt: TrackTable,
     pred: TrackTable,
@@ -216,8 +251,7 @@ pub(super) fn clean(
     let mut keep_pred = vec![true; pred.len()];
     for f in 0..gt.num_frames() {
         let (g, p) = (gt.frame(f), pred.frame(f));
-        let at =
-            |msg: String| Error::InvalidInput(format!("sequence {seq}, frame {}: {msg}", f + 1));
+        let at = |msg: String| Error::InvalidInput(format!("{}: {msg}", naming.at(f)));
 
         // Rule 1: MOTChallenge evaluates pedestrians only.
         if let Some(c) = p
@@ -299,6 +333,13 @@ mod tests {
     fn ids(t: &TrackTable, f: usize) -> Vec<u64> {
         t.tracks(t.frame(f)).iter().map(|&k| t.id_of(k)).collect()
     }
+
+    const S: Naming<'static> = Naming {
+        seq: "s",
+        frames: None,
+        gt_texts: &[],
+        pred_texts: &[],
+    };
 
     const B: [f64; 4] = [10.0, 10.0, 20.0, 40.0];
 
@@ -456,7 +497,7 @@ mod tests {
             read_rows("s", Side::Prediction, &seven, 7, 1, Some(Benchmark::Mot17)).expect("valid");
         assert_eq!(t.class(0), PEDESTRIAN);
         let gt = table(Side::GroundTruth, &[], 1, Some(Benchmark::Mot17));
-        assert!(clean("s", Some(Benchmark::Mot17), gt, t).is_ok());
+        assert!(clean(&S, Some(Benchmark::Mot17), gt, t).is_ok());
     }
 
     #[test]
@@ -473,14 +514,14 @@ mod tests {
             2,
             None,
         );
-        let m = err(check_unique_ids("seq-a", &gt, &pred));
+        let m = err(check_unique_ids(&Naming::of_rows("seq-a"), &gt, &pred));
         assert_eq!(
             m,
             "sequence seq-a, frame 2: ground truth track id(s) 5 appear more than once"
         );
         // The same id in two frames is a track, not a repeat.
         let fine = table(Side::GroundTruth, &[row(1.0, 5.0, B, 1.0, 1.0)], 2, None);
-        assert!(check_unique_ids("s", &fine, &pred).is_ok());
+        assert!(check_unique_ids(&S, &fine, &pred).is_ok());
     }
 
     /// Rule 1, for MOT15 too, and only with a benchmark. `-1`, what tracker
@@ -490,14 +531,14 @@ mod tests {
         for b in [Benchmark::Mot15, Benchmark::Mot17] {
             let gt = table(Side::GroundTruth, &[], 1, Some(b));
             let pred = table(Side::Prediction, &[row(1.0, 1.0, B, 1.0, 2.0)], 1, Some(b));
-            assert!(err(clean("s", Some(b), gt, pred)).contains("prediction class 2"));
+            assert!(err(clean(&S, Some(b), gt, pred)).contains("prediction class 2"));
             let gt = table(Side::GroundTruth, &[], 1, Some(b));
             let ok = table(Side::Prediction, &[row(1.0, 1.0, B, 1.0, -1.0)], 1, Some(b));
-            assert!(clean("s", Some(b), gt, ok).is_ok());
+            assert!(clean(&S, Some(b), gt, ok).is_ok());
         }
         let gt = table(Side::GroundTruth, &[], 1, None);
         let pred = table(Side::Prediction, &[row(1.0, 1.0, B, 1.0, 2.0)], 1, None);
-        assert!(clean("s", None, gt, pred).is_ok());
+        assert!(clean(&S, None, gt, pred).is_ok());
     }
 
     /// Rule 2a: only in a frame both sides have rows in, and not for MOT15.
@@ -506,7 +547,7 @@ mod tests {
         let bad_gt = [row(1.0, 1.0, B, 1.0, 14.0), row(2.0, 1.0, B, 1.0, 14.0)];
         let pred = [row(2.0, 1.0, B, 1.0, 1.0)];
         let m = err(clean(
-            "s",
+            &S,
             Some(Benchmark::Mot17),
             table(Side::GroundTruth, &bad_gt, 2, Some(Benchmark::Mot17)),
             table(Side::Prediction, &pred, 2, Some(Benchmark::Mot17)),
@@ -518,7 +559,7 @@ mod tests {
         );
         assert!(
             clean(
-                "s",
+                &S,
                 Some(Benchmark::Mot15),
                 table(Side::GroundTruth, &bad_gt, 2, Some(Benchmark::Mot15)),
                 table(Side::Prediction, &pred, 2, Some(Benchmark::Mot15)),
@@ -546,7 +587,7 @@ mod tests {
                 1,
                 Some(b),
             );
-            let (_, pred) = clean("s", Some(b), gt, pred).expect("clean");
+            let (_, pred) = clean(&S, Some(b), gt, pred).expect("clean");
             pred.len()
         };
         for distractor in [2.0, 7.0, 8.0, 12.0] {
@@ -587,7 +628,7 @@ mod tests {
             Some(b),
         );
         let pred = table(Side::Prediction, &[row(1.0, 7.0, B, 0.9, -1.0)], 1, Some(b));
-        let (gt, pred) = clean("s", Some(b), gt, pred).expect("clean");
+        let (gt, pred) = clean(&S, Some(b), gt, pred).expect("clean");
         assert_eq!((gt.len(), pred.len()), (0, 1));
     }
 
@@ -605,7 +646,7 @@ mod tests {
         let kept = |b: Option<Benchmark>| {
             let gt = table(Side::GroundTruth, &gt_rows, 1, b);
             let pred = table(Side::Prediction, &[], 1, b);
-            let (gt, _) = clean("s", b, gt, pred).expect("clean");
+            let (gt, _) = clean(&S, b, gt, pred).expect("clean");
             ids(&gt, 0)
         };
         assert_eq!(kept(Some(Benchmark::Mot17)), vec![1, 4]);
@@ -624,7 +665,7 @@ mod tests {
             b,
         );
         let pred = table(Side::Prediction, &[], 1, b);
-        let (gt, _) = clean("s", b, gt, pred).expect("clean");
+        let (gt, _) = clean(&S, b, gt, pred).expect("clean");
         assert_eq!(
             (gt.num_tracks(), gt.id_of(0), gt.tracks(gt.frame(0))),
             (1, 8, &[0][..])

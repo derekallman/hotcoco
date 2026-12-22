@@ -10,13 +10,14 @@ deliberate allowance, described below, for results that were silently wrong.
 |---|---|---|
 | Native | Each family's evaluator — `update()`, `merge()`, `compute()` — and [`Report`](../api/report.md) | Names and shapes change only in a major release |
 | Shims | The pycocotools and lvis-api surface — `COCO`, `COCOeval`, `Params`, `mask`, `LVIS`, `LVISeval`, `LVISResults`, `init_as_pycocotools()`, `init_as_lvis()` — and panopticapi's `pq_compute` | Permanent. A shim copies its reference's answers, defaults, and output; where the reference crashes or returns garbage, it raises hotcoco's error instead |
-| Extras on the shims | hotcoco's own names on `COCO`, `COCOeval`, `Params`, and `mask`, and the 1.4 readers on the family evaluators | Working through 1.x, a deprecation warning from 1.8, removed at 2.0. [The list](#names-that-go-away-in-20) says what to use instead |
+| Extras on the shims | hotcoco's own names on `COCO`, `COCOeval`, `Params`, and `mask`, and the earlier names on the family evaluators | Working through 1.x, a deprecation warning from 1.8, removed at 2.0. [The list](#names-that-go-away-in-20) says what to use instead |
 
 The [data model](../api/data.md) — `Dataset`, `Annotations`, `Predictions`,
-`Image`, `Masks`, `Classes`, and `Class` —
-[`detection.DetectionEval`](../api/detection.md), and
+`Image`, `Sequence`, `Masks`, `Classes`, and `Class` —
+[`detection.DetectionEval`](../api/detection.md),
 [`PanopticEval(classes=...)`](../api/panoptic.md#update) with its `update` and
-`merge` are a preview of the native API that 2.0 is built on. Their names, arguments, and return shapes
+`merge`, and [`TrackingEval.update(gt, pred)`](../api/tracking.md#update) are a preview
+of the native API that 2.0 is built on. Their names, arguments, and return shapes
 might change in a minor release before 2.0, and the changelog says so when
 they do. `COCO` and `COCOeval` are unchanged and remain the stable way to
 evaluate detection.
@@ -66,6 +67,9 @@ The snake_case copies of pycocotools' names, such as `get_ann_ids()` and
 | `mask` | `bbox_iou()` | `primitives.bbox_iou()` |
 | `PanopticEval` | `evaluate()`, `run()`, `summarize()`, `summary_lines()`, `stats`, `results()`, `report()`, `provenance()`, `reference_deviations()` | The `Report` from [`PanopticEval.compute()`](../api/panoptic.md); `print(report)` prints the table |
 | `SemanticEval` | `summarize()`, `summary_lines()`, `stats`, `results()`, `report()`, `provenance()`, `reference_deviations()` | The `Report` from [`SemanticEval.compute()`](../api/semantic.md); `print(report)` prints the table |
+| `TrackingEval` | `update_folders()` | `Dataset.from_mot()` and `Predictions.from_mot()`, both given to [`update()`](../api/tracking.md#update) |
+| `TrackingEval` | `TrackingEval.update(name, gt, pred, num_frames=)` | `update(gt, pred)`, with a `Dataset` and `Predictions` or a list of each frame's objects |
+| `TrackingEval` | `benchmark`, and `TrackingEval(benchmark=)` | `protocol`, which is in lower case |
 
 `run()`, `get_results()`, and `print_results()` are lvis-api's, so they stay on the
 evaluator `LVISEval` makes.

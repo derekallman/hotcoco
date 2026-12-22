@@ -88,6 +88,14 @@ people = people.filter(image_ids=people.annotations.image_ids)
 len(people)                              # 2693 images
 ```
 
+In a [dataset of videos](../api/data.md#videos), `sequence_ids` selects whole videos, and
+`track_ids` keeps one object's annotations over the frames of its video:
+
+```python
+video = gt.filter(sequence_ids="MOT17-02-FRCNN")
+video.filter(track_ids=3)                # still every frame of the video
+```
+
 Conditions given together must all hold:
 
 ```python
@@ -117,6 +125,9 @@ Add a test set with a second fraction:
 train, val, test = gt.split(val_frac=0.15, test_frac=0.15, seed=42)
 # train ~70%, val ~15%, test ~15%
 ```
+
+A dataset of videos is split by video, so no two parts share one, and `val_frac` is a
+fraction of the videos. [`sample`](#sample) picks whole videos too.
 
 The same `seed` always produces the same split — important for reproducibility
 across experiments. The guarantee holds per installed hotcoco version (not across

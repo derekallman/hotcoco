@@ -22,7 +22,8 @@ float column, a box table, the similarity matrix, scores, and thresholds of
 ``mask_stack`` and ``keypoints_arg`` (the mask and keypoint columns of ``Masks``,
 ``Annotations``, and ``Predictions``), the dict items of ``DetectionEval.update``
 (``boxes``, ``labels``, ``scores``, ``masks``, ``iscrowd``, ``area``, ``group_of``, through
-``as_array`` and then the readers above), and the numpy scalars that
+``as_array`` and then the readers above) and of ``TrackingEval.update`` (``boxes``,
+``labels``, ``track_ids``, ``ignore``), and the numpy scalars that
 ``extract_int`` reads inside a record.
 
 ``fuzz_dropin.py`` does this for a dataset's spellings; this is the array
@@ -597,6 +598,29 @@ def test_a_group_of_column_reads_the_same_in_every_spelling(dtype, layout):
     assert got.group_of.dtype == np.bool_ and got.group_of.tolist() == MATCHED
 
 
+@pytest.mark.parametrize("layout", COLUMN_LAYOUTS)
+@pytest.mark.parametrize("dtype", INT_DTYPES + FLOAT_DTYPES, ids=lambda d: np.dtype(d).name)
+def test_the_columns_of_a_video_read_the_same_in_every_spelling(dtype, layout):
+    place = [[3, 1, 2, 2], [7, 9, 8, 7]]
+    for cls in OBJECT_CLASSES:
+        got = cls(track_ids=spelled_column(CATEGORY_IDS, dtype, layout))
+        assert got.track_ids.dtype == np.int64 and got.track_ids.tolist() == CATEGORY_IDS.tolist()
+    sequence_ids, frame_ids = (spelled_column(column, dtype, layout) for column in place)
+    got = Predictions(track_ids=[1, 2, 3, 4], sequence_ids=sequence_ids, frame_ids=frame_ids)
+    assert got.sequence_ids.dtype == got.frame_ids.dtype == np.int64
+    assert [got.sequence_ids.tolist(), got.frame_ids.tolist()] == place
+    if dtype in FLOAT_DTYPES:
+        got = objects(Annotations, visibility=spelled_column(SCORES, dtype, layout))
+        assert got.visibility.dtype == np.float64 and got.visibility.tolist() == SCORES.tolist()
+
+
+@pytest.mark.parametrize("layout", COLUMN_LAYOUTS)
+@pytest.mark.parametrize("dtype", [np.bool_] + INT_DTYPES, ids=lambda d: np.dtype(d).name)
+def test_an_ignore_column_reads_the_same_in_every_spelling(dtype, layout):
+    got = objects(Annotations, ignore=spelled_column(FLAGS, dtype, layout))
+    assert got.ignore.dtype == np.bool_ and got.ignore.tolist() == MATCHED
+
+
 # Multiples of 1/8, exact in every float dtype; (4, 2, 3) is not square on any
 # pair of axes, so a buffer read in the wrong order cannot keep its values.
 KEYPOINTS = (np.arange(24, dtype=np.float64) / 8).reshape(4, 2, 3)
@@ -752,6 +776,43 @@ def test_dict_group_of_flags_read_the_same_in_every_spelling(dtype, layout):
     want = dict_report(group_of=flags, **part)
     assert want != dict_report(group_of=[1, 0, 0, 0], **part)
     assert dict_report(group_of=spelled_column(flags, dtype, layout), **part) == want
+
+
+def dict_tracks(side="gt", **columns):
+    """A video of two frames, the second given by ``columns`` on ``side``."""
+    boxes = [[0, 0, 40, 40], [50, 0, 90, 40], [0, 50, 40, 90], [50, 50, 90, 90]]
+    first = {"boxes": boxes, "track_ids": [1, 2, 3, 4], "labels": [1, 1, 1, 1]}
+    items = {"gt": {**first, "labels": [1, 1, 7, 1]}, "pred": first}
+    items[side] = {**items[side], **columns}
+    ev = tracking.TrackingEval(protocol="mot17")
+    ev.update([first, items["gt"]], [first, items["pred"]])
+    return ev.compute().to_dict()
+
+
+@pytest.mark.parametrize("side", ["gt", "pred"])
+@pytest.mark.parametrize("layout", LAYOUTS)
+@pytest.mark.parametrize("dtype", INT_DTYPES + FLOAT_DTYPES, ids=lambda d: np.dtype(d).name)
+def test_a_frame_of_tracks_reads_the_same_in_every_spelling(dtype, layout, side):
+    """Each value moves the numbers, so one read wrong cannot pass."""
+    boxes = np.array([[0, 0, 40, 40], [50, 0, 90, 40], [0, 90, 40, 120], [50, 50, 90, 90]])
+    ids, labels = np.array([2, 1, 3, 9]), np.array([1, 1, 1, 7] if side == "gt" else [1, 1, 0, 1])
+    want = dict_tracks(side, boxes=boxes.tolist(), track_ids=ids.tolist(), labels=labels.tolist())
+    assert want != dict_tracks(side, boxes=boxes.T.tolist(), track_ids=ids.tolist(), labels=labels.tolist())
+    assert want != dict_tracks(side, boxes=boxes.tolist(), track_ids=np.roll(ids, 1).tolist(), labels=labels.tolist())
+    column = layout if layout in COLUMN_LAYOUTS else "column"
+    got = dict_tracks(
+        side,
+        boxes=spelled(boxes, dtype, layout),
+        track_ids=spelled_column(ids, dtype, column),
+        labels=spelled_column(labels, dtype, column),
+    )
+    assert got == want
+    if dtype in FLOAT_DTYPES:
+        return
+    flags = [0, 1, 0, 0]
+    want = dict_tracks(ignore=flags)
+    assert want != dict_tracks(ignore=flags[::-1])
+    assert dict_tracks(ignore=spelled_column(flags, dtype, column)) == want
 
 
 @pytest.mark.parametrize("name", ["iou_thrs", "rec_thrs", "kpt_oks_sigmas"])

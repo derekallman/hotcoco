@@ -15,7 +15,7 @@ and vernier 0.6.2.
 | **LVIS evaluation** | No | Yes — via `lvis_style=True` flag | Yes — via `lvis_style=True` flag | Yes — federated AP | Yes — 13 metrics, `LVISeval` class, `init_as_lvis()` |
 | **Open Images, oriented boxes** | No | No | No | No | Yes — Challenge protocol with group-of; OBB IoU |
 | **Panoptic, semantic** | No | No | No | Yes — PQ, mIoU | PQ/SQ/RQ matching panopticapi ([parity](#panoptic)), from PNG files or from masks with no PNG files; mIoU/fwIoU/mAcc/aAcc matching mmsegmentation ([parity](#semantic)), from arrays or PNG label maps |
-| **Tracking** | No | No | No | No | HOTA, CLEAR, and Identity on MOTChallenge boxes, matching TrackEval ([parity](#tracking)) |
+| **Tracking** | No | No | No | No | HOTA, CLEAR, and Identity on 2D boxes, matching TrackEval ([parity](#tracking)) |
 | **TIDE error analysis** | No | No | No | Yes | Yes — 6 error types, ΔAP per type |
 | **Confusion matrix** | No | No | Yes | Yes | Yes — cross-category, configurable threshold |
 | **Calibration** | No | No | No | Yes — ECE/MCE | Yes — ECE/MCE, reliability curve |
@@ -410,19 +410,19 @@ numpy 1.24 or later. `scripts/gen_tracking_fixtures.py` runs TrackEval's own
 `Evaluator` and freezes its output to `tests/fixtures/trackeval_expected.json`;
 `just gen-tracking-fixtures` regenerates it, in an environment of its own.
 **Inputs:** 32 synthetic cases, 51 sequences in all — distractors under each
-benchmark, a distractor that only an optimal assignment removes, IoUs one ulp either
+protocol, a distractor that only an optimal assignment removes, IoUs one ulp either
 side of a threshold, rows marked "do not evaluate", empty frames, sequences with no
 ground truth or no predictions, identity switches across gaps, tied similarities,
 zero-area and negative-size boxes, ids up to 2,000,000, and random sequences under
-MOT17, MOT20, and no benchmark — plus 16 inputs TrackEval refuses.
+MOT17, MOT20, and no protocol — plus 16 inputs TrackEval refuses.
 
 Every field TrackEval reports — per localization threshold, per sequence, and
 combined — is identical: the 6,110 integers exactly and the 15,770 floats to the bit.
 Each of the 16 refused inputs raises `ValueError` here too, except the two hotcoco
-accepts by design (a prediction class above 1 without a benchmark, and 6-column
-predictions; see [the tracking guide](guide/tracking.md#what-each-benchmark-setting-cleans-up)).
-The Rust suite checks the core and the Python suite the same numbers through the
-bindings, from arrays and from the folder layout; both run on every commit. There is
+accepts by design (a prediction class above 1 without a protocol, and 6-column
+predictions; see [the tracking guide](guide/tracking.md#what-each-protocol-cleans-up)).
+The Python suite checks them on every commit, whichever way the videos are given:
+folders, a `Dataset`, one `Sequence` at a time, a list of frames, or MOTChallenge rows. There is
 no run on real MOTChallenge data yet, so no MOT17 figure is claimed here.
 
 ### Verify it yourself

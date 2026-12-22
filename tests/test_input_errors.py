@@ -687,8 +687,9 @@ def track_row(row, **changes):
 
 
 def track_outcomes(tmp_path, benchmark, gt, pred, num_frames=3):
-    """One sequence's MOTChallenge rows through ``update`` as an array and as a list
-    of rows, and through ``update_folders`` as the text files TrackEval reads."""
+    """One sequence's MOTChallenge rows as the text files TrackEval reads, through
+    ``from_mot`` and ``update_folders``, and through ``update`` as an array and as a
+    list of rows."""
 
     def through(rows):
         def load():
@@ -696,20 +697,26 @@ def track_outcomes(tmp_path, benchmark, gt, pred, num_frames=3):
 
         return load
 
+    seq = tmp_path / "gt" / "seq-a"
+    (seq / "gt").mkdir(parents=True)
+    (tmp_path / "pred").mkdir()
+    text = lambda rows: "".join(",".join(str(v) for v in row) + "\n" for row in rows)  # noqa: E731
+    (seq / "gt" / "gt.txt").write_text(text(gt))
+    (seq / "seqinfo.ini").write_text(f"[Sequence]\nseqLength={num_frames}\n")
+    (tmp_path / "pred" / "seq-a.txt").write_text(text(pred))
+
     def from_folders():
-        seq = tmp_path / "gt" / "seq-a"
-        (seq / "gt").mkdir(parents=True)
-        (tmp_path / "pred").mkdir()
-        text = lambda rows: "".join(",".join(str(v) for v in row) + "\n" for row in rows)  # noqa: E731
-        (seq / "gt" / "gt.txt").write_text(text(gt))
-        (seq / "seqinfo.ini").write_text(f"[Sequence]\nseqLength={num_frames}\n")
-        (tmp_path / "pred" / "seq-a.txt").write_text(text(pred))
         TrackingEval(benchmark).update_folders(tmp_path / "gt", tmp_path / "pred")
+
+    def from_mot():
+        gt, pred = Dataset.from_mot(tmp_path / "gt"), Predictions.from_mot(tmp_path / "pred")
+        TrackingEval(protocol=benchmark).update(gt, pred)
 
     return {
         "array": outcome(through(lambda rows: np.array(rows, dtype=float)), None),
         "list": outcome(through(lambda rows: rows), None),
         "folders": outcome(from_folders, None),
+        "from_mot": outcome(from_mot, None),
     }
 
 
@@ -778,7 +785,8 @@ def test_a_frame_count_no_memory_holds_is_a_value_error(tmp_path, num_frames):
 def test_a_bad_tracking_argument_is_a_value_error():
     row = [TRACK_GT]
     for call, message in (
-        (lambda: TrackingEval("MOT99"), "unknown benchmark"),
+        (lambda: TrackingEval("MOT99"), 'geometry must be "box"'),
+        (lambda: TrackingEval(protocol="MOT99"), "protocol must be"),
         (lambda: TrackingEval(clear_threshold=1.5), "clear_threshold"),
         (lambda: TrackingEval(identity_threshold=math.nan), "identity_threshold"),
         (lambda: TrackingEval().update("s", row, row, num_frames=-1), "num_frames"),

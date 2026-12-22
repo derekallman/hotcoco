@@ -13,7 +13,7 @@ use pyo3::prelude::*;
 use pyo3::types::PyString;
 
 use hotcoco_core::Error;
-use hotcoco_core::data::IdNames;
+use hotcoco_core::data::{Column, IdNames};
 
 use crate::convert::{extract_int, id_vec, not_a, u64_vec, with_context};
 use crate::to_pyerr;
@@ -73,6 +73,44 @@ pub(crate) fn id_column(
             }
         })
         .collect::<PyResult<Vec<Py<PyAny>>>>()?;
+    Ok(PyArray1::from_vec(py, out).into_any().unbind())
+}
+
+/// [`id_column`] for a column some rows have no id in: -1 there among
+/// numbers, and `None` among text.
+pub(crate) fn sparse_id_column(
+    py: Python<'_>,
+    ids: Column<'_, u64>,
+    names: &IdNames,
+    name: &str,
+) -> PyResult<Py<PyAny>> {
+    let given = |i: usize| ids.get(i).copied();
+    let first = (0..ids.len()).find_map(given);
+    if ids.missing().is_none() || first.is_none() {
+        return match first {
+            Some(_) => id_column(py, ids.values(), names, name),
+            None => Ok(PyArray1::from_vec(py, vec![-1_i64; ids.len()])
+                .into_any()
+                .unbind()),
+        };
+    }
+    if is_text(names, first) {
+        let out = (0..ids.len())
+            .map(|i| {
+                Ok(given(i)
+                    .map(|id| id_py(names, id))
+                    .into_pyobject(py)?
+                    .unbind())
+            })
+            .collect::<PyResult<Vec<Py<PyAny>>>>()?;
+        return Ok(PyArray1::from_vec(py, out).into_any().unbind());
+    }
+    let out = (0..ids.len())
+        .map(|i| match given(i) {
+            Some(id) => i64::try_from(id).map_err(|_| past_int64(id, name)),
+            None => Ok(-1),
+        })
+        .collect::<PyResult<Vec<i64>>>()?;
     Ok(PyArray1::from_vec(py, out).into_any().unbind())
 }
 

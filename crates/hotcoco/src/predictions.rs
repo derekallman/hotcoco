@@ -22,7 +22,7 @@ use crate::coco::{COCO, DetectionColumns, DetectionSource, GtSource, NAN_SCORE_W
 use crate::error::{Error, Result};
 use crate::id_names::IdNames;
 use crate::params::IouType;
-use crate::types::Annotation;
+use crate::types::{Annotation, Lacking};
 
 /// How a box's four numbers are laid out.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -466,6 +466,15 @@ pub(crate) fn read_results_rows_file(
 ) -> Result<(crate::json::BoxResults, Option<String>)> {
     let (results, non_finite) = crate::json::read_results_rows(path)?;
     Ok((results, results_note(path, context, non_finite)?))
+}
+
+/// [`read_results_rows_file`] for [`data::Predictions`](crate::data::Predictions),
+/// whose records can all come without some field: which, beside the records.
+pub(crate) fn read_native_results_file(
+    path: &Path,
+) -> Result<(crate::json::BoxResults, Lacking, Option<String>)> {
+    let (results, lacking, non_finite) = crate::json::read_results_lacking(path)?;
+    Ok((results, lacking, results_note(path, "", non_finite)?))
 }
 
 /// The error for a NaN score in a results file, or the warning for the

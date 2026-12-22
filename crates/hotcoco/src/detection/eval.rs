@@ -18,7 +18,7 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
-use crate::coco::{COCO, GroundTruthColumns, GtSource};
+use crate::coco::{COCO, GroundTruthColumns, GtSource, no_labels};
 use crate::data;
 use crate::error::{Error, Result};
 use crate::id_names::IdNames;
@@ -528,6 +528,9 @@ impl DetectionEval {
         // The texts are added before the update is known to be good: one
         // that is refused leaves some that no id here uses.
         if let GtSource::Columns(columns) = &gt {
+            if !columns.has_labels() {
+                return Err(no_labels("the ground truth has"));
+            }
             self.learn(columns.id_names(), &gt)?;
         }
         let ids = pred.image_ids().chain(pred.category_ids());
@@ -712,6 +715,12 @@ impl DetectionEval {
                      carries neither: pass Image items (from a Dataset), or dicts with \
                      absent_labels and partial_labels"
                 )));
+            }
+            if !image.gt.is_empty() && !image.gt.has_labels() {
+                return Err(no_labels(&format!("gt[{at}] has")));
+            }
+            if !image.pred.is_empty() && !image.pred.has_labels() {
+                return Err(no_labels(&format!("pred[{at}] has")));
             }
             if !image.gt.is_empty() && !image.gt.has_geometry(iou_type) {
                 return Err(no_geometry(iou_type, &format!("gt[{at}] has")));

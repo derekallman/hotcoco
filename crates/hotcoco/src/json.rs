@@ -50,27 +50,34 @@ use serde::de::{DeserializeOwned, IgnoredAny};
 use crate::error::Error;
 use crate::id_names::Reading;
 use crate::types::{
-    Annotation, Category, Dataset, Image, Info, InfoBlock, License, LicensesBlock, lenient_info,
-    lenient_licenses,
+    Annotation, Category, Dataset, GivenKeys, Image, Info, InfoBlock, Lacking, License,
+    LicensesBlock, lenient_info, lenient_licenses,
 };
 
 /// A dataset file with each image record read as `I`: [`Dataset`] when `I`
 /// is [`Image`], and what [`data::Dataset`](crate::data::Dataset) loads with
-/// an `I` that also records which keys a record had. The other fields are
-/// [`Dataset`]'s, read the same way.
+/// an `I` that also records which keys a record had. The annotations are read
+/// as `A`s. The other fields are [`Dataset`]'s, read the same way.
 #[derive(Deserialize)]
-#[serde(rename = "Dataset", bound(deserialize = "I: Deserialize<'de>"))]
-pub(crate) struct DatasetOf<I> {
+#[serde(
+    rename = "Dataset",
+    bound(deserialize = "I: Deserialize<'de>, A: Deserialize<'de>")
+)]
+pub(crate) struct DatasetOf<I, A = Annotation> {
     #[serde(default, deserialize_with = "lenient_info")]
     pub(crate) info: Option<Info>,
     #[serde(default = "Vec::new")]
     pub(crate) images: Vec<I>,
-    #[serde(default)]
-    pub(crate) annotations: Vec<Annotation>,
+    #[serde(default = "Vec::new")]
+    pub(crate) annotations: Vec<A>,
     #[serde(default)]
     pub(crate) categories: Vec<Category>,
     #[serde(default, deserialize_with = "lenient_licenses")]
     pub(crate) licenses: Vec<License>,
+    /// The `videos` value, when `I` is a record that a video dataset's images
+    /// are read as. [`Dataset`] has no such list.
+    #[serde(default)]
+    pub(crate) videos: Option<serde_json::Value>,
 }
 
 impl From<DatasetOf<Image>> for Dataset {
@@ -104,10 +111,93 @@ pub(crate) fn read_dataset(path: &Path) -> crate::error::Result<(Dataset, NonFin
 }
 
 /// [`read_dataset`] with each image record read as `I`.
-pub(crate) fn read_dataset_of<I: Record + Send>(
+fn read_dataset_of<I: Record + Send>(
     path: &Path,
 ) -> crate::error::Result<(DatasetOf<I>, NonFinite)> {
-    read(path, stream_dataset_of::<I>, dataset_of_whole::<I>)
+    read(
+        path,
+        stream_dataset_of::<I, Annotation>,
+        dataset_of_whole::<I, Annotation>,
+    )
+}
+
+/// [`read_dataset_of`] for a file whose annotations can all come without a
+/// field ([`Lacking`]): which, beside the records.
+pub(crate) fn read_dataset_lacking<I: Record + Send>(
+    path: &Path,
+) -> crate::error::Result<(DatasetOf<I>, Lacking, NonFinite)> {
+    let error = match read_dataset_of::<I>(path) {
+        Ok((read, non_finite)) => return Ok((read, Lacking::default(), non_finite)),
+        Err(e) => e,
+    };
+    if !is_missing_key(&error) {
+        return Err(error);
+    }
+    // The file is one to read again: nearly none is.
+    let again = read(
+        path,
+        stream_dataset_of::<I, KeyedRow>,
+        dataset_of_whole::<I, KeyedRow>,
+    );
+    let Ok((read, non_finite)) = again else {
+        return Err(error);
+    };
+    let Some((annotations, lacking)) = KeyedRow::split(read.annotations) else {
+        return Err(error);
+    };
+    let read = DatasetOf {
+        info: read.info,
+        images: read.images,
+        annotations,
+        categories: read.categories,
+        licenses: read.licenses,
+        videos: read.videos,
+    };
+    Ok((read, lacking, non_finite))
+}
+
+/// Whether `error` says that a record lacks one of the keys all records of a
+/// file can lack.
+fn is_missing_key(error: &Error) -> bool {
+    let Error::Json(error) = error else {
+        return false;
+    };
+    let message = error.to_string();
+    ["image_id", "category_id"]
+        .iter()
+        .any(|key| message.starts_with(&format!("missing field `{key}`")))
+}
+
+/// An [`Annotation`] that need not have an `image_id` or a `category_id`, and
+/// which keys it has.
+struct KeyedRow {
+    record: Annotation,
+    given: GivenKeys,
+}
+
+impl<'de> Deserialize<'de> for KeyedRow {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let mut row = serde_json::Map::deserialize(deserializer)?;
+        let given = GivenKeys::of(|key| row.contains_key(key));
+        for key in ["image_id", "category_id"] {
+            row.entry(key).or_insert_with(|| 0.into());
+        }
+        let record = Annotation::deserialize(serde_json::Value::Object(row))
+            .map_err(serde::de::Error::custom)?;
+        Ok(KeyedRow { record, given })
+    }
+}
+
+impl Record for KeyedRow {}
+
+impl KeyedRow {
+    /// The records of `rows`, and what they all came without. `None` when one
+    /// lacks a key it needs.
+    fn split(rows: Vec<Self>) -> Option<(Vec<Annotation>, Lacking)> {
+        let given: Vec<GivenKeys> = rows.iter().map(|row| row.given).collect();
+        let lacking = Lacking::of(&given).ok()?;
+        Some((rows.into_iter().map(|row| row.record).collect(), lacking))
+    }
 }
 
 /// Read and parse a results file: a bare array of annotations, or a dataset
@@ -255,6 +345,32 @@ pub(crate) fn read_results_rows(path: &Path) -> crate::error::Result<(BoxResults
     read(path, stream_results_rows, |bytes| {
         results_whole(bytes).map(BoxResults::Records)
     })
+}
+
+/// [`read_results_rows`] for a file whose records can all come without a
+/// field ([`Lacking`]): which, beside the records.
+pub(crate) fn read_results_lacking(
+    path: &Path,
+) -> crate::error::Result<(BoxResults, Lacking, NonFinite)> {
+    let error = match read_results_rows(path) {
+        Ok((read, non_finite)) => return Ok((read, Lacking::default(), non_finite)),
+        Err(e) => e,
+    };
+    if !is_missing_key(&error) {
+        return Err(error);
+    }
+    let again = read(
+        path,
+        stream_results_of::<KeyedRow>,
+        results_whole::<KeyedRow>,
+    );
+    let split = again.map(|(rows, non_finite)| (KeyedRow::split(rows), non_finite));
+    match split {
+        Ok((Some((records, lacking)), non_finite)) => {
+            Ok((BoxResults::Records(records), lacking, non_finite))
+        }
+        _ => Err(error),
+    }
 }
 
 fn stream_results_rows(src: &mut Source) -> io::Result<Option<BoxResults>> {
@@ -481,9 +597,14 @@ fn read_block(
 
 /// The annotations of a results file, whichever of its two shapes it takes.
 fn stream_results(src: &mut Source) -> io::Result<Option<Vec<Annotation>>> {
+    stream_results_of::<Annotation>(src)
+}
+
+/// [`stream_results`] with each record read as `A`.
+fn stream_results_of<A: Record + Send>(src: &mut Source) -> io::Result<Option<Vec<A>>> {
     let pos = src.skip_ws(0)?;
     if src.byte(pos)? != Some(b'[') {
-        return Ok(stream_dataset(src)?.map(|dataset| dataset.annotations));
+        return Ok(stream_dataset_of::<Image, A>(src)?.map(|dataset| dataset.annotations));
     }
     let Some((anns, end)) = stream_array(src, pos, true)? else {
         return Ok(None);
@@ -495,13 +616,12 @@ fn stream_results(src: &mut Source) -> io::Result<Option<Vec<Annotation>>> {
 /// The hand walk over a dataset object, or `None` for a shape it does not
 /// expect, which the serde derive then judges. Keys outside the schema are
 /// ignored, a missing `annotations` reads as none, and a repeated key keeps
-/// its last value, as Python's `json` does.
-fn stream_dataset(src: &mut Source) -> io::Result<Option<Dataset>> {
-    Ok(stream_dataset_of::<Image>(src)?.map(Dataset::from))
-}
-
-/// [`stream_dataset`] with each image record read as `I`.
-fn stream_dataset_of<I: Record + Send>(src: &mut Source) -> io::Result<Option<DatasetOf<I>>> {
+/// its last value, as Python's `json` does. Each image record is read as `I`
+/// and each annotation as `A`.
+fn stream_dataset_of<I: Record + Send, A: Record + Send>(
+    src: &mut Source,
+) -> io::Result<Option<DatasetOf<I, A>>> {
+    let mut videos = None;
     let (mut info, mut licenses) = (InfoBlock::default(), LicensesBlock::default());
     let (mut images, mut annotations, mut categories) = (Vec::new(), Vec::new(), Vec::new());
     let mut pos = src.skip_ws(0)?;
@@ -525,6 +645,7 @@ fn stream_dataset_of<I: Record + Send>(src: &mut Source) -> io::Result<Option<Da
                 "images" => take_array(src, pos, &mut images, false)?,
                 "categories" => take_array(src, pos, &mut categories, false)?,
                 "annotations" => take_array(src, pos, &mut annotations, true)?,
+                "videos" if I::VIDEOS => take(src, pos, &mut videos)?,
                 _ => src.value::<IgnoredAny>(pos)?.map(|(_, next)| next),
             };
             let Some(next) = next else {
@@ -545,6 +666,7 @@ fn stream_dataset_of<I: Record + Send>(src: &mut Source) -> io::Result<Option<Da
         annotations,
         categories,
         licenses: licenses.0,
+        videos,
     }))
 }
 
@@ -682,13 +804,11 @@ fn append<T>(out: &mut Vec<T>, runs: Vec<Vec<T>>, beyond: u64, consumed: usize) 
     }
 }
 
-/// The serial parse of a whole dataset file.
-fn dataset_whole(bytes: &[u8]) -> serde_json::Result<Dataset> {
-    dataset_of_whole::<Image>(bytes).map(Dataset::from)
-}
-
-/// [`dataset_whole`] with each image record read as `I`.
-fn dataset_of_whole<I: DeserializeOwned>(bytes: &[u8]) -> serde_json::Result<DatasetOf<I>> {
+/// The serial parse of a whole dataset file, with each image record read as
+/// `I` and each annotation as `A`.
+fn dataset_of_whole<I: DeserializeOwned, A: DeserializeOwned>(
+    bytes: &[u8],
+) -> serde_json::Result<DatasetOf<I, A>> {
     // The derive also reads a struct from an array, field by field, and
     // `info`, the first field, takes any value: `[1]` would be a dataset.
     if bytes.iter().find(|b| !b.is_ascii_whitespace()) == Some(&b'[') {
@@ -696,19 +816,19 @@ fn dataset_of_whole<I: DeserializeOwned>(bytes: &[u8]) -> serde_json::Result<Dat
             "expected a dataset object, found an array",
         ));
     }
-    let mut dataset: DatasetOf<I> = serde_json::from_slice(bytes)?;
+    let mut dataset: DatasetOf<I, A> = serde_json::from_slice(bytes)?;
     dataset.annotations.shrink_to_fit();
     Ok(dataset)
 }
 
 /// The serial parse of a whole results file, whichever of its two shapes it takes.
-fn results_whole(bytes: &[u8]) -> serde_json::Result<Vec<Annotation>> {
+fn results_whole<A: DeserializeOwned>(bytes: &[u8]) -> serde_json::Result<Vec<A>> {
     if bytes.get(skip_ws(bytes, 0)) == Some(&b'[') {
-        let mut anns: Vec<Annotation> = serde_json::from_slice(bytes)?;
+        let mut anns: Vec<A> = serde_json::from_slice(bytes)?;
         anns.shrink_to_fit();
         Ok(anns)
     } else {
-        dataset_whole(bytes).map(|dataset| dataset.annotations)
+        dataset_of_whole::<Image, A>(bytes).map(|dataset| dataset.annotations)
     }
 }
 
@@ -880,6 +1000,10 @@ fn last_non_ws(bytes: &[u8], pos: usize) -> Option<usize> {
 
 /// A record of one of a COCO file's arrays.
 pub(crate) trait Record: DeserializeOwned {
+    /// Whether a dataset whose images are read as this has a `videos` list. A
+    /// file read without one keeps the list out of the way, whatever it holds.
+    const VIDEOS: bool = false;
+
     /// The record whose `{` is at `pos`, and the offset just past it, when a
     /// direct scanner reads this one. `None` leaves it to serde, which is the
     /// definition of what any record means.
@@ -1144,6 +1268,14 @@ mod sanitize_tests {
 mod tests {
     use super::*;
 
+    fn stream_dataset(src: &mut Source) -> io::Result<Option<Dataset>> {
+        Ok(stream_dataset_of::<Image, Annotation>(src)?.map(Dataset::from))
+    }
+
+    fn dataset_whole(bytes: &[u8]) -> serde_json::Result<Dataset> {
+        dataset_of_whole::<Image, Annotation>(bytes).map(Dataset::from)
+    }
+
     /// A box file with a record that is not a row is read once: the odd
     /// record is carried whole, and the rows give the records the full
     /// reader reads. 3000 records, so the parallel stream cuts the file.
@@ -1393,7 +1525,7 @@ mod tests {
             from_object.as_deref().map(json).expect("object form")
         );
         assert_eq!(
-            json(&results_whole(object.as_bytes()).expect("serial object form")),
+            json(&results_whole::<Annotation>(object.as_bytes()).expect("serial object form")),
             json(&serial(&array))
         );
     }
@@ -1428,7 +1560,7 @@ mod tests {
         );
         let truncated = &array((0..5).map(|i| record(i, "")), ",")[..80];
         assert!(parse_span::<Annotation>(truncated, 2, None).is_none());
-        let err = results_whole(truncated).expect_err("truncated input fails");
+        let err = results_whole::<Annotation>(truncated).expect_err("truncated input fails");
         assert!(err.to_string().contains("line"), "{err}");
         for block in BLOCKS {
             assert!(
