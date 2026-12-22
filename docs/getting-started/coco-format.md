@@ -62,6 +62,11 @@ dicts) — see [Working with results](../guide/results.md#loading-results).
 | `keypoints`, `skeleton` | — | no | Keypoint names and connectivity, as in the COCO person file. |
 | `frequency` | `"r"`/`"c"`/`"f"` | no | LVIS frequency bucket, drives APr/APc/APf. |
 
+!!! note "Ids that are strings"
+    [`Dataset`](../api/data.md#ids) and `Predictions`, in preview, also read files
+    whose ids are strings, such as `"image_id": "0001eeaf4aed83f9"`. `COCO` takes
+    only numbers.
+
 ## Unknown keys are preserved
 
 Any key not listed above — custom metadata on images, annotations, or categories —

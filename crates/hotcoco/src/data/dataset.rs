@@ -20,19 +20,20 @@ use serde::de::{self, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use super::classes::Classes;
-use super::objects::{Annotations, ObjectFilter};
+use super::objects::{Annotations, ObjectFilter, RecordKeys, WrittenRecord};
 use crate::ann_index::{AnnIndex, IdIndex};
 use crate::coco::{
     AreaRule, COCO, GroundTruthColumns, GroundTruthSource, GtView, OffsetIds, sample_image_ids,
     split_image_ids,
 };
 use crate::error::{Error, Result};
+use crate::id_names::{IdNames, WrittenId, WrittenIds, reading};
 use crate::mask::MaskView;
 use crate::quality::{DatasetStats, HealthReport};
 use crate::table::GroundTruthTable;
 use crate::types::{
-    self, Annotation, Category, Extra, Info, License, deserialize_opt_uint, deserialize_uint,
-    deserialize_uint_vec, placeholder_cat_name,
+    self, Annotation, Category, Extra, Info, License, deserialize_id, deserialize_id_vec,
+    deserialize_opt_uint, deserialize_uint,
 };
 
 /// The keys of an image record whose field has no "absent" value of its own:
@@ -79,6 +80,9 @@ impl ImageKeys {
 /// [`written`](Self::written) names and the optional fields that have a
 /// value; read, by its `Deserialize`, as [`types::Image`] is, noting which
 /// keys the record had.
+///
+/// An id that is text is a number here, and [`Dataset::id_names`] has the text
+/// of it.
 #[derive(Debug, Clone)]
 pub struct Image {
     record: types::Image,
@@ -100,6 +104,63 @@ impl Image {
     /// The image of `record`, read with the keys `given`.
     fn of(record: types::Image, given: ImageKeys) -> Self {
         Image { record, given }
+    }
+
+    /// Writes the image as its record, with its ids as `names` has them.
+    fn write<S: Serializer>(
+        &self,
+        names: &IdNames,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        #[derive(Serialize)]
+        struct Out<'a> {
+            id: WrittenId<'a>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            file_name: Option<&'a str>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            height: Option<u32>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            width: Option<u32>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            license: Option<u64>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            coco_url: Option<&'a str>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            flickr_url: Option<&'a str>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            date_captured: Option<&'a str>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            neg_category_ids: Option<WrittenIds<'a>>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            not_exhaustive_category_ids: Option<WrittenIds<'a>>,
+            #[serde(flatten, skip_serializing_if = "Extra::is_empty")]
+            extra: &'a Extra,
+        }
+        let (record, keys) = (&self.record, self.written());
+        Out {
+            id: names.written(record.id),
+            file_name: keys
+                .has(ImageKeys::FILE_NAME)
+                .then_some(record.file_name.as_str()),
+            height: keys.has(ImageKeys::HEIGHT).then_some(record.height),
+            width: keys.has(ImageKeys::WIDTH).then_some(record.width),
+            license: record.license,
+            coco_url: record.coco_url.as_deref(),
+            flickr_url: record.flickr_url.as_deref(),
+            date_captured: record.date_captured.as_deref(),
+            neg_category_ids: keys.has(ImageKeys::NEG_CATEGORY_IDS).then_some(WrittenIds {
+                names,
+                ids: &record.neg_category_ids,
+            }),
+            not_exhaustive_category_ids: keys
+                .has(ImageKeys::NOT_EXHAUSTIVE_CATEGORY_IDS)
+                .then_some(WrittenIds {
+                    names,
+                    ids: &record.not_exhaustive_category_ids,
+                }),
+            extra: &record.extra,
+        }
+        .serialize(serializer)
     }
 
     /// The image as the record of a COCO file. The record does not say which
@@ -260,7 +321,8 @@ impl<'de> Deserialize<'de> for ImageKey {
 /// [`MapAccess::next_value`].
 struct Uint<T>(T);
 struct OptUint(Option<u64>);
-struct UintVec(Vec<u64>);
+struct Id(u64);
+struct IdVec(Vec<u64>);
 
 impl<'de, T: TryFrom<u64>> Deserialize<'de> for Uint<T> {
     fn deserialize<D: Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
@@ -274,9 +336,15 @@ impl<'de> Deserialize<'de> for OptUint {
     }
 }
 
-impl<'de> Deserialize<'de> for UintVec {
+impl<'de> Deserialize<'de> for Id {
     fn deserialize<D: Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
-        deserialize_uint_vec(d).map(UintVec)
+        deserialize_id(d).map(Id)
+    }
+}
+
+impl<'de> Deserialize<'de> for IdVec {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        deserialize_id_vec(d).map(IdVec)
     }
 }
 
@@ -312,7 +380,7 @@ impl<'de> Deserialize<'de> for Image {
                         seen |= bit;
                     }
                     match key {
-                        ImageKey::Id => record.id = map.next_value::<Uint<u64>>()?.0,
+                        ImageKey::Id => record.id = map.next_value::<Id>()?.0,
                         ImageKey::FileName => record.file_name = map.next_value()?,
                         ImageKey::Height => record.height = map.next_value::<Uint<u32>>()?.0,
                         ImageKey::Width => record.width = map.next_value::<Uint<u32>>()?.0,
@@ -321,10 +389,10 @@ impl<'de> Deserialize<'de> for Image {
                         ImageKey::FlickrUrl => record.flickr_url = map.next_value()?,
                         ImageKey::DateCaptured => record.date_captured = map.next_value()?,
                         ImageKey::NegCategoryIds => {
-                            record.neg_category_ids = map.next_value::<UintVec>()?.0;
+                            record.neg_category_ids = map.next_value::<IdVec>()?.0;
                         }
                         ImageKey::NotExhaustiveCategoryIds => {
-                            record.not_exhaustive_category_ids = map.next_value::<UintVec>()?.0;
+                            record.not_exhaustive_category_ids = map.next_value::<IdVec>()?.0;
                         }
                         ImageKey::Other(key) => extra.push((key, map.next_value()?)),
                     }
@@ -354,51 +422,17 @@ impl<'de> Deserialize<'de> for Image {
 
 impl Serialize for Image {
     fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
-        #[derive(Serialize)]
-        struct Out<'a> {
-            id: u64,
-            #[serde(skip_serializing_if = "Option::is_none")]
-            file_name: Option<&'a str>,
-            #[serde(skip_serializing_if = "Option::is_none")]
-            height: Option<u32>,
-            #[serde(skip_serializing_if = "Option::is_none")]
-            width: Option<u32>,
-            #[serde(skip_serializing_if = "Option::is_none")]
-            license: Option<u64>,
-            #[serde(skip_serializing_if = "Option::is_none")]
-            coco_url: Option<&'a str>,
-            #[serde(skip_serializing_if = "Option::is_none")]
-            flickr_url: Option<&'a str>,
-            #[serde(skip_serializing_if = "Option::is_none")]
-            date_captured: Option<&'a str>,
-            #[serde(skip_serializing_if = "Option::is_none")]
-            neg_category_ids: Option<&'a [u64]>,
-            #[serde(skip_serializing_if = "Option::is_none")]
-            not_exhaustive_category_ids: Option<&'a [u64]>,
-            #[serde(flatten, skip_serializing_if = "Extra::is_empty")]
-            extra: &'a Extra,
-        }
-        let (record, keys) = (&self.record, self.written());
-        Out {
-            id: record.id,
-            file_name: keys
-                .has(ImageKeys::FILE_NAME)
-                .then_some(record.file_name.as_str()),
-            height: keys.has(ImageKeys::HEIGHT).then_some(record.height),
-            width: keys.has(ImageKeys::WIDTH).then_some(record.width),
-            license: record.license,
-            coco_url: record.coco_url.as_deref(),
-            flickr_url: record.flickr_url.as_deref(),
-            date_captured: record.date_captured.as_deref(),
-            neg_category_ids: keys
-                .has(ImageKeys::NEG_CATEGORY_IDS)
-                .then_some(record.neg_category_ids.as_slice()),
-            not_exhaustive_category_ids: keys
-                .has(ImageKeys::NOT_EXHAUSTIVE_CATEGORY_IDS)
-                .then_some(record.not_exhaustive_category_ids.as_slice()),
-            extra: &record.extra,
-        }
-        .serialize(serializer)
+        self.write(&IdNames::default(), serializer)
+    }
+}
+
+/// An [`Image`] as [`Dataset::save`] writes it: its `Serialize`, with its ids
+/// as the dataset has them.
+struct WrittenImage<'a>(&'a Image, &'a IdNames);
+
+impl Serialize for WrittenImage<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        self.0.write(self.1, serializer)
     }
 }
 
@@ -408,13 +442,13 @@ impl Serialize for Image {
 /// [`Category`]'s own `Serialize` writes every key, `null` for one it lacks:
 /// that is what [`COCO`] saves and what a pickled `StreamingEval` carries,
 /// and both are pinned. This is the writer of [`Dataset::save`].
-struct WrittenCategory<'a>(&'a Category);
+struct WrittenCategory<'a>(&'a Category, &'a IdNames);
 
 impl Serialize for WrittenCategory<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
         #[derive(Serialize)]
         struct Out<'a> {
-            id: u64,
+            id: WrittenId<'a>,
             #[serde(skip_serializing_if = "str::is_empty")]
             name: &'a str,
             #[serde(skip_serializing_if = "Option::is_none")]
@@ -432,7 +466,7 @@ impl Serialize for WrittenCategory<'_> {
         }
         let cat = self.0;
         Out {
-            id: cat.id,
+            id: self.1.written(cat.id),
             name: &cat.name,
             supercategory: cat.supercategory.as_deref(),
             skeleton: cat.skeleton.as_deref(),
@@ -572,7 +606,10 @@ fn shared_names_warning(classes: &Classes) -> Option<String> {
         .iter()
         .take(NAMES_SHOWN)
         .map(|(name, ids)| {
-            let mut shown: Vec<String> = ids.iter().take(NAMES_SHOWN).map(u64::to_string).collect();
+            let shown = ids.iter().take(NAMES_SHOWN);
+            let mut shown: Vec<String> = shown
+                .map(|&id| classes.id_names().show(id).to_string())
+                .collect();
             if ids.len() > NAMES_SHOWN {
                 shown.push(format!("and {} more", ids.len() - NAMES_SHOWN));
             }
@@ -606,12 +643,15 @@ fn shared_names_warning(classes: &Classes) -> Option<String> {
 /// ```
 #[derive(Debug, Clone, Default)]
 pub struct Dataset {
+    /// The texts of the ids that are text: of images, of classes, and of
+    /// annotations.
+    names: IdNames,
     info: Option<Info>,
     licenses: Vec<License>,
     images: Vec<Image>,
     classes: Classes,
     /// The ids of the categories the file left unnamed. [`Classes`] names
-    /// them `cat_{id}`; the records get their empty name back.
+    /// them; the records get their empty name back.
     unnamed: Vec<u64>,
     annotations: Annotations,
     index: Index,
@@ -635,6 +675,19 @@ impl PartialEq for Dataset {
     }
 }
 
+/// What [`Dataset::assemble`] makes a dataset of: the fields of one that the
+/// others are not worked out from.
+struct Parts {
+    names: IdNames,
+    info: Option<Info>,
+    licenses: Vec<License>,
+    images: Vec<Image>,
+    classes: Classes,
+    unnamed: Vec<u64>,
+    annotations: Annotations,
+    noted: Noted,
+}
+
 /// What a load noticed that the dataset's parts cannot be asked for again.
 #[derive(Debug, Clone, Default)]
 struct Noted {
@@ -651,8 +704,9 @@ impl Dataset {
     /// [`from_records`](Self::from_records). A `NaN` or `Infinity` token is
     /// read as `null`, with a load warning.
     pub fn load(path: &Path) -> Result<Self> {
-        let (read, non_finite) = crate::json::read_dataset_of::<Image>(path)?;
+        let ((read, non_finite), names) = reading(|| crate::json::read_dataset_of::<Image>(path))?;
         let mut loaded = Self::from_parts(
+            names,
             read.info,
             read.images,
             read.annotations,
@@ -703,6 +757,23 @@ impl Dataset {
     /// Those of [`from_records`](Self::from_records), and
     /// `Error::InvalidInput` when `given` does not have one entry per image.
     pub fn from_keyed_records(dataset: types::Dataset, given: &[ImageKeys]) -> Result<Self> {
+        Self::from_named_records(dataset, given, IdNames::default())
+    }
+
+    /// [`from_keyed_records`](Self::from_keyed_records) of records whose ids
+    /// can be text: `names` has their texts.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`from_keyed_records`](Self::from_keyed_records), and
+    /// `Error::InvalidInput` when some of the image ids, the category ids, or
+    /// the annotation ids are numbers and others text, those the annotations
+    /// name included.
+    pub fn from_named_records(
+        dataset: types::Dataset,
+        given: &[ImageKeys],
+        names: IdNames,
+    ) -> Result<Self> {
         let types::Dataset {
             info,
             images,
@@ -722,7 +793,21 @@ impl Dataset {
             .zip(given)
             .map(|(record, &given)| Image::of(record, given))
             .collect();
-        Self::from_parts(info, images, annotations, categories, licenses, false)
+        Self::from_parts(
+            names,
+            info,
+            images,
+            annotations,
+            categories,
+            licenses,
+            false,
+        )
+    }
+
+    /// The texts of the ids that were written as text: of images, of classes,
+    /// and of annotations.
+    pub fn id_names(&self) -> &IdNames {
+        &self.names
     }
 
     /// The image keys [`from_keyed_records`](Self::from_keyed_records) takes
@@ -732,6 +817,7 @@ impl Dataset {
     }
 
     fn from_parts(
+        names: IdNames,
         info: Option<Info>,
         images: Vec<Image>,
         annotations: Vec<Annotation>,
@@ -750,39 +836,62 @@ impl Dataset {
             .filter(|c| c.name.is_empty())
             .map(|c| c.id)
             .collect();
-        let classes = Classes::from_categories(categories)?;
+        if !names.is_empty() {
+            // An annotation names an image and a class: one named by a number
+            // is on no image, and of no class, that is named by a text.
+            let on = annotations.iter().map(|ann| ann.image_id);
+            let of = annotations.iter().map(|ann| ann.category_id);
+            let listed = images.iter().flat_map(|image| {
+                let (absent, partial) = (image.absent_labels(), image.partial_labels());
+                absent.iter().chain(partial).copied()
+            });
+            names.check_one_kind("the image ids", images.iter().map(Image::id).chain(on))?;
+            let categories = categories.iter().map(|category| category.id);
+            names.check_one_kind("the category ids", categories.chain(of).chain(listed))?;
+        }
+        let classes = Classes::from_named_categories(categories, names.clone())?;
         let sizes: FxHashMap<u64, (u32, u32)> = images
             .iter()
             .map(|image| (image.id(), (image.record.height, image.record.width)))
             .collect();
-        let annotations =
-            Annotations::from_records_read(annotations, |id| sizes.get(&id).copied(), parsed)?;
-        Ok(Self::assemble(
+        let annotations = Annotations::from_records_read(
+            annotations,
+            names.clone(),
+            |id| sizes.get(&id).copied(),
+            parsed,
+        )?;
+        Ok(Self::assemble(Parts {
+            names,
             info,
             licenses,
             images,
             classes,
             unnamed,
             annotations,
-            Noted::default(),
-        ))
+            noted: Noted::default(),
+        }))
     }
 
     /// A dataset of these parts, indexed, with its warnings worked out.
-    fn assemble(
-        info: Option<Info>,
-        licenses: Vec<License>,
-        images: Vec<Image>,
-        classes: Classes,
-        unnamed: Vec<u64>,
-        annotations: Annotations,
-        noted: Noted,
-    ) -> Self {
+    fn assemble(parts: Parts) -> Self {
+        let Parts {
+            names,
+            info,
+            licenses,
+            images,
+            classes,
+            unnamed,
+            annotations,
+            noted,
+        } = parts;
         let index = Index::build(&images, annotations.image_ids().unwrap_or_default());
         let still_unnamed: Vec<u64> = unnamed
             .iter()
             .copied()
             .filter(|&id| is_placeholder(&classes, id))
+            // One with a text for its id is named by it, which is no
+            // placeholder to warn about.
+            .filter(|&id| names.text(id).is_none())
             .collect();
         let mut warnings = index_warnings(annotations.ids().unwrap_or_default(), &still_unnamed);
         warnings.extend(shared_names_warning(&classes));
@@ -790,8 +899,12 @@ impl Dataset {
         // some of them is told about the rest, and about none once none is
         // left.
         warnings.extend(annotations.unreadable_note());
+        for warning in &mut warnings {
+            *warning = names.tell(std::mem::take(warning));
+        }
         warnings.extend(noted.file.iter().cloned());
         Dataset {
+            names,
             info,
             licenses,
             images,
@@ -806,20 +919,41 @@ impl Dataset {
 
     /// This dataset with other images and annotations, and the rest kept.
     fn rebuilt(&self, images: Vec<Image>, classes: Classes, annotations: Annotations) -> Self {
-        Self::assemble(
-            self.info.clone(),
-            self.licenses.clone(),
+        Self::assemble(Parts {
+            names: self.names.clone(),
+            info: self.info.clone(),
+            licenses: self.licenses.clone(),
             images,
             classes,
-            self.unnamed.clone(),
+            unnamed: self.unnamed.clone(),
             annotations,
-            self.noted.clone(),
+            noted: self.noted.clone(),
+        })
+    }
+
+    /// The texts of the ids this dataset holds, and no others: what it is
+    /// pickled with.
+    fn own_names(&self) -> IdNames {
+        let labels = |image: &'_ Image| {
+            let listed = image.absent_labels().iter().chain(image.partial_labels());
+            listed.copied().collect::<Vec<_>>()
+        };
+        let annotations = &self.annotations;
+        let columns = [annotations.image_ids(), annotations.ids()];
+        let columns = columns.into_iter().flatten().flatten();
+        self.names.only(
+            (self.images.iter().flat_map(labels))
+                .chain(self.images.iter().map(Image::id))
+                .chain(self.classes.iter().map(super::Class::id))
+                .chain(columns.chain(annotations.labels()).copied()),
         )
     }
 
     /// The dataset as the records of a COCO file: the inverse of
     /// [`from_records`](Self::from_records). An image record does not say
     /// which keys it was read with; [`given_keys`](Self::given_keys) does.
+    /// A record's ids are numbers: [`id_names`](Self::id_names) has the texts
+    /// of those that are text.
     pub fn to_records(&self) -> types::Dataset {
         let categories = self.category_records();
         types::Dataset {
@@ -829,6 +963,45 @@ impl Dataset {
             categories,
             licenses: self.licenses.clone(),
         }
+    }
+
+    /// [`to_records`](Self::to_records) for a format whose ids are numbers.
+    /// Images, classes, and annotations whose ids are text are numbered from
+    /// 1, each in the dataset's order, and an unnamed class is named by its
+    /// text. Ids that are numbers stay.
+    pub fn to_numbered_records(&self) -> types::Dataset {
+        let mut records = self.to_records();
+        if self.names.is_empty() {
+            return records;
+        }
+        self.name_by_text(&mut records.categories);
+        let number = |numbers: &mut FxHashMap<u64, u64>, id: &mut u64| {
+            if self.names.text(*id).is_some() {
+                let next = numbers.len() as u64 + 1;
+                *id = *numbers.entry(*id).or_insert(next);
+            }
+        };
+        let (mut images, mut labels) = (FxHashMap::default(), FxHashMap::default());
+        for category in &mut records.categories {
+            number(&mut labels, &mut category.id);
+        }
+        for image in &mut records.images {
+            number(&mut images, &mut image.id);
+            let lists = [
+                &mut image.neg_category_ids,
+                &mut image.not_exhaustive_category_ids,
+            ];
+            for label in lists.into_iter().flatten() {
+                number(&mut labels, label);
+            }
+        }
+        let mut annotations = FxHashMap::default();
+        for annotation in &mut records.annotations {
+            number(&mut annotations, &mut annotation.id);
+            number(&mut images, &mut annotation.image_id);
+            number(&mut labels, &mut annotation.category_id);
+        }
+        records
     }
 
     /// The category records of [`to_records`](Self::to_records): a category
@@ -857,12 +1030,23 @@ impl Dataset {
     pub fn save(&self, path: &Path) -> Result<()> {
         self.annotations.check_saves()?;
         let records = self.to_records();
+        let names = &self.names;
         let written = Written {
             info: self.info_record(),
             licenses: self.license_records(),
-            images: &self.images,
-            annotations: &records.annotations,
-            categories: records.categories.iter().map(WrittenCategory).collect(),
+            images: (self.images.iter())
+                .map(|image| WrittenImage(image, names))
+                .collect(),
+            annotations: (records.annotations.iter())
+                .map(|record| WrittenRecord {
+                    record,
+                    keys: RecordKeys::ALL,
+                    names,
+                })
+                .collect(),
+            categories: (records.categories.iter())
+                .map(|category| WrittenCategory(category, names))
+                .collect(),
         };
         crate::report::write_json(&written, path, false)
     }
@@ -1045,12 +1229,14 @@ impl Dataset {
         let same = classes.len() == self.classes.len()
             && self.classes.iter().all(|c| classes.contains(c.id()));
         if !same {
-            return Err(Error::InvalidInput(format!(
+            let mut names = self.names.clone();
+            names.join(classes.id_names())?;
+            return Err(Error::InvalidInput(names.tell(format!(
                 "with_classes: the new class list has labels {:?}, and the dataset's are {:?}; \
                  the labels must be the same",
                 classes.ids(),
                 self.classes.ids()
-            )));
+            ))));
         }
         Ok(self.rebuilt(self.images.clone(), classes, self.annotations.clone()))
     }
@@ -1128,23 +1314,38 @@ impl Dataset {
     /// # Errors
     ///
     /// `Error::InvalidInput` when a dataset's classes are not the first
-    /// one's, when two datasets have an image with the same id, and when an
-    /// offset annotation id overflows.
+    /// one's, when two datasets have an image with the same id, when two
+    /// annotations share an id that is text, which no offset can tell apart,
+    /// when some ids are numbers and others text, and when an offset
+    /// annotation id overflows.
     pub fn merge(datasets: &[&Dataset]) -> Result<Self> {
+        let mut names = IdNames::default();
+        for dataset in datasets {
+            names.join(&dataset.names)?;
+        }
         let records: Vec<types::Dataset> = datasets.iter().map(|d| d.to_records()).collect();
         let mut ann_ids = FxHashSet::default();
+        let shared = (records.iter().flat_map(|d| &d.annotations))
+            .find(|ann| !ann_ids.insert(ann.id))
+            .map(|ann| ann.id);
+        let shared_text = shared.and_then(|id| names.text(id));
         let offset = OffsetIds {
             images: false,
-            annotations: records
-                .iter()
-                .flat_map(|d| &d.annotations)
-                .any(|ann| !ann_ids.insert(ann.id)),
+            annotations: shared.is_some() && shared_text.is_none(),
         };
-        let merged = COCO::merge_with(&records.iter().collect::<Vec<_>>(), offset)?;
+        let merged = COCO::merge_with(&records.iter().collect::<Vec<_>>(), offset)
+            .map_err(|e| names.tell_error(e))?;
         drop(records);
-        Self::refuse_shared_images(datasets)?;
+        Self::refuse_shared_images(datasets).map_err(|e| names.tell_error(e))?;
+        if let Some(text) = shared_text {
+            return Err(Error::InvalidInput(format!(
+                "Cannot merge: two annotations have the id {text:?}. Annotation ids that are \
+                 numbers are offset to tell them apart, and text cannot be: give each \
+                 annotation its own id first"
+            )));
+        }
         let given: Vec<ImageKeys> = datasets.iter().flat_map(|d| d.given_keys()).collect();
-        let mut out = Self::from_keyed_records(merged, &given)?;
+        let mut out = Self::from_named_records(merged, &given, names)?;
         let Some(first) = datasets.first() else {
             return Ok(out);
         };
@@ -1196,7 +1397,13 @@ impl Dataset {
     /// The dataset's health check: what [`COCO::healthcheck`] gives for
     /// [`to_coco`](Self::to_coco).
     pub fn healthcheck(&self) -> HealthReport {
-        self.to_coco().healthcheck()
+        let mut report = self.to_coco().healthcheck();
+        if !self.names.is_empty() {
+            for finding in report.errors.iter_mut().chain(&mut report.warnings) {
+                self.names.sort(&mut finding.affected_ids);
+            }
+        }
+        report
     }
 
     /// The dataset relabeled by `map`, a list of `(from, to)`.
@@ -1224,7 +1431,21 @@ impl Dataset {
     ///
     /// [`Predictions::map_labels`]: super::objects::Predictions::map_labels
     pub fn map_labels(&self, map: &[(u64, Option<u64>)]) -> Result<Self> {
-        let (classes, map) = self.classes.map_labels(map)?;
+        self.map_named_labels(map, &IdNames::default())
+    }
+
+    /// [`map_labels`](Self::map_labels) onto labels that can be text: `names`
+    /// has their texts.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`map_labels`](Self::map_labels), and `Error::InvalidInput`
+    /// when some labels are then numbers and others text.
+    pub fn map_named_labels(&self, map: &[(u64, Option<u64>)], names: &IdNames) -> Result<Self> {
+        let (classes, map) = self.classes.map_labels(map, names)?;
+        // The new texts, and those of the labels they replace.
+        let mut names = names.clone();
+        names.join(&self.names)?;
         let target = |id: u64| map.get(&id).copied().unwrap_or(Some(id));
         // The classes that end at each label.
         let mut sources: FxHashMap<u64, Vec<u64>> = FxHashMap::default();
@@ -1267,31 +1488,47 @@ impl Dataset {
             .copied()
             .filter(|&id| target(id) == Some(id))
             .collect();
-        Ok(Self::assemble(
-            self.info.clone(),
-            self.licenses.clone(),
+        Ok(Self::assemble(Parts {
+            annotations: self.annotations.map_labels(&map, &names)?,
+            names,
+            info: self.info.clone(),
+            licenses: self.licenses.clone(),
             images,
             classes,
             unnamed,
-            self.annotations.map_labels(&map),
-            self.noted.clone(),
-        ))
+            noted: self.noted.clone(),
+        }))
     }
 
     /// The dataset as the indexed [`COCO`] an evaluator reads, built from
     /// [`to_records`](Self::to_records). It carries the load warnings a
     /// [`COCO`] of those records has, and not the two that are this type's
     /// own.
+    ///
+    /// A [`COCO`] knows ids as numbers: one that is text is the number
+    /// [`id_names`](Self::id_names) has the text of.
     pub fn to_coco(&self) -> COCO {
         self.indexed(self.to_records())
     }
 
-    fn indexed(&self, records: types::Dataset) -> COCO {
+    fn indexed(&self, mut records: types::Dataset) -> COCO {
+        self.name_by_text(&mut records.categories);
         let mut coco = COCO::from_dataset(records);
         for warning in &self.noted.file {
             coco.warn(warning.clone());
         }
         coco
+    }
+
+    /// Names each unnamed category of `categories` whose id is text by that
+    /// text, as [`classes`](Self::classes) does. An index would name it by the
+    /// number.
+    fn name_by_text(&self, categories: &mut [Category]) {
+        for category in categories {
+            if let (true, Some(text)) = (category.name.is_empty(), self.names.text(category.id)) {
+                text.clone_into(&mut category.name);
+            }
+        }
     }
 
     /// What an evaluation reads of [`to_coco`](Self::to_coco), and no more:
@@ -1385,6 +1622,7 @@ impl Dataset {
         }
         // As indexing the records names them.
         let mut categories = self.category_records();
+        self.name_by_text(&mut categories);
         crate::coco::name_unnamed(&mut categories);
         let mut view = GtView::new(
             table,
@@ -1465,6 +1703,10 @@ impl Dataset {
 struct Shared(Arc<Dataset>);
 
 impl GroundTruthSource for Shared {
+    fn id_names(&self) -> &IdNames {
+        &self.0.names
+    }
+
     fn classes(&self) -> &Classes {
         &self.0.classes
     }
@@ -1554,8 +1796,8 @@ struct Written<'a> {
     info: Option<serde_json::Value>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     licenses: Vec<serde_json::Value>,
-    images: &'a [Image],
-    annotations: &'a [Annotation],
+    images: Vec<WrittenImage<'a>>,
+    annotations: Vec<WrittenRecord<'a>>,
     categories: Vec<WrittenCategory<'a>>,
 }
 
@@ -1573,13 +1815,16 @@ fn without_nulls<T: Serialize>(block: &T) -> serde_json::Value {
 fn is_placeholder(classes: &Classes, id: u64) -> bool {
     classes
         .get(id)
-        .is_some_and(|class| class.name() == placeholder_cat_name(id))
+        .is_some_and(|class| class.name() == classes.id_names().placeholder(id))
 }
 
 /// What is written for a [`Dataset`]: its records, and what records do not
 /// hold.
 #[derive(Serialize, Deserialize)]
 struct DatasetRepr {
+    /// The texts of the ids that are text: the records hold numbers.
+    #[serde(default, skip_serializing_if = "IdNames::is_empty")]
+    names: IdNames,
     dataset: types::Dataset,
     /// The keys each image record was read with, which the records leave out.
     given: Vec<ImageKeys>,
@@ -1594,6 +1839,7 @@ impl Serialize for Dataset {
             .check_json()
             .map_err(serde::ser::Error::custom)?;
         DatasetRepr {
+            names: self.own_names(),
             dataset: self.to_records(),
             given: self.given_keys(),
             classes: self.classes.clone(),
@@ -1606,7 +1852,7 @@ impl Serialize for Dataset {
 impl<'de> Deserialize<'de> for Dataset {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
         let repr = DatasetRepr::deserialize(deserializer)?;
-        let mut dataset = Dataset::from_keyed_records(repr.dataset, &repr.given)
+        let mut dataset = Dataset::from_named_records(repr.dataset, &repr.given, repr.names)
             .map_err(serde::de::Error::custom)?;
         dataset.noted.file = repr.file_warnings;
         dataset

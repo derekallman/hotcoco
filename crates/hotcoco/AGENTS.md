@@ -81,6 +81,25 @@ second evaluation of the same ground truth builds neither.
 - A geometry column is its own type (`BoxColumn`), not a field of a row, so
   the next family's table can hold the same column.
 
+## Ids that are text
+
+Every id in the crate is a `u64`. One written as text gets a hash of the text with
+the top bit set, the same in every process, and `id_names::IdNames` holds the texts.
+Data whose ids are numbers has an empty one, which costs nothing.
+
+- **The order of those numbers means nothing.** Where an order of ids decides
+  something a caller sees, a tie or a list, sort with `IdNames::sort`, never
+  `sort_unstable`. An analysis that breaks ties inside a `COCOeval` is given a
+  `detection/ranks.rs` copy, whose ids are numbered in the order of the texts.
+- **A message names the text.** The engine formats a `u64` and does not know better;
+  the type that has the names passes the error or warning through `tell` once, on its
+  way out.
+- **A state holds the texts it needs** (`IdNames::only`), beside the ids.
+- **`1` and `"1"` are two ids**, so a type that joins two sets of them calls
+  `check_one_kind`. Without it, rows lose their image and the only sign is a low AP.
+- `tests/test_text_ids.py` holds every form and analysis to the same run under
+  numbers; a new analysis goes in its `analyses`.
+
 ## Architecture conformance is enforced
 
 `crates/hotcoco/tests/integration/architecture.rs` fails the build on: a second IoU formula, a

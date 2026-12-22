@@ -196,6 +196,24 @@ impl Kept {
         ))
     }
 
+    /// The ids of the annotations a saved state holds, for one that holds
+    /// them as their dataset gave them.
+    pub(super) fn saved_annotation_ids(&self) -> Vec<u64> {
+        if self.incomplete || !self.always {
+            return Vec::new();
+        }
+        let given = self.updates.iter().filter(|inputs| !inputs.numbered);
+        given
+            .flat_map(|inputs| {
+                let records = inputs.gt.records();
+                let ids: Vec<u64> = (records.dataset.annotations.iter())
+                    .map(|ann| ann.id)
+                    .collect();
+                ids
+            })
+            .collect()
+    }
+
     /// What a saved state holds, or `None` where the restored evaluator will
     /// have no inputs: a whole-file run's, kept unasked, so that a state is
     /// only as large as asked for, and a number the state cannot hold, which

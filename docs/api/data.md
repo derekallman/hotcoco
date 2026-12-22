@@ -33,12 +33,44 @@ The notation is the same on every type:
   narrows or reshapes one returns a new object. One `Dataset` can feed several
   evaluators.
 
-Labels are integers: the category `id` of a COCO file. Every type pickles.
+A label is the category `id` of a COCO file. Every type pickles.
 [Dataset operations](../guide/datasets.md#the-preview-data-model) has worked
 examples, and [detection](detection.md) has the evaluator that reads these
 types.
 
-In Rust, the same types are in `hotcoco::data`.
+In Rust, the same types are in `hotcoco::data`. An id is a `u64` there, and
+`IdNames` has the text of one that is a string.
+
+### Ids
+
+An image id, a label, and an annotation id are each an `int` or a `str`. You
+get back what you pass:
+
+```python
+pred = Predictions(
+    image_ids=["0001eeaf4aed83f9", "0001eeaf4aed83f9"],
+    labels=["/m/0k4j", "/m/01g317"],
+    xyxy=boxes,
+    scores=scores,
+)
+pred.filter(labels="/m/0k4j").image_ids    # array(['0001eeaf4aed83f9'], dtype=object)
+```
+
+- **`1` and `"1"` are two ids.** A column or a dataset whose image ids are part
+  numbers and part strings raises `ValueError`, and so does an evaluator whose
+  ground truth and predictions differ in kind. The same goes for labels, and
+  for annotation ids. Labels can be numbers where image ids are strings.
+- **A lookup takes the kind the data has.** `gt.filter(labels="person")`, where
+  the labels are numbers, raises `TypeError`. `"person"` is that class's name:
+  `gt.filter(labels=gt.classes.filter(name="person"))`.
+- **A column of strings is an `object` array of `str`**, so `rows.labels == "cat"`
+  works as it does on numbers. A column of numbers is `int64`.
+- **Images are evaluated in the order of their ids**: numbers by value, and
+  strings as Python sorts them. The order ranks equal scores, so AP can move
+  slightly when images are given ids that sort in another order.
+
+A number is a whole number from 0 up; `1.0` is read as `1`. [`COCO`](coco.md),
+like pycocotools, takes only numbers.
 
 ---
 
@@ -109,7 +141,8 @@ format, and they read and write the same data. The differences:
   where `COCO.from_dota` takes `categories`.
 
 A `to_*` method returns a dict of counts: what it wrote, and what the format
-cannot hold, under `skipped_*` keys.
+cannot hold, under `skipped_*` keys. These formats number their classes, so
+labels that are strings are numbered in the order of the class list.
 
 Images and annotations are numbered from 1, because these formats have no ids
 of their own. Read an image's name from `file_name`. An Open Images CSV has no
@@ -145,8 +178,8 @@ gt.filter(lambda a: a.area > 1024)        # 5000 images, no small objects
 |---|---|---|
 | `split(val_frac=0.2, test_frac=None, seed=42)` | `(train, val)` or `(train, val, test)` | Shuffle the images by `seed` and deal them into parts. The same images land in the same part as with [`COCO.split`](coco.md#split). `ValueError` for a fraction outside 0 to 1, two that add up to more than 1, or a negative `seed` |
 | `sample(n=None, frac=None, seed=42)` | `Dataset` | `n` random images, or the fraction `frac`, with their annotations: the images [`COCO.sample`](coco.md#sample) picks. An `n` over the number of images gives every image. `ValueError` for a negative `n` or `seed`, and when both `n` and `frac` are given or neither is |
-| `Dataset.concat(datasets)` | `Dataset` | The images and annotations of every dataset, in order, as one dataset. Images keep their ids, so a prediction still names its image; [`COCO.merge`](coco.md#merge) gives images new ids instead. Every dataset needs the first one's classes, by name and supercategory. One that numbers them differently is relabeled to the first one's labels, so relabel its predictions too, with `map_labels`. Annotation ids are offset when two annotations share one. `ValueError` when the class lists differ, and when two datasets have an image with the same id |
-| `map_labels(mapping)` | `Dataset` | Relabel: `mapping` gives a label its new label, or `None` to drop its annotations and its class. A label it does not list stays. `KeyError` naming every label of `mapping` that is not a class |
+| `Dataset.concat(datasets)` | `Dataset` | The images and annotations of every dataset, in order, as one dataset. Images keep their ids, so a prediction still names its image; [`COCO.merge`](coco.md#merge) gives images new ids instead. Every dataset needs the first one's classes, by name and supercategory. One that numbers them differently is relabeled to the first one's labels, so relabel its predictions too, with `map_labels`. Annotation ids are offset when two annotations share one. `ValueError` when the class lists differ, when two datasets have an image with the same id, and when two annotations share an id that is a string |
+| `map_labels(mapping)` | `Dataset` | Relabel: `mapping` gives a label its new label, or `None` to drop its annotations and its class. A label it does not list stays. Labels can go from numbers to strings, or back, when `mapping` lists them all. `KeyError` naming every label of `mapping` that is not a class |
 
 Each part of a split, and a sample, keeps its images and annotations in file
 order and the whole class list.
@@ -178,12 +211,12 @@ One image of a dataset. Read one by position, `gt[0]`, or by id,
 
 | Attribute | Type | Description |
 |---|---|---|
-| `id` | `int` | The image's id, which annotations and predictions carry in `image_ids` |
+| `id` | `int \| str` | The image's id, which annotations and predictions carry in `image_ids` |
 | `file_name` | `str \| None` | The file name, or `None` when the file gives none |
 | `width`, `height` | `int \| None` | The size in pixels, or `None` when the file gives none |
 | `annotations` | `Annotations` | The objects on this image |
-| `absent_labels` | `list[int]` | LVIS: the classes known to be absent from this image. A file calls them `neg_category_ids` |
-| `partial_labels` | `list[int]` | LVIS: the classes not fully labeled in this image. A file calls them `not_exhaustive_category_ids` |
+| `absent_labels` | `list[int]` or `list[str]` | LVIS: the classes known to be absent from this image. A file calls them `neg_category_ids` |
+| `partial_labels` | `list[int]` or `list[str]` | LVIS: the classes not fully labeled in this image. A file calls them `not_exhaustive_category_ids` |
 | `license`, `coco_url`, `flickr_url`, `date_captured` | `int \| None`, `str \| None` | The COCO fields of those names, or `None` |
 | `extra` | `dict` | The keys of the image record outside the COCO schema, as a new dict |
 
@@ -234,7 +267,7 @@ different lengths raise `ValueError` naming them. A column is stored as given:
 | Attribute | Type | Description |
 |---|---|---|
 | `len(a)` | `int` | The number of objects |
-| `labels` | `int64 (n,)` | The class of each object |
+| `labels` | `int64 (n,)` | The class of each object. Labels that are strings are an `object` array of `str`, as are the next two; see [Ids](#ids) |
 | `image_ids` | `int64 (n,)` or `None` | The image each object is on |
 | `ids` | `int64 (n,)` or `None` | Each object's own id, as a file's annotations have one |
 | `xyxy`, `xywh`, `cxcywh` | `float64 (n, 4)` or `None` | The boxes in the named layout, whichever layout they were given in. A row with no box is NaN |
@@ -381,8 +414,8 @@ One class: `gt.classes[1]`.
 
 | Attribute | Type | Description |
 |---|---|---|
-| `label` | `int` | The integer annotations and predictions carry. A COCO file calls it the category `id` |
-| `name` | `str` | The display name. A class loaded without one is named `cat_{label}` |
+| `label` | `int \| str` | What annotations and predictions carry for the class. A COCO file calls it the category `id` |
+| `name` | `str` | The display name. A class loaded without one is named `cat_{label}`, or by its label when that is a string |
 | `supercategory` | `str \| None` | The COCO supercategory, such as `"animal"` |
 | `frequency` | `str \| None` | The LVIS frequency bucket: `"r"`, `"c"`, or `"f"` |
 | `isthing` | `bool \| None` | Panoptic: `True` for a countable thing, `False` for stuff |

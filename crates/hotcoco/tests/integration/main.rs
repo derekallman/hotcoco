@@ -19,6 +19,7 @@ mod dataset_ops;
 mod detection_columns;
 mod detection_eval;
 mod geometry;
+mod id_names;
 mod lvis;
 mod open_images;
 mod panoptic;

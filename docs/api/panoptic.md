@@ -117,8 +117,8 @@ position. An item is a dict:
 | Key | Value |
 |-----|-------|
 | `segmentation` | An `(H, W)` integer array of segment ids. `0` and `-1` are void: a pixel in no segment |
-| `segments_info` | A list of dicts, one per segment, with `id` and `category_id`, and for ground truth optionally `iscrowd` |
-| `image_id` | Optional, on either side |
+| `segments_info` | A list of dicts, one per segment, with `id` and `category_id`, and for ground truth optionally `iscrowd`. A category id is an `int` or a `str`, as in `classes` |
+| `image_id` | Optional, on either side: an `int` or a `str` |
 
 Any other key is ignored, `area` among them: a segment's area is its pixels in
 the map, which may have been resized since the file was written. A map is a

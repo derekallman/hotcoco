@@ -20,6 +20,7 @@ use std::sync::Arc;
 
 use crate::coco::{COCO, DetectionColumns, DetectionSource, GtSource, NAN_SCORE_WHY};
 use crate::error::{Error, Result};
+use crate::id_names::IdNames;
 use crate::params::IouType;
 use crate::types::Annotation;
 
@@ -104,6 +105,9 @@ pub struct BoxDetections {
 #[derive(Debug, Clone)]
 pub struct Predictions {
     source: Source,
+    /// The texts of the ids that are text, for predictions that came from a
+    /// [`data::Predictions`](crate::data::Predictions).
+    names: IdNames,
     /// What loading noticed and did not refuse, as [`COCO::load_warnings`]
     /// lists it.
     warnings: Vec<String>,
@@ -160,6 +164,7 @@ impl Predictions {
         crate::coco::check_scores(&anns)?;
         Ok(Predictions {
             source: Source::Records(anns),
+            names: IdNames::default(),
             warnings,
         })
     }
@@ -197,6 +202,7 @@ impl Predictions {
         }
         Ok(Predictions {
             source: Source::Boxes(dets),
+            names: IdNames::default(),
             warnings: Vec::new(),
         })
     }
@@ -225,8 +231,22 @@ impl Predictions {
         debug_assert!(dets.scores.iter().all(|s| !s.is_nan()));
         Predictions {
             source: Source::Masked(dets, source),
+            names: IdNames::default(),
             warnings: Vec::new(),
         }
+    }
+
+    /// These predictions, whose ids that are text `names` has the texts of.
+    pub(crate) fn named(self, names: &IdNames) -> Self {
+        Predictions {
+            names: names.clone(),
+            ..self
+        }
+    }
+
+    /// The texts of the ids that are text.
+    pub(crate) fn id_names(&self) -> &IdNames {
+        &self.names
     }
 
     /// How many detections.
@@ -241,6 +261,17 @@ impl Predictions {
     /// Whether there are none.
     pub fn is_empty(&self) -> bool {
         self.len() == 0
+    }
+
+    /// Each detection's image, in order.
+    pub(crate) fn image_ids(&self) -> Box<dyn Iterator<Item = u64> + '_> {
+        match &self.source {
+            Source::Records(anns) => Box::new(anns.iter().map(|a| a.image_id)),
+            Source::Boxes(dets) | Source::Posed(dets, _) => {
+                Box::new(dets.image_ids.iter().copied())
+            }
+            Source::Masked(dets, _) => Box::new(dets.image_ids.iter().copied()),
+        }
     }
 
     /// Each detection's category, in order.

@@ -5,6 +5,8 @@ use std::marker::PhantomData;
 use serde::de::{self, Visitor};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
+use crate::id_names::{IdNames, WrittenId};
+
 /// Top-level COCO dataset structure.
 #[derive(Debug, Default, Deserialize, Serialize)]
 pub struct Dataset {
@@ -166,7 +168,7 @@ pub(crate) fn lenient_licenses<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<Li
 /// Written with every field but the optional ones that are `None`.
 #[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize)]
 pub struct Image {
-    #[serde(deserialize_with = "deserialize_uint")]
+    #[serde(deserialize_with = "deserialize_id")]
     pub id: u64,
     #[serde(default)]
     pub file_name: String,
@@ -189,10 +191,10 @@ pub struct Image {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub date_captured: Option<String>,
     /// LVIS: categories confirmed absent in this image (unmatched DTs are FP).
-    #[serde(default, deserialize_with = "deserialize_uint_vec")]
+    #[serde(default, deserialize_with = "deserialize_id_vec")]
     pub neg_category_ids: Vec<u64>,
     /// LVIS: categories not exhaustively checked in this image (unmatched DTs are ignored).
-    #[serde(default, deserialize_with = "deserialize_uint_vec")]
+    #[serde(default, deserialize_with = "deserialize_id_vec")]
     pub not_exhaustive_category_ids: Vec<u64>,
     /// Keys not in the COCO schema, preserved verbatim so
     /// load → filter/split/merge → save round-trips user metadata
@@ -383,11 +385,11 @@ impl<'de> Deserialize<'de> for Extra {
 /// left out, and `iscrowd` is `0` or `1`, as a COCO file spells it.
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct Annotation {
-    #[serde(default, deserialize_with = "deserialize_uint")]
+    #[serde(default, deserialize_with = "deserialize_id")]
     pub id: u64,
-    #[serde(deserialize_with = "deserialize_uint")]
+    #[serde(deserialize_with = "deserialize_id")]
     pub image_id: u64,
-    #[serde(deserialize_with = "deserialize_uint")]
+    #[serde(deserialize_with = "deserialize_id")]
     pub category_id: u64,
     #[serde(default)]
     pub bbox: Option<[f64; 4]>,
@@ -428,10 +430,10 @@ pub struct Annotation {
 #[derive(Serialize)]
 struct AnnotationOut<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
-    id: Option<u64>,
+    id: Option<WrittenId<'a>>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    image_id: Option<u64>,
-    category_id: u64,
+    image_id: Option<WrittenId<'a>>,
+    category_id: WrittenId<'a>,
     #[serde(skip_serializing_if = "Option::is_none")]
     bbox: Option<&'a [f64; 4]>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -458,18 +460,20 @@ impl Annotation {
     /// Writes the record with its optional fields that have a value, and
     /// with `id`, `image_id`, and a false `iscrowd` only when asked: the
     /// fields every record holds and the rows it came from may not. An
-    /// `iscrowd` that is true is always written.
+    /// `iscrowd` that is true is always written. An id `names` has a text for
+    /// is written as the text.
     pub(crate) fn serialize_keys<S: Serializer>(
         &self,
         id: bool,
         image_id: bool,
         false_iscrowd: bool,
+        names: &IdNames,
         serializer: S,
     ) -> Result<S::Ok, S::Error> {
         AnnotationOut {
-            id: id.then_some(self.id),
-            image_id: image_id.then_some(self.image_id),
-            category_id: self.category_id,
+            id: id.then(|| names.written(self.id)),
+            image_id: image_id.then(|| names.written(self.image_id)),
+            category_id: names.written(self.category_id),
             bbox: self.bbox.as_ref(),
             area: self.area,
             segmentation: self.segmentation.as_ref(),
@@ -487,7 +491,7 @@ impl Annotation {
 
 impl Serialize for Annotation {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        self.serialize_keys(true, true, true, serializer)
+        self.serialize_keys(true, true, true, &IdNames::default(), serializer)
     }
 }
 
@@ -584,40 +588,81 @@ fn deserialize_opt_flag<'de, D: Deserializer<'de>>(
 /// a file and must not be buffered.
 struct Uint<T>(T);
 
+struct UintVisitor<T>(PhantomData<T>);
+
+impl<T: TryFrom<u64>> Visitor<'_> for UintVisitor<T> {
+    type Value = Uint<T>;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("a non-negative integer")
+    }
+
+    fn visit_u64<E: de::Error>(self, v: u64) -> Result<Uint<T>, E> {
+        T::try_from(v)
+            .map(Uint)
+            .map_err(|_| E::custom(format!("integer {v} is out of range for this field")))
+    }
+
+    fn visit_i64<E: de::Error>(self, v: i64) -> Result<Uint<T>, E> {
+        u64::try_from(v)
+            .map_err(|_| E::custom(format!("expected a non-negative integer, got {v}")))
+            .and_then(|u| self.visit_u64(u))
+    }
+
+    fn visit_f64<E: de::Error>(self, v: f64) -> Result<Uint<T>, E> {
+        match id_from_f64(v) {
+            Some(id) => self.visit_u64(id),
+            None => Err(E::custom(format!(
+                "expected a non-negative integer, got {v}"
+            ))),
+        }
+    }
+}
+
 impl<'de, T: TryFrom<u64>> Deserialize<'de> for Uint<T> {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct UintVisitor<T>(PhantomData<T>);
+        deserializer.deserialize_any(UintVisitor(PhantomData))
+    }
+}
 
-        impl<T: TryFrom<u64>> Visitor<'_> for UintVisitor<T> {
-            type Value = Uint<T>;
+/// An id read from JSON: a number, as [`Uint`] reads one, or a string in a
+/// read that takes text ids ([`crate::id_names::reading`]).
+struct Id(u64);
+
+impl<'de> Deserialize<'de> for Id {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct IdVisitor;
+
+        const NUMBER: UintVisitor<u64> = UintVisitor(PhantomData);
+
+        impl Visitor<'_> for IdVisitor {
+            type Value = Id;
 
             fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-                f.write_str("a non-negative integer")
+                NUMBER.expecting(f)
             }
 
-            fn visit_u64<E: de::Error>(self, v: u64) -> Result<Uint<T>, E> {
-                T::try_from(v)
-                    .map(Uint)
-                    .map_err(|_| E::custom(format!("integer {v} is out of range for this field")))
+            fn visit_u64<E: de::Error>(self, v: u64) -> Result<Id, E> {
+                Ok(Id(v))
             }
 
-            fn visit_i64<E: de::Error>(self, v: i64) -> Result<Uint<T>, E> {
-                u64::try_from(v)
-                    .map_err(|_| E::custom(format!("expected a non-negative integer, got {v}")))
-                    .and_then(|u| self.visit_u64(u))
+            fn visit_i64<E: de::Error>(self, v: i64) -> Result<Id, E> {
+                NUMBER.visit_i64(v).map(|id| Id(id.0))
             }
 
-            fn visit_f64<E: de::Error>(self, v: f64) -> Result<Uint<T>, E> {
-                match id_from_f64(v) {
-                    Some(id) => self.visit_u64(id),
-                    None => Err(E::custom(format!(
-                        "expected a non-negative integer, got {v}"
-                    ))),
+            fn visit_f64<E: de::Error>(self, v: f64) -> Result<Id, E> {
+                NUMBER.visit_f64(v).map(|id| Id(id.0))
+            }
+
+            fn visit_str<E: de::Error>(self, v: &str) -> Result<Id, E> {
+                match crate::id_names::text_id(v) {
+                    Some(id) => id.map(Id).map_err(E::custom),
+                    None => Err(E::invalid_type(de::Unexpected::Str(v), &self)),
                 }
             }
         }
 
-        deserializer.deserialize_any(UintVisitor(PhantomData))
+        deserializer.deserialize_any(IdVisitor)
     }
 }
 
@@ -656,14 +701,16 @@ where
     Uint::deserialize(deserializer).map(|u| u.0)
 }
 
-/// A list of ids, each read by [`deserialize_uint`]'s rule: the LVIS
+pub(crate) fn deserialize_id<'de, D: Deserializer<'de>>(deserializer: D) -> Result<u64, D::Error> {
+    Id::deserialize(deserializer).map(|id| id.0)
+}
+
+/// A list of ids, each read by [`deserialize_id`]'s rule: the LVIS
 /// per-image category lists, which are ids like any other.
-pub(crate) fn deserialize_uint_vec<'de, D, T>(deserializer: D) -> Result<Vec<T>, D::Error>
-where
-    D: Deserializer<'de>,
-    T: TryFrom<u64>,
-{
-    Vec::<Uint<T>>::deserialize(deserializer).map(|v| v.into_iter().map(|u| u.0).collect())
+pub(crate) fn deserialize_id_vec<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Vec<u64>, D::Error> {
+    Vec::<Id>::deserialize(deserializer).map(|v| v.into_iter().map(|id| id.0).collect())
 }
 
 pub(crate) fn deserialize_opt_uint<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
@@ -960,7 +1007,7 @@ impl<'de> Deserialize<'de> for Segmentation {
 /// An object category, such as "person" or "car".
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct Category {
-    #[serde(deserialize_with = "deserialize_uint")]
+    #[serde(deserialize_with = "deserialize_id")]
     pub id: u64,
     /// Display name. A category loaded without one gets the
     /// [`placeholder_cat_name`](crate::COCO::placeholder_cat_name) at index

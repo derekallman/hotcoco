@@ -66,6 +66,10 @@ one malformed value through every path and fails on any disagreement.
   so does `convert::extract_float`, the one reader of a number inside a record — a
   box edge, an area, a score, a keypoint, a polygon point. A
   lookup argument (`getAnnIds(imgIds=[True])`) reads `True` as 1, as pycocotools does.
+- **A string is an id in the native types and nowhere else.** The binding reads one
+  through `ids::IdReader` and gives it back through `ids::id_py`; the engine sees a
+  `u64`, by the rules in `crates/hotcoco/AGENTS.md` (Ids that are text). `COCO` and its
+  shims read ids with `IdReader::numbers`, so a string stays the `ValueError` it was.
 - **I/O keeps its kind.** Wrap an `io::Error` with `Error::io(e, context)`, never in a
   string: a string loses the `ErrorKind` that makes it `FileNotFoundError`.
 - **One numpy reader for numeric arguments.** `convert::numpy_array` is where a label

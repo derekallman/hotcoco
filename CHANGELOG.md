@@ -32,6 +32,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   `update(gt, pred)` per batch, `merge`, and `compute`. An image is a map of segment ids
   and its `segments_info`, so Hugging Face and Detectron2 outputs go in as they are. The
   numbers are the file run's. In Rust, `PanopticEval::update_images`.
+- **Ids can be strings in the native types**: image ids, labels, and annotation ids, in
+  files, columns, dicts, `filter`, `map_labels`, and every result of `DetectionEval` and
+  `PanopticEval`. An id comes back as it was passed; a column of strings is an `object`
+  array. `1` and `"1"` are two ids, and mixing them raises `ValueError`. `COCO` takes
+  numbers only, as before. In Rust, `data::IdNames`.
 
 ### Changed
 
@@ -55,6 +60,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   under a class of that name, which counted in the mean.
 - **`image_diagnostics` names the same missed object every run** when a wrong-class
   detection overlaps two of them equally. It named either.
+- **`healthcheck` lists classes in the order of their ids** in `affected_ids`. The order
+  changed from run to run.
 - **`Dataset.concat` keeps image ids.** It gave the images of every dataset after the
   first new ids, so their predictions scored against the wrong image or none: two
   datasets at AP 1.0 joined into one at 0.42. Two datasets that share an image id are

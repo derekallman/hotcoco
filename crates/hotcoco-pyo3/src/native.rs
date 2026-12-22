@@ -10,18 +10,19 @@ use std::sync::Arc;
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict, PyList, PyMapping};
 
-use hotcoco_core::data::{Annotations, Classes, Dataset, ObjectColumns, Predictions};
+use hotcoco_core::data::{Annotations, Classes, Dataset, IdNames, ObjectColumns, Predictions};
 use hotcoco_core::detection::ImageUpdate;
 use hotcoco_core::{BoxFormat, Category, DetectionEval, Error, EvalMode, IouType};
 
 use crate::convert::{
     as_array, boxes_arg, dict_list, extract_int, f64_vec, flag_vec, keypoints_arg, map_to_dict,
-    py_to_category, record_list, type_name, with_context,
+    py_to_category_with, record_list, type_name, with_context,
 };
 use crate::data::{
     Keywords, PyAnnotations, PyClasses, PyDataset, PyImage, PyMasks, PyPredictions, ids_arg,
-    labels_arg, masks_arg,
+    masks_arg,
 };
+use crate::ids::{IdReader, told};
 use crate::report::PyReport;
 use crate::{analyses, to_pyerr, warn_on_load};
 
@@ -36,8 +37,9 @@ pub(crate) fn classes_arg(obj: &Bound<'_, PyAny>) -> PyResult<Arc<Classes>> {
             type_name(obj)
         ))
     })?;
-    let categories: Vec<Category> = dict_list(&list, "classes", py_to_category)?;
-    let classes = Classes::from_categories(categories).map_err(to_pyerr)?;
+    let ids = IdReader::either();
+    let categories: Vec<Category> = dict_list(&list, "classes", |c| py_to_category_with(c, &ids))?;
+    let classes = Classes::from_named_categories(categories, ids.into_names()).map_err(to_pyerr)?;
     Ok(Arc::new(classes))
 }
 
@@ -56,6 +58,8 @@ struct Item {
     pred_id: Option<u64>,
     /// The `absent_labels` and `partial_labels` of a ground-truth dict.
     lists: Option<(Vec<u64>, Vec<u64>)>,
+    /// The texts of the ids above.
+    names: IdNames,
 }
 
 /// The ground truth of one item, as `gt_item` reads it.
@@ -66,16 +70,18 @@ struct GtItem {
     id: Option<u64>,
     /// A dict's `absent_labels` and `partial_labels`.
     lists: Option<(Vec<u64>, Vec<u64>)>,
+    /// The texts of the ids beside the rows.
+    names: IdNames,
 }
 
 /// The two lists the LVIS protocol reads, from a dict that carries them:
 /// `absent_labels` and `partial_labels`, each a list of labels, empty or
 /// not. `None` when the dict has neither key; a dict with one names the
 /// other.
-fn dict_lists(dict: &Bound<'_, PyDict>) -> PyResult<Option<(Vec<u64>, Vec<u64>)>> {
+fn dict_lists(dict: &Bound<'_, PyDict>, ids: &IdReader) -> PyResult<Option<(Vec<u64>, Vec<u64>)>> {
     let get = |key: &str| -> PyResult<Option<Vec<u64>>> {
         (dict.get_item(key)?.filter(|value| !value.is_none()))
-            .map(|value| labels_arg(&as_array(&value, key)?, key))
+            .map(|value| ids.stored_column(&as_array(&value, key)?, key))
             .transpose()
     };
     match (get("absent_labels")?, get("partial_labels")?) {
@@ -94,8 +100,8 @@ fn dict_lists(dict: &Bound<'_, PyDict>) -> PyResult<Option<(Vec<u64>, Vec<u64>)>
 }
 
 /// The `image_id` of a dict item, as a torchvision target carries it: an
-/// int, or an array or tensor of one element. `None` without the key.
-pub(crate) fn dict_image_id(dict: &Bound<'_, PyDict>) -> PyResult<Option<u64>> {
+/// int, a str, or an array or tensor of one element. `None` without the key.
+pub(crate) fn dict_image_id(dict: &Bound<'_, PyDict>, ids: &IdReader) -> PyResult<Option<u64>> {
     let Some(value) = dict.get_item("image_id")?.filter(|v| !v.is_none()) else {
         return Ok(None);
     };
@@ -112,7 +118,7 @@ pub(crate) fn dict_image_id(dict: &Bound<'_, PyDict>) -> PyResult<Option<u64>> {
         // A 0-d array: its one element.
         array.call_method0("item")?
     };
-    extract_int(&one)
+    ids.read(&one)
         .map(Some)
         .map_err(|e| crate::convert::field_error(py, "image_id", e))
 }
@@ -129,6 +135,7 @@ fn dict_columns(
     geometry: IouType,
     prediction: bool,
 ) -> PyResult<ObjectColumns> {
+    let ids = IdReader::either();
     let raw = |key: &str| -> PyResult<Option<Bound<'_, PyAny>>> {
         Ok(dict.get_item(key)?.filter(|value| !value.is_none()))
     };
@@ -145,7 +152,8 @@ fn dict_columns(
     let labels = get("labels")?.ok_or_else(|| {
         pyo3::exceptions::PyValueError::new_err("missing key 'labels', which every run reads")
     })?;
-    let mut columns = ObjectColumns::new(labels_arg(&labels, "labels")?);
+    let labels = ids.stored_column(&labels, "labels")?;
+    let mut columns = ObjectColumns::new(labels).id_names(ids.into_names());
     if let Some(boxes) = get("boxes")? {
         columns = columns.boxes(boxes_arg(&boxes, "boxes")?, BoxFormat::Xyxy);
     }
@@ -220,29 +228,34 @@ fn swapped(got: &str) -> PyErr {
 /// Item `i` of the ground-truth list: an `Annotations`, an `Image`, or a
 /// dict.
 fn gt_item(obj: &Bound<'_, PyAny>, geometry: IouType) -> PyResult<GtItem> {
-    let item = |rows, image| GtItem {
+    let item = |rows, image, names| GtItem {
         rows,
         image,
         id: None,
         lists: None,
+        names,
     };
     if let Ok(annotations) = obj.cast::<PyAnnotations>() {
-        return Ok(item(Arc::clone(&annotations.get().inner), None));
+        let rows = Arc::clone(&annotations.get().inner);
+        return Ok(item(rows, None, IdNames::new()));
     }
     if let Ok(image) = obj.cast::<PyImage>() {
         let image = image.get();
         let rows = image.dataset.annotations_of(image.at);
         let of = (Arc::clone(&image.dataset), image.at);
-        return Ok(item(Arc::new(rows), Some(of)));
+        let names = image.dataset.id_names().clone();
+        return Ok(item(Arc::new(rows), Some(of), names));
     }
     if let Ok(dict) = obj.cast::<PyDict>() {
         let columns = dict_columns(dict, geometry, false)?;
         let annotations = Annotations::from_columns(columns).map_err(to_pyerr)?;
+        let ids = IdReader::either();
         return Ok(GtItem {
             rows: Arc::new(annotations),
             image: None,
-            id: dict_image_id(dict)?,
-            lists: dict_lists(dict)?,
+            id: dict_image_id(dict, &ids)?,
+            lists: dict_lists(dict, &ids)?,
+            names: ids.into_names(),
         });
     }
     if obj.is_instance_of::<PyPredictions>() {
@@ -255,10 +268,11 @@ fn gt_item(obj: &Bound<'_, PyAny>, geometry: IouType) -> PyResult<GtItem> {
 }
 
 /// Item `i` of the prediction list: a `Predictions` or a dict, and a dict's
-/// `image_id`.
+/// `image_id`, read by `ids`.
 fn pred_item(
     obj: &Bound<'_, PyAny>,
     geometry: IouType,
+    ids: &IdReader,
 ) -> PyResult<(Arc<Predictions>, Option<u64>)> {
     if let Ok(predictions) = obj.cast::<PyPredictions>() {
         return Ok((Arc::clone(&predictions.get().inner), None));
@@ -266,7 +280,7 @@ fn pred_item(
     if let Ok(dict) = obj.cast::<PyDict>() {
         let columns = dict_columns(dict, geometry, true)?;
         let predictions = Predictions::from_columns(columns).map_err(to_pyerr)?;
-        return Ok((Arc::new(predictions), dict_image_id(dict)?));
+        return Ok((Arc::new(predictions), dict_image_id(dict, ids)?));
     }
     if obj.is_instance_of::<PyAnnotations>() || obj.is_instance_of::<PyImage>() {
         return Err(swapped(&format!(
@@ -302,8 +316,11 @@ fn items(
         .map(|(i, (gt, pred))| {
             let gt =
                 gt_item(&gt, geometry).map_err(|e| with_context(py, format_args!("gt[{i}]"), e))?;
-            let (pred, pred_id) = pred_item(&pred, geometry)
+            let ids = IdReader::either();
+            let (pred, pred_id) = pred_item(&pred, geometry, &ids)
                 .map_err(|e| with_context(py, format_args!("pred[{i}]"), e))?;
+            let mut names = gt.names;
+            names.join(&ids.into_names()).map_err(to_pyerr)?;
             Ok(Item {
                 gt: gt.rows,
                 pred,
@@ -311,6 +328,7 @@ fn items(
                 gt_id: gt.id,
                 pred_id,
                 lists: gt.lists,
+                names,
             })
         })
         .collect()
@@ -552,7 +570,7 @@ impl PyDetectionEval {
             let inner = &mut self.inner;
             let warnings = py
                 .detach(|| inner.update_columns(&gt, pred.to_engine_shared()?))
-                .map_err(to_pyerr)?;
+                .map_err(|e| told([self.inner.id_names()], e))?;
             return warn_on_load(py, &warnings);
         }
         let (Some(gt), Some(pred)) = (record_list(gt), record_list(pred)) else {
@@ -570,7 +588,7 @@ impl PyDetectionEval {
             .map(|(dataset, _)| dataset.classes());
         let updates: Vec<ImageUpdate<'_>> = (items.iter())
             .map(|item| {
-                let mut update = ImageUpdate::new(&item.gt, &item.pred);
+                let mut update = ImageUpdate::new(&item.gt, &item.pred).id_names(&item.names);
                 let image =
                     (item.image.as_ref()).and_then(|(dataset, at)| dataset.images().get(*at));
                 if let Some(image) = image {
@@ -591,7 +609,7 @@ impl PyDetectionEval {
         let inner = &mut self.inner;
         let warnings = py
             .detach(|| inner.update_images(&updates, classes))
-            .map_err(to_pyerr)?;
+            .map_err(|e| told([self.inner.id_names()], e))?;
         warn_on_load(py, &warnings)
     }
 
@@ -697,7 +715,7 @@ some out.
 
 Parameters
 ----------
-slices : dict of str to list of int
+slices : dict of str to list of int or str
     The image ids of each slice, by its name. In a loop that gave no ids, an
     image is numbered from 1 in the order it was given.
 
@@ -727,6 +745,7 @@ Example
                 type_name(slices)
             ))
         })?;
+        let image_ids = IdReader::either();
         let slices = (given.items()?.iter())
             .map(|item| {
                 let (name, ids): (Bound<'_, PyAny>, Bound<'_, PyAny>) = item.extract()?;
@@ -736,7 +755,7 @@ Example
                         type_name(&name)
                     ))
                 })?;
-                let ids = ids_arg(&ids, &format!("slice {name:?}"), false)?;
+                let ids = ids_arg(&ids, &format!("slice {name:?}"), false, &image_ids)?;
                 Ok((name, ids))
             })
             .collect::<PyResult<Vec<_>>>()?;
@@ -744,7 +763,9 @@ Example
         let reports = py.detach(|| inner.slice_by(&slices)).map_err(|e| match e {
             // The one thing wrong a slice can hold here: an image that is
             // not known, which is a `KeyError` as an unknown class is.
-            Error::InvalidInput(why) => pyo3::exceptions::PyKeyError::new_err(why),
+            Error::InvalidInput(why) => {
+                pyo3::exceptions::PyKeyError::new_err(image_ids.names().tell(why))
+            }
             other => to_pyerr(other),
         })?;
         let dict = PyDict::new(py);
@@ -800,7 +821,7 @@ not keep what its updates were given."]
         let matrix = py
             .detach(|| inner.confusion_matrix(iou_thr, max_det, min_score))
             .map_err(to_pyerr)?;
-        analyses::confusion(py, matrix)
+        analyses::confusion(py, matrix, inner.id_names())
     }
 
     #[doc = "Where the lost AP goes, by kind of error (TIDE).
@@ -881,7 +902,9 @@ not keep what its updates were given."]
         let found = py
             .detach(|| inner.image_diagnostics(iou_thr, score_thr))
             .map_err(to_pyerr)?;
-        analyses::diagnostics(py, &found, score_thr, |id| inner.category_name(id))
+        analyses::diagnostics(py, &found, score_thr, inner.id_names(), |id| {
+            inner.category_name(id)
+        })
     }
 
     /// What is matched: ``\"box\"``, ``\"mask\"``, ``\"keypoints\"``, or

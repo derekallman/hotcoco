@@ -371,6 +371,10 @@ pred.filter(labels=animals)
 pred.filter(lambda p: p.scores > 0.5).top_k(100)
 ```
 
+Image ids and labels can be strings instead of numbers, such as a file name and
+`"/m/01g317"`, and come back as you passed them; see
+[Ids](../api/data.md#ids).
+
 Filtering on `image_ids` selects images. Every other filter drops objects and
 keeps every image and the whole class list, where `COCO.filter` drops the
 emptied images by default. An image left empty still belongs in an evaluation:

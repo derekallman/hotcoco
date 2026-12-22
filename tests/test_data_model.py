@@ -597,8 +597,8 @@ def test_constructor_errors(cls):
         cls(labels=[1], image_ids=[True])
     with pytest.raises(TypeError, match="labels"):
         cls(labels="cat")
-    with pytest.raises(TypeError, match="labels"):
-        cls(labels=["cat"])
+    with pytest.raises(TypeError, match=r"labels\[0\]"):
+        cls(labels=[b"cat"])
     with pytest.raises(TypeError, match="area"):
         cls(labels=[1], area="big")
     with pytest.raises(ValueError, match=r"keypoints must have shape \(n, K, 3\)"):
@@ -788,7 +788,7 @@ def test_predictions_load_and_from_records_errors(tmp_path):
     with pytest.raises(ValueError, match=r"records\[1\]: field 'bbox'"):
         Predictions.from_records([RECORDS[0], {**RECORDS[1], "bbox": "wide"}])
     with pytest.raises(ValueError, match=r"records\[0\]: field 'image_id'"):
-        Predictions.from_records([{**RECORDS[0], "image_id": "ten"}])
+        Predictions.from_records([{**RECORDS[0], "image_id": 1.5}])
     with pytest.raises(ValueError, match=r"records\[0\]: dict missing 'category_id'"):
         Predictions.from_records([{"image_id": 1}])
     with pytest.raises(ValueError, match="NaN score"):
@@ -1119,7 +1119,7 @@ def test_dataset_load_and_from_dict_errors(tmp_path):
     with pytest.raises(ValueError, match=r"annotations\[1\]: field 'bbox'"):
         Dataset.from_dict({**DATA, "annotations": [DATA["annotations"][0], {**DATA["annotations"][1], "bbox": [1, 2]}]})
     with pytest.raises(ValueError, match=r"images\[0\]: field 'id'"):
-        Dataset.from_dict({**DATA, "images": [{"id": "ten"}]})
+        Dataset.from_dict({**DATA, "images": [{"id": 1.5}]})
     with pytest.raises(ValueError, match="category id 1 appears more than once"):
         Dataset.from_dict({**DATA, "categories": [{"id": 1, "name": "a"}, {"id": 1, "name": "b"}]})
     with pytest.raises(OSError, match="nowhere"):

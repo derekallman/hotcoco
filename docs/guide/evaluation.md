@@ -378,14 +378,15 @@ ev.update([target], [output])
 
 Three things to know about the loop form:
 
-- **Image ids.** A dict's optional `image_id` is used as the image's id, and
-  the result is then the same as one update with the whole dataset, whatever
-  order the loader yields. Without ids, images are numbered as they arrive.
-  Tied scores can then rank differently from a whole-file run, which moves AP
-  slightly.
+- **Image ids.** A dict's optional `image_id`, a number or a string such as a
+  file name, is used as the image's id. The result is then the same as one
+  update with the whole dataset, whatever order the loader yields. Without ids,
+  images are numbered as they arrive. Tied scores can then rank differently
+  from a whole-file run, which moves AP slightly.
 - **Classes.** `classes=` takes a dataset's `classes` or a list of
   category records. Without it, a loop over dicts has only the labels it has
-  seen, and the report names them `cat_<id>`.
+  seen, and the report names them `cat_<id>`, or by the label when it is a
+  string.
 - **LVIS.** Under `protocol="lvis"` each ground-truth item must carry the
   image's two lists of labels: an `Image` from a `Dataset`, or a dict with
   both `absent_labels` and `partial_labels`.

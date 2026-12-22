@@ -41,6 +41,7 @@ pytestmark = pytest.mark.filterwarnings("ignore::hotcoco.DatasetWarning")
 NAN_TOKEN = "a file's NaN token reads as null, which a list of numbers cannot hold"
 STREAMING_CATS = "StreamingEval is built with its categories, so an unknown one is a KeyError"
 NATIVE_CATS = "DetectionEval takes its categories from the dataset, so an unknown one is a KeyError"
+NATIVE_TEXT_IDS = "the native types take a string as an id: test_a_string_id_in_the_native_types"
 NATIVE_GEOMETRY = "DetectionEval refuses a side with rows and no column for the geometry it reads"
 INF_TOKEN = "a file's Infinity token reads as null, which is a missing score; pycocotools reads it as inf"
 
@@ -255,21 +256,21 @@ def gt_outcomes(tmp_path, field, value, skip=()):
 
 
 ID_CASES = [
-    ("1.5", 1.5, "reject"),
-    ("1.0", 1.0, "accept"),
-    ("-1", -1, "reject"),
-    ("'1'", "1", "reject"),
-    ("None", None, "reject"),
-    ("NaN", math.nan, "reject"),
-    ("2**64", 2**64, "reject"),
-    ("1e30", 1e30, "reject"),
+    ("1.5", 1.5, "reject", {}),
+    ("1.0", 1.0, "accept", {}),
+    ("-1", -1, "reject", {}),
+    ("'1'", "1", "reject", dict.fromkeys(["native dict", "native json", "native list"], NATIVE_TEXT_IDS)),
+    ("None", None, "reject", {}),
+    ("NaN", math.nan, "reject", {}),
+    ("2**64", 2**64, "reject", {}),
+    ("1e30", 1e30, "reject", {}),
 ]
 
 GT_CASES = [
     *[
-        (f"{field}={name}", field, value, expect, {})
+        (f"{field}={name}", field, value, expect, skip)
         for field in ("image_id", "category_id", "id")
-        for name, value, expect in ID_CASES
+        for name, value, expect, skip in ID_CASES
     ],
     # Python's True is the int 1, but a JSON true is not a number, so no path takes it.
     *[(f"{field}=True", field, True, "reject", {}) for field in ("image_id", "category_id", "id")],
@@ -349,9 +350,9 @@ def dt_outcomes(tmp_path, field, value, skip=()):
 
 DT_CASES = [
     *[
-        (f"{field}={name}", field, value, expect, {})
+        (f"{field}={name}", field, value, expect, skip)
         for field in ("image_id", "category_id")
-        for name, value, expect in ID_CASES
+        for name, value, expect, skip in ID_CASES
     ],
     *[(f"{field}=True", field, True, "reject", {}) for field in ("image_id", "category_id")],
     ("image_id missing", "image_id", MISSING, "reject", {}),
@@ -389,6 +390,24 @@ DT_CASES = [
 @pytest.mark.parametrize("field, value, expect, skip", [c[1:] for c in DT_CASES], ids=[c[0] for c in DT_CASES])
 def test_detection_field(tmp_path, field, value, expect, skip):
     assert_agree(dt_outcomes(tmp_path, field, value, skip=skip), expect)
+
+
+@pytest.mark.parametrize(
+    "outcomes, field, raised",
+    [
+        (gt_outcomes, "id", None),
+        (gt_outcomes, "image_id", ValueError),
+        (gt_outcomes, "category_id", ValueError),
+        (dt_outcomes, "image_id", ValueError),
+        (dt_outcomes, "category_id", KeyError),  # A class the ground truth lacks, as 99 is.
+    ],
+)
+def test_a_string_id_in_the_native_types(tmp_path, outcomes, field, raised):
+    """An id like any other, by dict and by file alike: here one that the rest of the
+    data, whose ids are numbers, lacks. ``tests/test_text_ids.py`` has data all of it."""
+    found = outcomes(tmp_path, field, "1")
+    native = {name: found[name] for name in ("native dict", "native list", "native json") if name in found}
+    assert native == dict.fromkeys(native, raised) and len(native) == 2
 
 
 def nan_box_outcomes(iou_type):

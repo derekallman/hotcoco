@@ -8,10 +8,11 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
 
 use super::{
-    ImageCounts, ImageMatches, PanopticDataset, PanopticEval, SegmentInfo, category_index,
-    count_image, labels_from_ids, unique_categories,
+    ImageCounts, PanopticDataset, PanopticEval, SegmentInfo, category_index, count_image,
+    labels_from_ids, unique_categories,
 };
 use crate::error::{Error, Result};
+use crate::id_names::IdNames;
 use crate::image_ids::ImageIds;
 use crate::metrics::semantic::{Label, LabelMap, LabelPairOp};
 use crate::primitives::panoptic::{Overlaps, Side, VOID};
@@ -62,6 +63,8 @@ pub struct ImageUpdate<'a> {
     id: Option<u64>,
     /// The id given for the prediction alone.
     pred_id: Option<u64>,
+    /// The texts of the ids here that are text.
+    names: Option<&'a IdNames>,
 }
 
 impl<'a> ImageUpdate<'a> {
@@ -85,6 +88,7 @@ impl<'a> ImageUpdate<'a> {
             pred_segments,
             id: None,
             pred_id: None,
+            names: None,
         }
     }
 
@@ -101,6 +105,24 @@ impl<'a> ImageUpdate<'a> {
     pub fn pred_image_id(mut self, id: u64) -> Self {
         self.pred_id = Some(id);
         self
+    }
+
+    /// Sets the texts of the item's ids that are text: the image's, and its
+    /// segments' categories. A segment's own id is a pixel value, a number.
+    #[must_use]
+    pub fn id_names(mut self, names: &'a IdNames) -> Self {
+        self.names = Some(names);
+        self
+    }
+
+    /// Adds the texts of the item's ids to `names`.
+    fn join_names(&self, names: &mut IdNames) -> Result<()> {
+        let Some(ours) = self.names else {
+            return Ok(());
+        };
+        let segments = self.gt_segments.iter().chain(self.pred_segments);
+        let ids = self.id.into_iter().chain(self.pred_id);
+        names.join_some(ours, ids.chain(segments.map(|s| s.category_id)))
     }
 
     /// The image id the item carries, if any.
@@ -234,8 +256,12 @@ impl Images {
         self.counts.values()
     }
 
-    pub(super) fn matches(&self) -> Vec<ImageMatches> {
-        self.counts().map(|c| c.matches.clone()).collect()
+    /// [`counts`](Self::counts) in the order of the images' ids, those that
+    /// are text by their texts: the order the IoUs are summed in.
+    pub(super) fn in_order(&self, names: &IdNames) -> Vec<&ImageCounts> {
+        let mut ids: Vec<u64> = self.counts.keys().copied().collect();
+        names.sort(&mut ids);
+        ids.iter().map(|id| &self.counts[id]).collect()
     }
 }
 
@@ -243,6 +269,7 @@ impl Images {
 #[derive(Serialize, Deserialize)]
 struct State {
     categories: Vec<Category>,
+    names: IdNames,
     images: Images,
 }
 
@@ -272,6 +299,19 @@ impl PanopticEval {
         }
     }
 
+    /// Sets the texts of the categories' ids that are text.
+    #[must_use]
+    pub fn with_id_names(mut self, names: IdNames) -> Self {
+        self.names = names;
+        self
+    }
+
+    /// The texts of the ids that were text: of the categories, and of the
+    /// images of the updates.
+    pub fn id_names(&self) -> &IdNames {
+        &self.names
+    }
+
     /// Match a batch of images and keep their counts, not their maps.
     ///
     /// Images need no ids: each is then a new image, numbered in the order
@@ -293,6 +333,15 @@ impl PanopticEval {
     /// [`new`](Self::new), and when this call gives ids and an earlier one
     /// did not, or the reverse. The evaluator is then as it was.
     pub fn update_images(&mut self, images: &[ImageUpdate<'_>]) -> Result<()> {
+        // Added before the update is known to be good: one that is refused
+        // leaves some that no id here uses.
+        for image in images {
+            image.join_names(&mut self.names)?;
+        }
+        (self.update_items(images)).map_err(|e| self.names.tell_error(e))
+    }
+
+    fn update_items(&mut self, images: &[ImageUpdate<'_>]) -> Result<()> {
         let categories = category_index(&self.gt.categories);
         let Some(fed) = &mut self.images else {
             return Err(holds_datasets("takes no update"));
@@ -304,6 +353,9 @@ impl PanopticEval {
             .map(|(at, image)| image.given_id(at))
             .collect::<Result<Vec<_>>>()?;
         let (source, ids) = numbered(fed.source, &given)?;
+        let seen = fed.counts.keys().copied().take(1);
+        let given = given.into_iter().flatten();
+        (self.names).check_one_kind("the image ids, with those so far,", seen.chain(given))?;
 
         let unknown: BTreeSet<u64> = (images.iter())
             .flat_map(|image| image.gt_segments.iter().chain(image.pred_segments))
@@ -354,6 +406,7 @@ impl PanopticEval {
     /// then as it was.
     pub fn merge(&mut self, other: PanopticEval) -> Result<()> {
         let same = category_key(&self.gt.categories) == category_key(&other.gt.categories);
+        self.names.join(&other.names)?;
         let (Some(ours), Some(theirs)) = (&mut self.images, other.images) else {
             return Err(holds_datasets("cannot be merged"));
         };
@@ -365,6 +418,9 @@ impl PanopticEval {
             ));
         }
         let (source, offset) = ours.source.merged(theirs.source)?;
+        let firsts = [&ours.counts, &theirs.counts].map(|c| c.keys().next().copied());
+        let firsts = firsts.into_iter().flatten();
+        (self.names).check_one_kind("the image ids of the two evaluators", firsts)?;
         ours.source = source;
         (ours.counts).extend(theirs.counts.into_iter().map(|(id, mut counts)| {
             counts.matches.image_id += offset;
@@ -388,6 +444,7 @@ impl PanopticEval {
         out.extend_from_slice(&VERSION.to_le_bytes());
         let state = State {
             categories: self.gt.categories.clone(),
+            names: self.names.clone(),
             images,
         };
         serde_json::to_writer(&mut out, &state)?;
@@ -412,7 +469,7 @@ impl PanopticEval {
             )));
         }
         let state: State = serde_json::from_slice(&bytes[8..]).map_err(|e| bad(&e.to_string()))?;
-        let mut ev = PanopticEval::with_categories(state.categories);
+        let mut ev = PanopticEval::with_categories(state.categories).with_id_names(state.names);
         let n = category_index(&ev.gt.categories).len();
         let in_range = |c: &ImageCounts| c.pixels.iter().all(|&(g, p, _)| g < n && p <= n);
         if !state.images.counts().all(in_range) {

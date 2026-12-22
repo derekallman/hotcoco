@@ -8,6 +8,7 @@
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList};
 
+use hotcoco_core::data::IdNames;
 use hotcoco_core::metrics::computed;
 use hotcoco_core::{
     CalibrationResult, ComparisonResult, ConfusionMatrix, DtStatus, ErrorProfile, GtStatus,
@@ -15,14 +16,19 @@ use hotcoco_core::{
 };
 
 use crate::convert::{calibration_bin_to_py, confusion_counts_to_py, map_to_dict, shaped_array};
+use crate::ids::{id_py, ids_py};
 
-pub(crate) fn confusion(py: Python<'_>, matrix: ConfusionMatrix) -> PyResult<Bound<'_, PyDict>> {
+pub(crate) fn confusion<'py>(
+    py: Python<'py>,
+    matrix: ConfusionMatrix,
+    names: &IdNames,
+) -> PyResult<Bound<'py, PyDict>> {
     let k = matrix.num_cats + 1;
     let dict = PyDict::new(py);
     let normalized = shaped_array(py, matrix.normalized(), [k, k])?;
     dict.set_item("matrix", confusion_counts_to_py(py, matrix.matrix, k)?)?;
     dict.set_item("normalized", normalized)?;
-    dict.set_item("cat_ids", matrix.cat_ids)?;
+    dict.set_item("cat_ids", ids_py(names, &matrix.cat_ids))?;
     dict.set_item("cat_names", matrix.cat_names)?;
     dict.set_item("num_cats", matrix.num_cats)?;
     dict.set_item("iou_thr", matrix.iou_thr)?;
@@ -66,22 +72,24 @@ pub(crate) fn diagnostics<'py>(
     py: Python<'py>,
     found: &ImageDiagnostics,
     score_thr: f64,
+    names: &IdNames,
     name: impl Fn(u64) -> String,
 ) -> PyResult<Bound<'py, PyDict>> {
+    let id_of = |id: u64| id_py(names, id);
     let index = &found.annotations;
     let dt_status = (index.dt_status.iter()).map(|(&id, status)| {
         let status = match status {
             DtStatus::Tp => "tp",
             DtStatus::Fp => "fp",
         };
-        (id, status)
+        (id_of(id), status)
     });
     let gt_status = (index.gt_status.iter()).map(|(&id, status)| {
         let status = match status {
             GtStatus::Matched => "matched",
             GtStatus::Fn => "fn",
         };
-        (id, status)
+        (id_of(id), status)
     });
 
     let img_summary = PyDict::new(py);
@@ -99,21 +107,21 @@ pub(crate) fn diagnostics<'py>(
             ErrorProfile::Mixed => "mixed",
         };
         image.set_item("error_profile", profile)?;
-        img_summary.set_item(id, image)?;
+        img_summary.set_item(id_of(id), image)?;
     }
 
     let label_errors = PyList::empty(py);
     for found in &found.label_errors {
         let error = PyDict::new(py);
-        error.set_item("image_id", found.image_id)?;
-        error.set_item("dt_id", found.dt_id)?;
+        error.set_item("image_id", id_of(found.image_id))?;
+        error.set_item("dt_id", id_of(found.dt_id))?;
         error.set_item("dt_score", found.dt_score)?;
         error.set_item("dt_category", name(found.dt_category_id))?;
-        error.set_item("dt_category_id", found.dt_category_id)?;
+        error.set_item("dt_category_id", id_of(found.dt_category_id))?;
         // `None`, all three, for a missing annotation.
-        error.set_item("gt_id", found.gt_id)?;
+        error.set_item("gt_id", found.gt_id.map(id_of))?;
         error.set_item("gt_category", found.gt_category_id.map(&name))?;
-        error.set_item("gt_category_id", found.gt_category_id)?;
+        error.set_item("gt_category_id", found.gt_category_id.map(id_of))?;
         error.set_item("iou", found.iou)?;
         let kind = match found.error_type {
             LabelErrorType::WrongLabel => "wrong_label",
@@ -126,8 +134,11 @@ pub(crate) fn diagnostics<'py>(
     let dict = PyDict::new(py);
     dict.set_item("dt_status", map_to_dict(py, dt_status)?)?;
     dict.set_item("gt_status", map_to_dict(py, gt_status)?)?;
-    dict.set_item("dt_match", map_to_dict(py, &index.dt_match)?)?;
-    dict.set_item("gt_match", map_to_dict(py, &index.gt_match)?)?;
+    let matches = |of: &std::collections::HashMap<u64, u64>| {
+        map_to_dict(py, of.iter().map(|(&id, &other)| (id_of(id), id_of(other))))
+    };
+    dict.set_item("dt_match", matches(&index.dt_match)?)?;
+    dict.set_item("gt_match", matches(&index.gt_match)?)?;
     dict.set_item("img_summary", img_summary)?;
     dict.set_item("label_errors", label_errors)?;
     dict.set_item("iou_thr", found.iou_thr)?;
@@ -148,6 +159,7 @@ pub(crate) fn comparison<'py>(
     py: Python<'py>,
     result: &ComparisonResult,
     missing: Missing,
+    names: &IdNames,
 ) -> PyResult<Bound<'py, PyDict>> {
     let value = |v: f64| match missing {
         Missing::Sentinel => Some(v),
@@ -183,7 +195,7 @@ pub(crate) fn comparison<'py>(
     let per_category = PyList::empty(py);
     for category in &result.per_category {
         let row = PyDict::new(py);
-        row.set_item("cat_id", category.cat_id)?;
+        row.set_item("cat_id", id_py(names, category.cat_id))?;
         row.set_item("cat_name", &category.cat_name)?;
         row.set_item("ap_a", value(category.ap_a))?;
         row.set_item("ap_b", value(category.ap_b))?;

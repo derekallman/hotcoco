@@ -56,6 +56,7 @@ use std::path::Path;
 
 use rayon::prelude::*;
 
+use crate::id_names::IdNames;
 use crate::primitives::sim::ForkSafe;
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
@@ -275,6 +276,8 @@ pub struct PanopticEval {
     /// `Some` for an evaluator given images, before the first one too.
     images: Option<images::Images>,
     result: Option<PanopticResult>,
+    /// The texts of the ids that are text, of an evaluator given images.
+    names: IdNames,
     /// Beside `result` rather than in it: the result is the summary, and
     /// these grow with the dataset.
     eval_imgs: Vec<ImageMatches>,
@@ -356,6 +359,7 @@ impl PanopticEval {
             pred,
             images: None,
             result: None,
+            names: IdNames::default(),
             eval_imgs: Vec::new(),
         }
     }
@@ -389,8 +393,9 @@ impl PanopticEval {
                     "there is nothing to evaluate before the first update".into(),
                 ));
             }
-            self.result = Some(summed(&self.gt.categories, images.counts()));
-            self.eval_imgs = images.matches();
+            let images = images.in_order(&self.names);
+            self.result = Some(summed(&self.gt.categories, images.iter().copied()));
+            self.eval_imgs = images.iter().map(|c| c.matches.clone()).collect();
             return Ok(());
         }
         let pred_by_image: FxHashMap<u64, &PanopticAnnotation> = self

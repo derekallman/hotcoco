@@ -625,6 +625,9 @@ fn family_allowed() -> Vec<&'static str> {
             // How an evaluator given image by image numbers its images: one
             // rule, which names no family's type.
             "crate::image_ids",
+            // The texts of ids that are text, which a loop's items and classes
+            // bring: the data layer again, and no family's type.
+            "crate::id_names",
         ],
     ]
     .concat()

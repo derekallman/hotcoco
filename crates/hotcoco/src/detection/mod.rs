@@ -28,6 +28,7 @@ mod inputs;
 mod iou;
 mod matching;
 mod mode;
+mod ranks;
 mod report;
 mod results;
 pub mod slice;
@@ -59,6 +60,7 @@ use std::sync::Arc;
 use crate::coco::{AreaRule, COCO, GtSource};
 use crate::detection::hierarchy::Hierarchy;
 use crate::error::Error;
+use crate::id_names::IdNames;
 use crate::params::{IouType, Params};
 use crate::primitives::greedy::score_order;
 
@@ -242,6 +244,10 @@ pub struct COCOeval {
     /// Built by [`StreamingEval::finalize`]: the cells came from elsewhere and
     /// the datasets are empty — see [`needs_datasets`](Self::needs_datasets).
     streamed: bool,
+    /// The texts of the image ids that are text, which put the images in
+    /// order: two detections with one score rank by their images. Empty but
+    /// for a [`DetectionEval`]'s.
+    id_names: IdNames,
     /// Evaluation mode (COCO, LVIS, or OpenImages).
     pub eval_mode: EvalMode,
     /// Open Images: category hierarchy for GT/DT expansion.
@@ -360,6 +366,7 @@ impl COCOeval {
             stage: Stage::New,
             unexpanded_dt: None,
             unexpanded_gt: None,
+            id_names: IdNames::default(),
             streamed: false,
             eval_mode,
             hierarchy,

@@ -134,7 +134,7 @@ CPU tensor.
 | `scores` | `pred` | The confidence of each object |
 | `iscrowd`, `area` | `gt` | Optional, as a torchvision target has them |
 | `group_of` | `gt` | Optional: which boxes are Open Images [group-of boxes](../guide/lvis-open-images.md#group-of-annotations) |
-| `image_id` | both | Optional: the image's id, as an int or a one-element array |
+| `image_id` | both | Optional: the image's id, an `int` or a `str`, or a one-element array |
 | `absent_labels`, `partial_labels` | `gt` | The two lists the LVIS protocol reads; see [Image ids](#image-ids-in-the-list-form) |
 
 A dict has no key for oriented boxes: an `"obb"` run takes a `Dataset` and a
@@ -259,7 +259,7 @@ The dict [`COCOeval.calibration`](cocoeval.md#calibration) returns. An
 #### `slice_by`
 
 ```python
-slice_by(slices: dict[str, Iterable[int]]) -> dict[str, Report]
+slice_by(slices: dict[str, Iterable[int | str]]) -> dict[str, Report]
 ```
 
 One [`Report`](report.md) per slice, a named list of image ids: what `compute`

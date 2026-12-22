@@ -26,6 +26,7 @@ use std::ops::Range;
 use serde::{Deserialize, Serialize};
 
 use crate::coco::COCO;
+use crate::id_names::IdNames;
 use crate::params::{AreaRange, IouType, Params};
 use crate::primitives::sim::worth_parallel;
 use crate::types::{Annotation, Category, Dataset, Image};
@@ -282,8 +283,15 @@ impl StreamingEval {
 
     /// The images of `ids` this evaluator evaluates, sorted and without
     /// duplicates: all of them, or those in a non-empty `params.img_ids`.
-    pub(super) fn image_scope(&self, ids: impl IntoIterator<Item = u64>) -> Vec<u64> {
-        let mut ids = super::sorted_unique(ids.into_iter().collect());
+    /// `names` has the texts of the ids that are text, which sort as text.
+    pub(super) fn image_scope(
+        &self,
+        ids: impl IntoIterator<Item = u64>,
+        names: &IdNames,
+    ) -> Vec<u64> {
+        let mut ids: Vec<u64> = ids.into_iter().collect();
+        names.sort(&mut ids);
+        ids.dedup();
         if !self.params.img_ids.is_empty() {
             ids.retain(|id| self.params.img_ids.binary_search(id).is_ok());
         }
@@ -332,7 +340,8 @@ impl StreamingEval {
             return Err(crate::error::Error::UnknownCategoryIds(unknown));
         }
 
-        let ids = self.image_scope(images.iter().map(|img| img.id));
+        let names = IdNames::default();
+        let ids = self.image_scope(images.iter().map(|img| img.id), &names);
         if ids.is_empty() {
             return Ok(());
         }
@@ -371,18 +380,20 @@ impl StreamingEval {
             crate::coco::GtSource::Records(std::sync::Arc::new(gt)),
             super::dets::DtSource::Records(std::sync::Arc::new(dt)),
             ids,
+            &names,
         )
     }
 
     /// Match the images `ids` of `gt` against `dt` and keep their cells:
     /// the part of [`update`](Self::update) after its datasets exist. `ids`
     /// is sorted, without duplicates, and inside the evaluator's scope (see
-    /// [`image_scope`](Self::image_scope)).
+    /// [`image_scope`](Self::image_scope)), by the same `names`.
     pub(super) fn match_batch(
         &mut self,
         gt: crate::coco::GtSource,
         dt: super::dets::DtSource,
         ids: Vec<u64>,
+        names: &IdNames,
     ) -> crate::error::Result<()> {
         // This batch's ids are the run's scope: `evaluate()` keeps a non-empty
         // `img_ids` as given, so it filters its pairs through these few rather
@@ -390,6 +401,7 @@ impl StreamingEval {
         let mut params = self.params.clone();
         params.img_ids.clone_from(&ids);
         let mut ev = COCOeval::with_mode(gt, dt, params, self.eval_mode, self.hierarchy.clone());
+        ev.id_names = names.clone();
         ev.evaluate()?;
         let cells = std::mem::take(&mut ev.cells);
         // The evaluator still holds the batch's IoU matrices, one vector per
@@ -681,6 +693,11 @@ impl StreamingEval {
         )
     }
 
+    /// The images seen so far.
+    pub(super) fn image_ids(&self) -> impl Iterator<Item = u64> + '_ {
+        self.images.keys().copied()
+    }
+
     /// Those of `ids` that are no image seen so far, sorted and without
     /// duplicates.
     pub(super) fn unseen_images(&self, ids: impl IntoIterator<Item = u64>) -> Vec<u64> {
@@ -712,20 +729,46 @@ impl StreamingEval {
         Self::finalized_from(params, eval_mode, categories, &images, cells)
     }
 
-    /// [`finalize`](Self::finalize), leaving this evaluator as it is.
-    pub(super) fn finalized(&self) -> COCOeval {
-        Self::finalized_from(
-            self.params.clone(),
+    /// [`finalize`](Self::finalize), leaving this evaluator as it is, its
+    /// images and categories in the order of their ids, those that are text
+    /// by their texts, which `names` has.
+    pub(super) fn finalized(&self, names: &IdNames) -> COCOeval {
+        let mut params = self.params.clone();
+        names.sort(&mut params.cat_ids);
+        let mut ev = Self::finalized_from(
+            params,
             self.eval_mode,
             self.categories.clone(),
             &self.images,
-            self.live_cells(),
+            self.named_cells(names),
+        );
+        ev.id_names = names.clone();
+        ev
+    }
+
+    /// [`live_cells`](Self::live_cells), with the images whose ids are text
+    /// in the order of their texts.
+    fn named_cells(&self, names: &IdNames) -> Cells {
+        if names.is_empty() {
+            return self.live_cells();
+        }
+        let mut ids: Vec<u64> = self.images.keys().copied().collect();
+        names.sort(&mut ids);
+        let runs = ids.iter().map(|id| &self.images[id]);
+        Cells::gather(
+            &self.params,
+            runs.map(|(batch, range)| (&self.batches[*batch], range.clone())),
         )
     }
 
     /// [`finalized`](Self::finalized), as if the evaluator had
     /// [added](Self::add_categories) `more` categories first.
-    pub(super) fn finalized_with(&self, more: Vec<Category>, refill_cat_ids: bool) -> COCOeval {
+    pub(super) fn finalized_with(
+        &self,
+        more: Vec<Category>,
+        refill_cat_ids: bool,
+        names: &IdNames,
+    ) -> COCOeval {
         let mut named = StreamingEval {
             params: self.params.clone(),
             eval_mode: self.eval_mode,
@@ -735,13 +778,16 @@ impl StreamingEval {
             hierarchy: None,
         };
         named.add_categories(more, refill_cat_ids);
-        Self::finalized_from(
+        names.sort(&mut named.params.cat_ids);
+        let mut ev = Self::finalized_from(
             named.params,
             self.eval_mode,
             named.categories,
             &self.images,
-            self.live_cells(),
-        )
+            self.named_cells(names),
+        );
+        ev.id_names = names.clone();
+        ev
     }
 
     fn finalized_from(

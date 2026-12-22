@@ -22,6 +22,7 @@ use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList, PyMapping};
 
 use hotcoco_core::DetectionColumns;
+use hotcoco_core::data::RecordKeys;
 
 use crate::convert::{annotation_to_py, category_to_py, image_to_py, py_to_dataset};
 use crate::{DatasetWarning, warn};
@@ -316,16 +317,18 @@ pub(crate) fn dataset_records_to_py(
     py: Python<'_>,
     dataset: &hotcoco_core::data::Dataset,
 ) -> PyResult<Py<PyDict>> {
+    let names = dataset.id_names();
     let images = dataset
         .images()
         .iter()
-        .map(|i| crate::convert::image_record_to_py(py, i))
+        .map(|i| crate::convert::image_record_to_py(py, i, names))
         .collect::<PyResult<Vec<_>>>()?;
     let dict = records_dict(
         py,
         &dataset.to_records(),
         images,
-        crate::convert::category_record_to_py,
+        |py, a| crate::convert::record_to_py(py, a, RecordKeys::ALL, names),
+        |py, c| crate::convert::category_record_to_py(py, c, names),
     )?;
     if let Some(info) = dataset.info_record() {
         dict.set_item("info", crate::convert::json_to_py(py, &info)?)?;
@@ -349,7 +352,7 @@ fn dataset_dict(
         .iter()
         .map(|i| image(py, i))
         .collect::<PyResult<Vec<_>>>()?;
-    let dict = records_dict(py, ds, images, category)?;
+    let dict = records_dict(py, ds, images, annotation_to_py, category)?;
     // As pycocotools' dict has them when the file does. Left out when the
     // dataset has none, so a dataset built from records stays three keys.
     if let Some(info) = &ds.info {
@@ -367,6 +370,7 @@ fn records_dict<'py>(
     py: Python<'py>,
     ds: &hotcoco_core::Dataset,
     images: Vec<Py<PyAny>>,
+    annotation: impl Fn(Python<'_>, &hotcoco_core::Annotation) -> PyResult<Py<PyAny>>,
     category: impl Fn(Python<'_>, &hotcoco_core::Category) -> PyResult<Py<PyAny>>,
 ) -> PyResult<Bound<'py, PyDict>> {
     let dict = PyDict::new(py);
@@ -375,7 +379,7 @@ fn records_dict<'py>(
         py,
         ds.annotations
             .iter()
-            .map(|a| annotation_to_py(py, a))
+            .map(|a| annotation(py, a))
             .collect::<PyResult<Vec<_>>>()?,
     )?;
     let categories = PyList::new(

@@ -2103,6 +2103,9 @@ pub(crate) trait GroundTruthSource:
     /// What [`COCO::check_mask_dims`] says of [`to_coco`](Self::to_coco).
     fn check_mask_dims(&self, img_ids: &[u64], cat_ids: Option<&[u64]>)
     -> crate::error::Result<()>;
+    /// The texts of the ids that are text: everything else here has their
+    /// numbers.
+    fn id_names(&self) -> &crate::id_names::IdNames;
     /// The classes, with the hierarchy they sit in, which records of the
     /// categories hold one level of.
     fn classes(&self) -> &crate::data::Classes;
@@ -2187,6 +2190,11 @@ enum Drawn {
 }
 
 impl GroundTruthColumns {
+    /// The texts of the ids that are text.
+    pub(crate) fn id_names(&self) -> &crate::id_names::IdNames {
+        self.source.id_names()
+    }
+
     /// The classes, with the hierarchy they sit in.
     pub(crate) fn classes(&self) -> &crate::data::Classes {
         self.source.classes()

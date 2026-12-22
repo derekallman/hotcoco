@@ -18,8 +18,9 @@ use hotcoco_core::panoptic::{
 
 use crate::convert::{
     LabelArray, as_array, label_array, numeric_array, py_to_dataset, py_to_panoptic_dataset,
-    py_to_segment, record_list, set_segment_matches, type_name, with_context,
+    py_to_segment_with, record_list, set_segment_matches, type_name, with_context,
 };
+use crate::ids::{IdReader, id_py, told};
 use crate::native::{classes_arg, dict_image_id};
 use crate::primitives::segments_with;
 use crate::report::PyReport;
@@ -99,14 +100,14 @@ struct Side<'py> {
 
 /// A `segments_info` entry as a model or a file writes it: the category is
 /// `category_id`, or `label_id` in what Hugging Face models return.
-fn model_segment(dict: &Bound<'_, PyDict>) -> PyResult<SegmentInfo> {
+fn model_segment(dict: &Bound<'_, PyDict>, classes: &IdReader) -> PyResult<SegmentInfo> {
     match dict.get_item("label_id")? {
         Some(label) if !dict.contains("category_id")? => {
             let dict = dict.copy()?;
             dict.set_item("category_id", label)?;
-            py_to_segment(&dict)
+            py_to_segment_with(&dict, classes)
         }
-        _ => py_to_segment(dict),
+        _ => py_to_segment_with(dict, classes),
     }
 }
 
@@ -138,7 +139,8 @@ fn segment_map<'py>(obj: &Bound<'py, PyAny>) -> PyResult<LabelArray<'py>> {
 
 /// One side of one image: a dict with `segmentation` and `segments_info`, or
 /// the pair of them, as Detectron2 returns it, alone or under `panoptic_seg`.
-fn image_side<'py>(obj: &Bound<'py, PyAny>) -> PyResult<Side<'py>> {
+/// `ids` reads the image's id and the segments' categories.
+fn image_side<'py>(obj: &Bound<'py, PyAny>, ids: &IdReader) -> PyResult<Side<'py>> {
     let value = |dict: &Bound<'py, PyDict>, key: &str| {
         dict.get_item(key)?.ok_or_else(|| {
             pyo3::exceptions::PyValueError::new_err(format!(
@@ -151,7 +153,7 @@ fn image_side<'py>(obj: &Bound<'py, PyAny>) -> PyResult<Side<'py>> {
         Some((pair.get_item(0).ok()?, pair.get_item(1).ok()?))
     };
     let (map, segments, id) = if let Ok(dict) = obj.cast::<PyDict>() {
-        let id = dict_image_id(dict)?;
+        let id = dict_image_id(dict, ids)?;
         match dict.get_item("panoptic_seg")?.as_ref().and_then(pair) {
             Some((map, segments)) => (map, segments, id),
             None => (
@@ -176,17 +178,21 @@ fn image_side<'py>(obj: &Bound<'py, PyAny>) -> PyResult<Side<'py>> {
     }
     Ok(Side {
         map: segment_map(&map)?,
-        segments: segments_with(&segments, "segments_info", model_segment)?,
+        segments: segments_with(&segments, "segments_info", |s| model_segment(s, ids))?,
         id,
     })
 }
 
 /// The items of one list given to `update`, named `name`.
-fn image_sides<'py>(list: &Bound<'py, PyList>, name: &str) -> PyResult<Vec<Side<'py>>> {
+fn image_sides<'py>(
+    list: &Bound<'py, PyList>,
+    name: &str,
+    ids: &IdReader,
+) -> PyResult<Vec<Side<'py>>> {
     (list.iter().enumerate())
         .map(|(i, item)| {
             let context = format_args!("{name}[{i}]");
-            image_side(&item).map_err(|e| with_context(list.py(), context, e))
+            image_side(&item, ids).map_err(|e| with_context(list.py(), context, e))
         })
         .collect()
 }
@@ -272,7 +278,9 @@ impl PyPanopticEval {
                 dataset_arg(pred, pred_folder, "pred")?,
             ),
             (None, None, Some(classes)) if gt_folder.is_none() && pred_folder.is_none() => {
-                PanopticEval::with_categories(classes_arg(classes)?.to_categories())
+                let classes = classes_arg(classes)?;
+                PanopticEval::with_categories(classes.to_categories())
+                    .with_id_names(classes.id_names().clone())
             }
             _ => {
                 return Err(pyo3::exceptions::PyTypeError::new_err(
@@ -336,7 +344,12 @@ impl PyPanopticEval {
                 pred.len()
             )));
         }
-        let (gt, pred) = (image_sides(&gt, "gt")?, image_sides(&pred, "pred")?);
+        let ids = IdReader::either();
+        let (gt, pred) = (
+            image_sides(&gt, "gt", &ids)?,
+            image_sides(&pred, "pred", &ids)?,
+        );
+        let names = ids.into_names();
         for (i, (gt, pred)) in gt.iter().zip(&pred).enumerate() {
             let (g, p) = (gt.map.shape(), pred.map.shape());
             if g != p {
@@ -352,7 +365,8 @@ impl PyPanopticEval {
             .collect();
         let updates: Vec<ImageUpdate<'_>> = (gt.iter().zip(&pred).zip(&maps))
             .map(|((gt, pred), (gt_map, pred_map))| {
-                let mut update = ImageUpdate::new(gt_map, &gt.segments, pred_map, &pred.segments);
+                let mut update = ImageUpdate::new(gt_map, &gt.segments, pred_map, &pred.segments)
+                    .id_names(&names);
                 if let Some(id) = gt.id {
                     update = update.image_id(id);
                 }
@@ -364,7 +378,7 @@ impl PyPanopticEval {
             .collect();
         // The maps may be numpy's memory, so they are read under the GIL —
         // see the GIL rule in `mask.rs`.
-        self.inner.update_images(&updates).map_err(to_pyerr)
+        (self.inner.update_images(&updates)).map_err(|e| told([self.inner.id_names()], e))
     }
 
     /// Fold ``other``'s images into this evaluator, as if they had been given
@@ -478,7 +492,7 @@ than indexing the attribute in a loop."]
         let records = PyList::empty(py);
         for rec in self.inner.eval_imgs() {
             let d = PyDict::new(py);
-            d.set_item("image_id", rec.image_id)?;
+            d.set_item("image_id", id_py(self.inner.id_names(), rec.image_id))?;
             set_segment_matches(&d, &rec.matches)?;
             records.append(d)?;
         }
@@ -506,8 +520,11 @@ before ``evaluate()``."]
         // JSON object keys are strings; panopticapi keys `per_class` by the
         // integer category id, and so does this.
         let per_class = PyDict::new(py);
-        for (id, scores) in &results.per_class {
-            per_class.set_item(id, serde_to_py(py, scores)?)?;
+        let names = self.inner.id_names();
+        let mut ids: Vec<u64> = results.per_class.keys().copied().collect();
+        names.sort(&mut ids);
+        for id in ids {
+            per_class.set_item(id_py(names, id), serde_to_py(py, &results.per_class[&id])?)?;
         }
         dict.set_item("per_class", per_class)?;
         Ok(dict.clone().into_any().unbind())

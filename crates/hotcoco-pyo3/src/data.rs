@@ -20,17 +20,18 @@ use pyo3::sync::PyOnceLock;
 use pyo3::types::{PyBytes, PyDict, PyList, PySlice, PyString, PyTuple};
 
 use hotcoco_core::data::{
-    Annotations, Class, ClassFilter, Classes, Column, Dataset, Masks, ObjectColumns, ObjectFilter,
-    Predictions, RecordKeys,
+    Annotations, Class, ClassFilter, Classes, Column, Dataset, IdNames, Masks, ObjectColumns,
+    ObjectFilter, Predictions, RecordKeys,
 };
 use hotcoco_core::{Annotation, BoxFormat, Error, GroundTruthColumns};
 
 use crate::convert::{
     NameList, RleDict, as_array, bool_vec, boxes_arg, count_arg, dataset_stats_to_py, dict_list,
     extra_to_py, extract_int, f64_vec, field_error, flag_vec, is_bool, keypoints_arg, mask_stack,
-    py_to_keyed_dataset, py_to_record, py_to_segmentation, record_list, record_to_py, shaped_array,
-    type_name, u64_vec, with_context,
+    py_to_keyed_dataset, py_to_record_with, py_to_segmentation, record_list, record_to_py,
+    shaped_array, type_name, with_context,
 };
+use crate::ids::{IdReader, PyId, id_column, id_py, ids_py, int_column, told};
 use crate::{formats, serde_to_py, to_pyerr, warn_on_load};
 
 // ---------------------------------------------------------------------------
@@ -167,46 +168,22 @@ fn rows_of(key: &Bound<'_, PyAny>, len: usize) -> PyResult<Rows> {
     )))
 }
 
-/// An integer column as an `int64` array. A value past `i64::MAX` is a
-/// `ValueError` naming the column.
-fn int_column(py: Python<'_>, values: &[u64], name: &str) -> PyResult<Py<PyAny>> {
-    let out = values
-        .iter()
-        .map(|&v| {
-            i64::try_from(v).map_err(|_| {
-                pyo3::exceptions::PyValueError::new_err(format!(
-                    "{name} holds {v}, which does not fit an int64 array"
-                ))
-            })
-        })
-        .collect::<PyResult<Vec<i64>>>()?;
-    Ok(PyArray1::from_vec(py, out).into_any().unbind())
-}
-
-/// An integer column as given, once every value fits the `int64` array the
-/// column is read back as: a `ValueError` naming the column otherwise, so
-/// that anything built can be read.
-fn int64_column(values: Vec<u64>, name: &str) -> PyResult<Vec<u64>> {
-    match values.iter().find(|&&v| i64::try_from(v).is_err()) {
-        Some(v) => Err(pyo3::exceptions::PyValueError::new_err(format!(
-            "{name} holds {v}, which does not fit an int64 array"
-        ))),
-        None => Ok(values),
-    }
-}
-
-/// The labels of a `labels=` column, each one an `int64` array can hold.
-pub(crate) fn labels_arg(obj: &Bound<'_, PyAny>, name: &str) -> PyResult<Vec<u64>> {
-    int64_column(u64_vec(obj, name)?, name)
-}
-
 /// The ids a `filter` keyword or a slice names: one id, or a list, an array, or any
 /// other iterable of them, such as a set or a generator. With `classes`, a
-/// `Classes` is taken too and means its labels.
-pub(crate) fn ids_arg(obj: &Bound<'_, PyAny>, name: &str, classes: bool) -> PyResult<Vec<u64>> {
+/// `Classes` is taken too and means its labels. `ids` reads each.
+pub(crate) fn ids_arg(
+    obj: &Bound<'_, PyAny>,
+    name: &str,
+    classes: bool,
+    ids: &IdReader,
+) -> PyResult<Vec<u64>> {
+    let named = |e: PyErr| with_context(obj.py(), name, e);
     if let Ok(given) = obj.cast::<PyClasses>() {
         if classes {
-            return Ok(given.get().inner.ids());
+            let given = &given.get().inner;
+            let labels = given.ids();
+            ids.check(given.id_names(), &labels).map_err(named)?;
+            return Ok(labels);
         }
         // A `Classes` iterates its labels, so it would read as a list of ids.
         return Err(pyo3::exceptions::PyTypeError::new_err(format!(
@@ -215,7 +192,7 @@ pub(crate) fn ids_arg(obj: &Bound<'_, PyAny>, name: &str, classes: bool) -> PyRe
     }
     let scalar = match obj.cast::<PyUntypedArray>() {
         Ok(array) => array.ndim() == 0,
-        Err(_) => !obj.is_instance_of::<PyString>() && obj.len().is_err(),
+        Err(_) => obj.is_instance_of::<PyString>() || obj.len().is_err(),
     };
     // A set, a generator, a range, a dict view: read as the list of what it
     // yields. A str, bytes, or dict iterates too, and is no list of ids.
@@ -230,32 +207,43 @@ pub(crate) fn ids_arg(obj: &Bound<'_, PyAny>, name: &str, classes: bool) -> PyRe
         && let Ok(items) = obj.try_iter()
     {
         let items = PyList::new(obj.py(), items.collect::<PyResult<Vec<_>>>()?)?;
-        return u64_vec(items.as_any(), name);
+        return ids.column(items.as_any(), name);
     }
     if scalar {
-        let id = extract_int(obj).map_err(|e| with_context(obj.py(), name, e))?;
-        Ok(vec![id])
+        Ok(vec![ids.read(obj).map_err(named)?])
     } else {
-        u64_vec(obj, name)
+        ids.column(obj, name)
     }
 }
 
+/// A label and its new label, or `None` to drop it, as core's `map_labels`
+/// reads them.
+type LabelMapping = Vec<(u64, Option<u64>)>;
+
 /// The argument of a `map_labels`: a dict of a label to its new label, or to
-/// `None`.
-fn label_map(mapping: &Bound<'_, PyDict>) -> PyResult<Vec<(u64, Option<u64>)>> {
+/// `None`. `labels` are those of the data, whose kind the dict's keys have;
+/// `names` has their texts. The new labels may be of either kind.
+fn label_map(
+    mapping: &Bound<'_, PyDict>,
+    names: &IdNames,
+    labels: Option<u64>,
+) -> PyResult<(LabelMapping, IdNames)> {
     let py = mapping.py();
     let named = |e: PyErr| with_context(py, "map_labels()", e);
-    let mut map: Vec<(u64, Option<u64>)> = Vec::with_capacity(mapping.len());
+    let (old, new) = (IdReader::like(names, labels), IdReader::either());
+    let mut map = LabelMapping::with_capacity(mapping.len());
     for (from, to) in mapping {
-        let from = extract_int(&from).map_err(named)?;
+        let from = old.read(&from).map_err(named)?;
         let to = if to.is_none() {
             None
         } else {
-            Some(extract_int(&to).map_err(named)?)
+            Some(new.read(&to).map_err(named)?)
         };
         map.push((from, to));
     }
-    Ok(map)
+    let mut names = old.into_names();
+    names.join(&new.into_names()).map_err(to_pyerr)?;
+    Ok((map, names))
 }
 
 /// The condition of a `filter` call as one flag per row: `condition` itself,
@@ -268,20 +256,21 @@ fn condition_rows(condition: &Bound<'_, PyAny>, rows: &Bound<'_, PyAny>) -> PyRe
     }
 }
 
-/// The `image_ids=` and `labels=` keywords of a `filter` call.
+/// The `image_ids=` and `labels=` keywords of a `filter` call, each beside
+/// the reader of its ids.
 fn object_filter(
-    image_ids: Option<&Bound<'_, PyAny>>,
-    labels: Option<&Bound<'_, PyAny>>,
+    image_ids: Option<(&Bound<'_, PyAny>, IdReader)>,
+    labels: Option<(&Bound<'_, PyAny>, IdReader)>,
 ) -> PyResult<Option<ObjectFilter>> {
     if image_ids.is_none() && labels.is_none() {
         return Ok(None);
     }
     let mut filter = ObjectFilter::new();
-    if let Some(ids) = image_ids {
-        filter = filter.image_ids(ids_arg(ids, "image_ids", false)?);
+    if let Some((given, ids)) = image_ids {
+        filter = filter.image_ids(ids_arg(given, "image_ids", false, &ids)?);
     }
-    if let Some(labels) = labels {
-        filter = filter.labels(ids_arg(labels, "labels", true)?);
+    if let Some((given, ids)) = labels {
+        filter = filter.labels(ids_arg(given, "labels", true, &ids)?);
     }
     Ok(Some(filter))
 }
@@ -568,14 +557,15 @@ impl PyClass_ {
         equality(py, equal)
     }
 
-    /// The label: the integer annotations and predictions carry. A COCO file
-    /// calls it the category ``id``.
+    /// The label: the ``int`` or ``str`` annotations and predictions carry. A
+    /// COCO file calls it the category ``id``.
     #[getter]
-    fn label(&self) -> u64 {
-        self.id
+    fn label(&self) -> PyId<'_> {
+        id_py(self.classes.id_names(), self.id)
     }
 
-    /// The display name. A class loaded without one is named ``cat_{label}``.
+    /// The display name. A class loaded without one is named ``cat_{label}``,
+    /// or by its label when that is a string.
     #[getter]
     fn name(&self) -> PyResult<String> {
         Ok(self.class()?.name().to_owned())
@@ -648,7 +638,8 @@ impl PyClass_ {
     }
 
     fn __repr__(&self) -> PyResult<String> {
-        Ok(format!("Class({}, {:?})", self.id, self.class()?.name()))
+        let label = self.classes.id_names().show(self.id);
+        Ok(format!("Class({label}, {:?})", self.class()?.name()))
     }
 
     fn __reduce__<'py>(slf: &Bound<'py, Self>) -> PyResult<Bound<'py, PyAny>> {
@@ -700,6 +691,20 @@ impl PyClasses {
             id,
         }
     }
+
+    /// The reader of a label to look up here.
+    fn labels(&self) -> IdReader {
+        IdReader::like(self.inner.id_names(), self.first())
+    }
+
+    fn first(&self) -> Option<u64> {
+        self.inner.iter().next().map(Class::id)
+    }
+
+    /// Every label, in file order, as it was given.
+    fn keys_py(&self) -> Vec<PyId<'_>> {
+        ids_py(self.inner.id_names(), &self.inner.ids())
+    }
 }
 
 /// The names a `Classes.filter` keyword gives: one name, or a list of them.
@@ -736,7 +741,7 @@ impl PyClasses {
                 label.repr()?
             )))
         };
-        match extract_int::<u64>(label) {
+        match self.labels().read(label) {
             Ok(id) if self.inner.contains(id) => Ok(self.class(id)),
             Ok(_) => Err(unknown()?),
             // A number that is no label, such as -1, is a missing key.
@@ -746,16 +751,16 @@ impl PyClasses {
     }
 
     fn __contains__(&self, label: &Bound<'_, PyAny>) -> bool {
-        extract_int::<u64>(label).is_ok_and(|id| self.inner.contains(id))
+        (self.labels().read(label)).is_ok_and(|id| self.inner.contains(id))
     }
 
     fn __iter__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, pyo3::types::PyIterator>> {
-        PyList::new(py, self.inner.ids())?.try_iter()
+        PyList::new(py, self.keys_py())?.try_iter()
     }
 
     /// The labels, in file order.
-    fn keys(&self) -> Vec<u64> {
-        self.inner.ids()
+    fn keys(&self) -> Vec<PyId<'_>> {
+        self.keys_py()
     }
 
     /// The classes, in file order.
@@ -764,11 +769,8 @@ impl PyClasses {
     }
 
     /// ``(label, Class)`` pairs, in file order.
-    fn items(&self) -> Vec<(u64, PyClass_)> {
-        self.inner
-            .iter()
-            .map(|c| (c.id(), self.class(c.id())))
-            .collect()
+    fn items(&self) -> Vec<(PyId<'_>, PyClass_)> {
+        (self.keys_py().into_iter()).zip(self.values()).collect()
     }
 
     /// The classes that meet every condition given, as a new ``Classes``.
@@ -804,7 +806,7 @@ impl PyClasses {
         let names = |name: &str| names_arg(given.get(name), name);
         let mut filter = ClassFilter::new();
         filter.ids = (given.get("labels"))
-            .map(|labels| ids_arg(labels, "labels", true))
+            .map(|labels| ids_arg(labels, "labels", true, &self.labels()))
             .transpose()?;
         filter.names = names("name")?;
         filter.supercategory = names("supercategory")?;
@@ -908,18 +910,21 @@ impl PyClasses {
     /// Raises ``KeyError`` naming every label the list does not have.
     fn with_synsets(&self, mapping: &Bound<'_, PyDict>) -> PyResult<Self> {
         let py = mapping.py();
+        let labels = self.labels();
         let mut synsets: Vec<(u64, String)> = Vec::new();
         for (label, synset) in mapping {
-            let id = extract_int(&label).map_err(|e| with_context(py, "with_synsets()", e))?;
+            let id = (labels.read(&label)).map_err(|e| with_context(py, "with_synsets()", e))?;
             let synset: String = synset.extract().map_err(|_| {
                 pyo3::exceptions::PyTypeError::new_err(format!(
-                    "with_synsets() maps a label to a str, got {} for label {id}",
-                    type_name(&synset)
+                    "with_synsets() maps a label to a str, got {} for label {}",
+                    type_name(&synset),
+                    labels.names().show(id)
                 ))
             })?;
             synsets.push((id, synset));
         }
-        let inner = self.inner.with_synsets(synsets).map_err(to_pyerr)?;
+        let inner =
+            (self.inner.with_synsets(synsets)).map_err(|e| told([&labels.into_names()], e))?;
         Ok(PyClasses {
             inner: Arc::new(inner),
         })
@@ -998,7 +1003,8 @@ fn object_columns(given: &Keywords<'_>) -> PyResult<ObjectColumns> {
             .transpose()
     };
     let labels = column_array(given.required("labels")?, "labels")?;
-    let mut columns = ObjectColumns::new(labels_arg(&labels, "labels")?);
+    let ids = IdReader::either();
+    let mut columns = ObjectColumns::new(ids.stored_column(&labels, "labels")?);
     if let Some((name, value, format)) = first {
         columns = columns.boxes(boxes_arg(&column_array(value, name)?, name)?, format);
     }
@@ -1006,7 +1012,7 @@ fn object_columns(given: &Keywords<'_>) -> PyResult<ObjectColumns> {
         columns = columns.masks(masks_arg(masks, "masks")?);
     }
     if let Some(image_ids) = column("image_ids")? {
-        columns = columns.image_ids(labels_arg(&image_ids, "image_ids")?);
+        columns = columns.image_ids(ids.stored_column(&image_ids, "image_ids")?);
     }
     if let Some(crowd) = column("crowd")? {
         columns = columns.crowd(flag_vec(&crowd, "crowd")?);
@@ -1017,7 +1023,7 @@ fn object_columns(given: &Keywords<'_>) -> PyResult<ObjectColumns> {
     if let Some(keypoints) = column("keypoints")? {
         columns = columns.keypoints(keypoints_arg(&keypoints, "keypoints")?);
     }
-    Ok(columns)
+    Ok(columns.id_names(ids.into_names()))
 }
 
 /// A float column with NaN in the rows that have no value.
@@ -1069,11 +1075,17 @@ fn keypoints_py(
 }
 
 /// Rows as COCO records, new dicts each call, each with the fields `keys`
-/// names: core's rule for a written record, which `save` follows too.
-fn records_py(py: Python<'_>, records: Vec<Annotation>, keys: RecordKeys) -> PyResult<Py<PyList>> {
+/// names: core's rule for a written record, which `save` follows too. `names`
+/// has the texts of their ids.
+fn records_py(
+    py: Python<'_>,
+    records: Vec<Annotation>,
+    keys: RecordKeys,
+    names: &IdNames,
+) -> PyResult<Py<PyList>> {
     let list = PyList::empty(py);
     for record in records {
-        list.append(record_to_py(py, &record, keys)?)?;
+        list.append(record_to_py(py, &record, keys, names)?)?;
     }
     Ok(list.unbind())
 }
@@ -1119,26 +1131,32 @@ macro_rules! object_methods {
                 self.inner.select(&rows).map(Self::of).map_err(to_pyerr)
             }
 
-            /// The class of each object: an ``(n,)`` int64 array.
+            /// The class of each object: an ``(n,)`` int64 array, or an
+            /// object array of ``str`` where the labels are strings.
             #[getter]
             fn labels(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
-                int_column(py, self.inner.labels(), "labels")
+                id_column(py, self.inner.labels(), self.inner.id_names(), "labels")
             }
 
-            /// The image each object is on: an ``(n,)`` int64 array, or
-            /// ``None`` when the objects carry no image ids.
+            /// The image each object is on: an ``(n,)`` int64 array, or an
+            /// object array of ``str`` where the ids are strings, or ``None``
+            /// when the objects carry no image ids.
             #[getter]
             fn image_ids(&self, py: Python<'_>) -> PyResult<Option<Py<PyAny>>> {
-                let ids = self.inner.image_ids();
-                ids.map(|ids| int_column(py, ids, "image_ids")).transpose()
+                let names = self.inner.id_names();
+                (self.inner.image_ids())
+                    .map(|ids| id_column(py, ids, names, "image_ids"))
+                    .transpose()
             }
 
-            /// Each object's own id: an ``(n,)`` int64 array, or ``None``
-            /// when the objects have none.
+            /// Each object's own id, in an array as ``image_ids`` is, or
+            /// ``None`` when the objects have none.
             #[getter]
             fn ids(&self, py: Python<'_>) -> PyResult<Option<Py<PyAny>>> {
-                let ids = self.inner.ids();
-                ids.map(|ids| int_column(py, ids, "ids")).transpose()
+                let names = self.inner.id_names();
+                (self.inner.ids())
+                    .map(|ids| id_column(py, ids, names, "ids"))
+                    .transpose()
             }
 
             /// The boxes as ``[x1, y1, x2, y2]``: an ``(n, 4)`` float64
@@ -1214,7 +1232,13 @@ macro_rules! object_methods {
                         "image_ids= selects by the image_ids column, and these objects have none",
                     ));
                 }
-                let filter = object_filter(image_ids, labels)?;
+                let like = |ids: Option<&[u64]>| {
+                    IdReader::like(inner.id_names(), ids.and_then(|ids| ids.first().copied()))
+                };
+                let filter = object_filter(
+                    image_ids.map(|given| (given, like(inner.image_ids()))),
+                    labels.map(|given| (given, like(Some(inner.labels())))),
+                )?;
                 let mut kept = None;
                 if let Some(condition) = condition {
                     let keep = condition_rows(condition, slf.as_any())?;
@@ -1233,7 +1257,8 @@ macro_rules! object_methods {
             /// are ``[x, y, width, height]``.
             fn to_records(&self, py: Python<'_>) -> PyResult<Py<PyList>> {
                 let inner = &self.inner;
-                records_py(py, inner.to_records(), inner.record_keys())
+                let records = inner.to_records();
+                records_py(py, records, inner.record_keys(), inner.id_names())
             }
 
             fn __repr__(&self) -> String {
@@ -1264,13 +1289,13 @@ from arrays. The keyword names the box layout: ``xyxy=``, ``xywh=``, or
 
 Parameters
 ----------
-labels : array of int
+labels : array of int or str
     The class of each object. Required.
 xyxy, xywh, cxcywh : array of shape (n, 4), optional
     The boxes. Give at most one.
 masks : Masks or array of shape (n, H, W), optional
     One mask per object.
-image_ids : array of int, optional
+image_ids : array of int or str, optional
     The image each object is on.
 crowd : array of bool, optional
     Whether each object is a crowd region. Default: none is.
@@ -1352,7 +1377,7 @@ that ranks predictions raises ``ValueError`` without them.
 
 Parameters
 ----------
-labels : array of int
+labels : array of int or str
     The class of each object. Required.
 xyxy, xywh, cxcywh : array of shape (n, 4), optional
     The boxes. Give at most one.
@@ -1360,7 +1385,7 @@ scores : array of float, optional
     The confidence of each object.
 masks : Masks or array of shape (n, H, W), optional
     One mask per object.
-image_ids : array of int, optional
+image_ids : array of int or str, optional
     The image each object is on. An evaluator pairs a prediction with its
     image by this id.
 crowd, area, keypoints : optional
@@ -1447,8 +1472,10 @@ object_methods!(PyPredictions, "Predictions", {
                 type_name(records)
             ))
         })?;
-        let records = dict_list(&list, "records", py_to_record)?;
-        let inner = Predictions::from_records(records, |_| None).map_err(to_pyerr)?;
+        let ids = IdReader::either();
+        let records = dict_list(&list, "records", |record| py_to_record_with(record, &ids))?;
+        let inner = Predictions::from_named_records(records, ids.into_names(), |_| None)
+            .map_err(to_pyerr)?;
         Self::loaded(py, inner)
     }
 
@@ -1506,7 +1533,9 @@ object_methods!(PyPredictions, "Predictions", {
     /// The predictions relabeled: ``mapping`` gives a label its new label,
     /// or ``None`` to drop its rows. A label it does not list stays.
     fn map_labels(&self, mapping: &Bound<'_, PyDict>) -> PyResult<Self> {
-        Ok(Self::of(self.inner.map_labels(&label_map(mapping)?)))
+        let inner = &self.inner;
+        let (map, names) = label_map(mapping, inner.id_names(), inner.labels().first().copied())?;
+        (inner.map_named_labels(&map, &names).map(Self::of)).map_err(to_pyerr)
     }
 });
 
@@ -1563,8 +1592,8 @@ impl PyImage {
     /// The image's id, which annotations and predictions carry as
     /// ``image_ids``.
     #[getter]
-    fn id(&self) -> PyResult<u64> {
-        Ok(self.image()?.id())
+    fn id(&self) -> PyResult<PyId<'_>> {
+        Ok(id_py(self.dataset.id_names(), self.image()?.id()))
     }
 
     /// The image's file name, or ``None`` when the file gives none.
@@ -1595,15 +1624,17 @@ impl PyImage {
     /// LVIS: the labels of the classes known to be absent from this image.
     /// A file calls them ``neg_category_ids``.
     #[getter]
-    fn absent_labels(&self) -> PyResult<Vec<u64>> {
-        Ok(self.image()?.absent_labels().to_vec())
+    fn absent_labels(&self) -> PyResult<Vec<PyId<'_>>> {
+        let labels = self.image()?.absent_labels();
+        Ok(ids_py(self.dataset.id_names(), labels))
     }
 
     /// LVIS: the labels of the classes not fully marked in this image. A
     /// file calls them ``not_exhaustive_category_ids``.
     #[getter]
-    fn partial_labels(&self) -> PyResult<Vec<u64>> {
-        Ok(self.image()?.partial_labels().to_vec())
+    fn partial_labels(&self) -> PyResult<Vec<PyId<'_>>> {
+        let labels = self.image()?.partial_labels();
+        Ok(ids_py(self.dataset.id_names(), labels))
     }
 
     /// The id of the image's license, or ``None``.
@@ -1644,7 +1675,7 @@ impl PyImage {
         };
         Ok(format!(
             "Image(id={}{size}, {} objects)",
-            image.id(),
+            self.dataset.id_names().show(image.id()),
             self.dataset.rows_of(self.at).len()
         ))
     }
@@ -1733,10 +1764,25 @@ impl PyDataset {
         Arc::clone(&self.ground_truth)
     }
 
-    /// The records a format converter writes.
+    /// The records a format converter writes, whose ids are numbers.
     fn records(&self, py: Python<'_>) -> hotcoco_core::types::Dataset {
         let inner = &self.inner;
-        py.detach(|| inner.to_records())
+        py.detach(|| inner.to_numbered_records())
+    }
+
+    /// The reader of an image id to look up here.
+    fn image_ids(&self) -> IdReader {
+        let first = self.inner.images().first();
+        IdReader::like(
+            self.inner.id_names(),
+            first.map(hotcoco_core::data::Image::id),
+        )
+    }
+
+    /// A label of the dataset: a class's, or with no class list an object's.
+    fn a_label(&self) -> Option<u64> {
+        let class = self.inner.classes().iter().next().map(Class::id);
+        class.or_else(|| self.inner.annotations().labels().first().copied())
     }
 
     fn image(&self, at: usize) -> PyImage {
@@ -1777,9 +1823,11 @@ impl PyDataset {
     /// Raises ``ValueError`` naming the record and field of a bad value.
     #[staticmethod]
     fn from_dict(py: Python<'_>, data: &Bound<'_, PyDict>) -> PyResult<Self> {
-        let (records, given) = py_to_keyed_dataset(data)?;
+        let ids = IdReader::either();
+        let (records, given) = py_to_keyed_dataset(data, &ids)?;
+        let names = ids.into_names();
         let inner = py
-            .detach(|| Dataset::from_keyed_records(records, &given))
+            .detach(|| Dataset::from_named_records(records, &given, names))
             .map_err(to_pyerr)?;
         Self::loaded(py, inner)
     }
@@ -1998,12 +2046,15 @@ impl PyDataset {
     /// Raises ``KeyError`` naming the id when no image has it.
     #[pyo3(signature = (*, image_id))]
     fn get(&self, image_id: &Bound<'_, PyAny>) -> PyResult<PyImage> {
-        let id: u64 =
-            extract_int(image_id).map_err(|e| with_context(image_id.py(), "image_id", e))?;
+        let ids = self.image_ids();
+        let id = (ids.read(image_id)).map_err(|e| with_context(image_id.py(), "image_id", e))?;
         self.inner
             .position(id)
             .map(|at| self.image(at))
-            .ok_or_else(|| pyo3::exceptions::PyKeyError::new_err(format!("no image has id {id}")))
+            .ok_or_else(|| {
+                let id = ids.names().show(id).to_string();
+                pyo3::exceptions::PyKeyError::new_err(format!("no image has id {id}"))
+            })
     }
 
     /// The dataset narrowed by every condition given, as a new ``Dataset``.
@@ -2025,7 +2076,10 @@ impl PyDataset {
         image_ids: Option<&Bound<'_, PyAny>>,
         labels: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Self> {
-        let filter = object_filter(image_ids, labels)?;
+        let filter = object_filter(
+            image_ids.map(|given| (given, self.image_ids())),
+            labels.map(|given| (given, IdReader::like(self.inner.id_names(), self.a_label()))),
+        )?;
         let mut kept = None;
         if let Some(condition) = condition {
             let annotations = self.annotations_object(py)?;
@@ -2134,7 +2188,7 @@ impl PyDataset {
     /// ``COCO.stats()`` returns for the same data.
     fn stats(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         let inner = &self.inner;
-        dataset_stats_to_py(py, &py.detach(|| inner.stats()))
+        dataset_stats_to_py(py, &py.detach(|| inner.stats()), inner.id_names())
     }
 
     /// Check the dataset for structural errors and quality warnings.
@@ -2143,7 +2197,21 @@ impl PyDataset {
     /// with ``"errors"``, ``"warnings"``, and ``"summary"`` keys.
     fn healthcheck(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         let inner = &self.inner;
-        serde_to_py(py, &py.detach(|| inner.healthcheck()))
+        let names = inner.id_names();
+        let dict = serde_to_py(py, &py.detach(|| inner.healthcheck()))?;
+        // The findings hold the ids that core knows, all numbers.
+        if !names.is_empty() {
+            for section in dict.bind(py).cast::<PyDict>()?.values() {
+                let Ok(findings) = section.cast::<PyList>() else {
+                    continue;
+                };
+                for finding in findings {
+                    let ids: Vec<u64> = finding.get_item("affected_ids")?.extract()?;
+                    finding.set_item("affected_ids", ids_py(names, &ids))?;
+                }
+            }
+        }
+        Ok(dict)
     }
 
     /// The dataset relabeled, as a new ``Dataset``: ``mapping`` gives a
@@ -2159,10 +2227,9 @@ impl PyDataset {
     /// Raises ``KeyError`` naming every label of ``mapping`` that is not a
     /// class.
     fn map_labels(&self, mapping: &Bound<'_, PyDict>) -> PyResult<Self> {
-        self.inner
-            .map_labels(&label_map(mapping)?)
-            .map(Self::of)
-            .map_err(to_pyerr)
+        let inner = &self.inner;
+        let (map, names) = label_map(mapping, inner.id_names(), self.a_label())?;
+        (inner.map_named_labels(&map, &names).map(Self::of)).map_err(|e| told([&names], e))
     }
 
     fn __repr__(&self) -> String {

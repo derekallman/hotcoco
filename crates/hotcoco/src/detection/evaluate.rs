@@ -43,8 +43,11 @@ impl COCOeval {
         // Images ascending, and within each image the two indexes' categories,
         // both ascending, merged: the pairs come out sorted and distinct with no
         // set of pairs to build and no sort, which at 10x COCO val2017 took a
-        // third of `evaluate()`, on one thread.
-        let img_ids = super::sorted_unique(self.params.img_ids.clone());
+        // third of `evaluate()`, on one thread. Images whose ids are text go
+        // by their texts.
+        let mut img_ids = self.params.img_ids.clone();
+        self.id_names.sort(&mut img_ids);
+        img_ids.dedup();
         let (gt_index, dt_index) = (self.gts().index(), self.dets().index());
         if !self.params.use_cats {
             return img_ids

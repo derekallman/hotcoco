@@ -48,6 +48,7 @@ use serde::Deserialize;
 use serde::de::{DeserializeOwned, IgnoredAny};
 
 use crate::error::Error;
+use crate::id_names::Reading;
 use crate::types::{
     Annotation, Category, Dataset, Image, Info, InfoBlock, License, LicensesBlock, lenient_info,
     lenient_licenses,
@@ -746,10 +747,14 @@ fn parse_span<T: Record + Send>(
         )
         .collect();
     starts.dedup();
+    let reading = Reading::current();
     let runs: Vec<_> = (0..starts.len())
         .into_par_iter()
         .fork_safe()
-        .map(|i| parse_run(bytes, starts[i], starts.get(i + 1).copied().or(stop)))
+        .map(|i| {
+            let run = || parse_run(bytes, starts[i], starts.get(i + 1).copied().or(stop));
+            reading.enter(run)
+        })
         .collect();
     let mut kept = Vec::with_capacity(runs.len());
     let mut last = RunEnd::Continues(start);

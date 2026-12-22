@@ -147,6 +147,18 @@ impl Hierarchy {
         }
     }
 
+    /// The same hierarchy with each category's id as `id_of` gives it.
+    pub(super) fn renumbered(&self, id_of: impl Fn(u64) -> u64) -> Self {
+        let parents = self.parents_map.iter().map(|(&child, parents)| {
+            let parents = parents.iter().map(|&parent| id_of(parent)).collect();
+            (id_of(child), parents)
+        });
+        let mut renumbered = Self::from_parents(parents.collect());
+        let names = self.virtual_names.iter();
+        renumbered.virtual_names = names.map(|(&id, name)| (id_of(id), name.clone())).collect();
+        renumbered
+    }
+
     /// Derive a hierarchy from `Category.supercategory` fields.
     ///
     /// For each category with a `supercategory` value, looks for a matching category

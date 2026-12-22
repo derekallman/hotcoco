@@ -46,7 +46,8 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{Error, Result};
-use crate::types::{Category, Extra, placeholder_cat_name};
+use crate::id_names::IdNames;
+use crate::types::{Category, Extra};
 
 /// The extra key a class's WordNet entry is read from and written to.
 const SYNSET_KEY: &str = "synset";
@@ -59,14 +60,15 @@ pub struct Class {
 }
 
 impl Class {
-    /// The label: the integer that annotations and predictions carry. COCO
-    /// calls it the category id.
+    /// The label annotations and predictions carry. COCO calls it the
+    /// category id. For a label that is text, this is the number
+    /// [`Classes::id_names`] has the text of.
     pub fn id(&self) -> u64 {
         self.record.id
     }
 
     /// The display name. Never empty: a class loaded without a name has the
-    /// placeholder `cat_{id}`.
+    /// placeholder `cat_{id}`, or its label when that is text.
     pub fn name(&self) -> &str {
         &self.record.name
     }
@@ -149,9 +151,12 @@ impl PartialEq for Class {
 ///
 /// A deserialized list is built the way [`from_categories`](Self::from_categories)
 /// builds one, so it has the same placeholder names and the same edges.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(try_from = "ClassesRepr", into = "ClassesRepr")]
 pub struct Classes {
+    /// The texts of the labels that are text, and maybe of other ids: a
+    /// dataset's class list shares the dataset's.
+    names: IdNames,
     classes: Vec<Class>,
     /// Label to position in `classes`.
     index: FxHashMap<u64, usize>,
@@ -165,6 +170,15 @@ pub struct Classes {
     parents: Edges,
 }
 
+/// The same classes in the same order, with the same edges.
+impl PartialEq for Classes {
+    fn eq(&self, other: &Self) -> bool {
+        self.classes == other.classes
+            && self.supercategories == other.supercategories
+            && self.parents == other.parents
+    }
+}
+
 /// A relabeling: a label to its new label, or to `None` when it is dropped.
 /// A label it does not hold stays.
 pub(super) type LabelMap = FxHashMap<u64, Option<u64>>;
@@ -175,6 +189,9 @@ type Edges = FxHashMap<String, Vec<String>>;
 /// What is written for a [`Classes`]: the index is rebuilt on read.
 #[derive(Serialize, Deserialize)]
 struct ClassesRepr {
+    /// The texts of the labels that are text: the records hold numbers.
+    #[serde(default, skip_serializing_if = "IdNames::is_empty")]
+    names: IdNames,
     classes: Vec<Class>,
     /// The edges added with `with_parents`.
     parents: BTreeMap<String, Vec<String>>,
@@ -188,6 +205,7 @@ struct ClassesRepr {
 impl From<Classes> for ClassesRepr {
     fn from(classes: Classes) -> Self {
         Self {
+            names: classes.names.only(classes.classes.iter().map(Class::id)),
             classes: classes.classes,
             parents: classes.parents.into_iter().collect(),
             supercategories: classes.supercategories.into_iter().collect(),
@@ -202,6 +220,7 @@ impl TryFrom<ClassesRepr> for Classes {
         let records = repr.classes.into_iter().map(|class| class.record);
         Self::build(
             records.collect(),
+            repr.names,
             edges_from(repr.supercategories),
             edges_from(repr.parents),
         )
@@ -221,13 +240,13 @@ fn edges_from(written: BTreeMap<String, Vec<String>>) -> Edges {
 }
 
 /// Label to position, refusing a label that appears twice.
-fn index_by_id(classes: &[Class]) -> Result<FxHashMap<u64, usize>> {
+fn index_by_id(classes: &[Class], names: &IdNames) -> Result<FxHashMap<u64, usize>> {
     let mut index = FxHashMap::with_capacity_and_hasher(classes.len(), rustc_hash::FxBuildHasher);
     for (at, class) in classes.iter().enumerate() {
         if index.insert(class.id(), at).is_some() {
             return Err(Error::InvalidInput(format!(
                 "category id {} appears more than once; each class needs its own id",
-                class.id()
+                names.show(class.id())
             )));
         }
     }
@@ -310,7 +329,19 @@ impl Classes {
     ///
     /// [`Error::InvalidInput`], naming the id, when two categories share one.
     pub fn from_categories(categories: Vec<Category>) -> Result<Self> {
-        Self::build(categories, Edges::default(), Edges::default())
+        Self::from_named_categories(categories, IdNames::default())
+    }
+
+    /// [`from_categories`](Self::from_categories) of categories whose ids can
+    /// be text: `names` has their texts. A category with an empty name and a
+    /// text id is named by its id.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`from_categories`](Self::from_categories), and
+    /// [`Error::InvalidInput`] when some ids are numbers and others text.
+    pub fn from_named_categories(categories: Vec<Category>, names: IdNames) -> Result<Self> {
+        Self::build(categories, names, Edges::default(), Edges::default())
     }
 
     /// The one construction path: `from_categories` and deserialization both
@@ -318,6 +349,7 @@ impl Classes {
     /// carried, which come before the edges read from `categories`.
     fn build(
         categories: Vec<Category>,
+        names: IdNames,
         mut supercategories: Edges,
         parents: Edges,
     ) -> Result<Self> {
@@ -325,23 +357,30 @@ impl Classes {
             .into_iter()
             .map(|mut record| {
                 if record.name.is_empty() {
-                    record.name = placeholder_cat_name(record.id);
+                    record.name = names.placeholder(record.id);
                 }
                 Class { record }
             })
             .collect();
-        let index = index_by_id(&classes)?;
+        let index = index_by_id(&classes, &names)?;
+        names.check_one_kind("the category ids", classes.iter().map(Class::id))?;
         for class in &classes {
             if let Some(group) = class.group() {
                 add_edge(&mut supercategories, class.name(), group);
             }
         }
         Ok(Self {
+            names,
             classes,
             index,
             supercategories,
             parents,
         })
+    }
+
+    /// The texts of the labels that were written as text.
+    pub fn id_names(&self) -> &IdNames {
+        &self.names
     }
 
     /// The category records, in order, with their unknown keys kept. A WordNet
@@ -586,13 +625,18 @@ impl Classes {
     /// class that is kept. A class `map` does not list stays, and every move
     /// is made at once, so `[(1, Some(2)), (2, Some(1))]` swaps two labels.
     /// When `from` is listed twice, the later entry is used. Every hierarchy
-    /// edge is kept.
+    /// edge is kept. `names` has the texts of the new labels.
     ///
     /// # Errors
     ///
     /// [`Error::UnknownCategoryIds`], listing every `from` that is not in
-    /// the list.
-    pub(super) fn map_labels(&self, map: &[(u64, Option<u64>)]) -> Result<(Self, LabelMap)> {
+    /// the list, and [`Error::InvalidInput`] when some labels are then
+    /// numbers and others text.
+    pub(super) fn map_labels(
+        &self,
+        map: &[(u64, Option<u64>)],
+        names: &IdNames,
+    ) -> Result<(Self, LabelMap)> {
         let mut unknown: Vec<u64> = Vec::new();
         for &(from, _) in map {
             if !self.contains(from) && !unknown.contains(&from) {
@@ -624,8 +668,12 @@ impl Classes {
                 classes.push(moved);
             }
         }
-        let index = index_by_id(&classes)?;
+        let mut names = names.clone();
+        names.join(&self.names)?;
+        let index = index_by_id(&classes, &names)?;
+        names.check_one_kind("the labels", classes.iter().map(Class::id))?;
         let out = Self {
+            names,
             classes,
             index,
             supercategories: self.supercategories.clone(),
@@ -654,6 +702,7 @@ impl Classes {
             .map(|(at, class)| (class.id(), at))
             .collect();
         Self {
+            names: self.names.clone(),
             classes,
             index,
             supercategories: self.supercategories.clone(),

@@ -211,7 +211,7 @@ pub fn compare(
     let num_images = shared_set.len();
     let shared_sorted: Vec<u64> = {
         let mut v: Vec<u64> = shared_set.iter().copied().collect();
-        v.sort_unstable();
+        eval_a.id_names.sort(&mut v);
         v
     };
 
@@ -256,7 +256,7 @@ pub fn compare(
         .chain(acc_b.cat_ids.iter())
         .copied()
         .collect();
-    all_cat_ids.sort_unstable();
+    eval_a.id_names.sort(&mut all_cat_ids);
     all_cat_ids.dedup();
 
     let mut per_category: Vec<CategoryDelta> = all_cat_ids

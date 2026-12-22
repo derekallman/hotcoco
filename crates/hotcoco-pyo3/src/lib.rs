@@ -12,6 +12,7 @@ mod analyses;
 mod convert;
 mod data;
 mod formats;
+mod ids;
 mod live;
 mod mask;
 mod metrics;
@@ -181,6 +182,8 @@ fn freq_group_name(group: hotcoco_core::FreqGroup) -> &'static str {
         hotcoco_core::FreqGroup::Frequent => "frequent",
     }
 }
+
+use hotcoco_core::data::IdNames;
 
 use convert::{
     AreaRng, Flag, IdList, NameList, annotation_to_py, category_to_py, dataset_stats_to_py,
@@ -686,7 +689,7 @@ impl PyCOCO {
     fn stats(&mut self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         let inner = self.live.get(py)?;
         let s = inner.stats();
-        dataset_stats_to_py(py, &s)
+        dataset_stats_to_py(py, &s, &IdNames::new())
     }
 
     /// Validate this dataset for structural errors, quality warnings, and
@@ -1729,7 +1732,7 @@ impl PyCOCO {
             let Some(mut ann) = inner.get_ann(id).cloned() else {
                 return Ok(Err(id));
             };
-            merge_ann_dict_checked(&mut ann, dict, create)?;
+            merge_ann_dict_checked(&mut ann, dict, create, &ids::IdReader::numbers())?;
             Ok(Ok(ann))
         })?;
         let mut updated = Vec::with_capacity(edits.len());
@@ -3315,7 +3318,9 @@ Example
                 py.detach(|| ev.confusion_matrix(iou_thr, max_det, min_score))
             })
             .map_err(to_pyerr)?;
-        Ok(analyses::confusion(py, cm)?.into_any().unbind())
+        Ok(analyses::confusion(py, cm, &IdNames::new())?
+            .into_any()
+            .unbind())
     }
 
     #[doc = "Decompose detection errors into TIDE error types.\n\
@@ -3508,9 +3513,11 @@ Example\n\
             .map_err(to_pyerr)?;
 
         let name = |id| self.inner.coco_gt().cat_name(id);
-        Ok(analyses::diagnostics(py, &diag, score_thr, name)?
-            .into_any()
-            .unbind())
+        Ok(
+            analyses::diagnostics(py, &diag, score_thr, &IdNames::new(), name)?
+                .into_any()
+                .unbind(),
+        )
     }
 }
 
@@ -3989,12 +3996,12 @@ fn compare(
     // Mismatched parameter catalogs (iou_thrs, rec_thrs, max_dets, area
     // ranges) are bad input, a `ValueError`; an input not yet evaluated is a
     // call made too early, a `RuntimeError`, as for `tide_errors()`.
-    let (result, missing) =
+    let (result, missing, names) =
         if let (Ok(a), Ok(b)) = (eval_a.cast::<PyCOCOeval>(), eval_b.cast::<PyCOCOeval>()) {
             let (a, b) = (a.borrow(), b.borrow());
             let (a, b) = (&a.inner, &b.inner);
             let result = py.detach(|| hotcoco_core::compare(a, b, &opts));
-            (result, analyses::Missing::Sentinel)
+            (result, analyses::Missing::Sentinel, IdNames::new())
         } else if let (Ok(a), Ok(b)) = (
             eval_a.cast::<native::PyDetectionEval>(),
             eval_b.cast::<native::PyDetectionEval>(),
@@ -4002,7 +4009,7 @@ fn compare(
             let (a, b) = (a.borrow(), b.borrow());
             let (a, b) = (&a.inner, &b.inner);
             let result = py.detach(|| a.compare(b, &opts));
-            (result, analyses::Missing::None)
+            (result, analyses::Missing::None, a.id_names().clone())
         } else {
             return Err(pyo3::exceptions::PyTypeError::new_err(format!(
                 "compare() takes two DetectionEval or two COCOeval, got {} and {}",
@@ -4011,7 +4018,7 @@ fn compare(
             )));
         };
     let result = result.map_err(to_pyerr)?;
-    Ok(analyses::comparison(py, &result, missing)?
+    Ok(analyses::comparison(py, &result, missing, &names)?
         .into_any()
         .unbind())
 }

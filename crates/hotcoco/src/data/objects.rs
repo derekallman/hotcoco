@@ -49,6 +49,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use super::masks::{FileMasks, Masks};
 use crate::coco::{DetectionSource, NAN_SCORE_WHY, nan_score_error};
 use crate::error::{Error, Result};
+use crate::id_names::{IdNames, reading};
 use crate::mask::MaskView;
 use crate::params::IouType;
 use crate::predictions::{self as engine, BoxDetections, BoxFormat};
@@ -87,19 +88,26 @@ impl RecordKeys {
     }
 }
 
-/// An [`Annotation`] record written with the fields `keys` names: what the
-/// record's own `Serialize` writes under [`RecordKeys::ALL`].
+/// An [`Annotation`] record written with the fields `keys` names and its ids
+/// as `names` has them: what the record's own `Serialize` writes under
+/// [`RecordKeys::ALL`], when every id is a number.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct WrittenRecord<'a> {
     pub(super) record: &'a Annotation,
     pub(super) keys: RecordKeys,
+    pub(super) names: &'a IdNames,
 }
 
 impl Serialize for WrittenRecord<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
         let keys = self.keys;
-        self.record
-            .serialize_keys(keys.id, keys.image_id, keys.false_iscrowd, serializer)
+        self.record.serialize_keys(
+            keys.id,
+            keys.image_id,
+            keys.false_iscrowd,
+            self.names,
+            serializer,
+        )
     }
 }
 
@@ -457,6 +465,9 @@ impl MaskColumn {
 /// The columns [`Annotations`] and [`Predictions`] share.
 #[derive(Debug, Clone, Default)]
 struct Columns {
+    /// The texts of the labels, image ids, and ids that were text, and maybe
+    /// of others: the rows of a dataset share the dataset's.
+    names: IdNames,
     labels: Vec<u64>,
     crowd: Vec<bool>,
     image_ids: Option<Vec<u64>>,
@@ -544,9 +555,11 @@ impl Columns {
     /// [`unreadable_note`](Self::unreadable_note) is the load warning about
     /// segmentations that could not be read, when there are any. `parsed`
     /// says the records were read from JSON, whose reader refuses a number
-    /// that is not finite (see `read_file_mask`).
+    /// that is not finite (see `read_file_mask`). `names` has the texts of the
+    /// records' ids.
     fn from_records<R>(
         records: R,
+        names: IdNames,
         size_of: impl Fn(usize, &Annotation) -> (u32, u32),
         keep_zero_ids: bool,
         parsed: bool,
@@ -660,6 +673,7 @@ impl Columns {
         };
         let ids = (keep_zero_ids || ids.iter().any(|&id| id != 0)).then_some(ids);
         let columns = Columns {
+            names,
             labels,
             crowd,
             image_ids: Some(image_ids),
@@ -674,7 +688,29 @@ impl Columns {
             group_of: group_of.finish(),
             extra: (!extra.is_empty()).then_some(extra),
         };
+        columns.check_id_kinds()?;
         Ok(columns)
+    }
+
+    /// An error for a column of ids that are not all numbers or all text.
+    fn check_id_kinds(&self) -> Result<()> {
+        let column = |ids: &Option<Vec<u64>>| ids.clone().unwrap_or_default();
+        if self.names.is_empty() {
+            return Ok(());
+        }
+        self.names
+            .check_one_kind("the labels", self.labels.iter().copied())?;
+        self.names
+            .check_one_kind("the image ids", column(&self.image_ids))?;
+        self.names
+            .check_one_kind("the annotation ids", column(&self.ids))
+    }
+
+    /// The texts these rows use, and no others: what they are pickled with.
+    fn own_names(&self) -> IdNames {
+        let ids = [self.image_ids.as_ref(), self.ids.as_ref()];
+        let ids = ids.into_iter().flatten().flatten().chain(&self.labels);
+        self.names.only(ids.copied())
     }
 
     /// The load warning about the rows whose segmentation could not be read
@@ -688,8 +724,10 @@ impl Columns {
              (id {}, image_id {}): {reason}). Each record keeps its segmentation as given, \
              and its row has no mask.",
             reasons.len(),
-            self.ids.as_ref().map_or(0, |ids| ids[*row]),
-            self.image_ids.as_ref().map_or(0, |ids| ids[*row]),
+            self.names
+                .show(self.ids.as_ref().map_or(0, |ids| ids[*row])),
+            self.names
+                .show(self.image_ids.as_ref().map_or(0, |ids| ids[*row])),
         ))
     }
 
@@ -758,6 +796,7 @@ impl Columns {
 
     fn from_columns(columns: ObjectColumns, role: Role) -> Result<Self> {
         let ObjectColumns {
+            id_names: names,
             image_ids,
             labels,
             boxes,
@@ -795,7 +834,7 @@ impl Columns {
             if let Some(i) = scores.iter().position(|s| s.is_nan()) {
                 let on = image_ids
                     .as_ref()
-                    .map(|ids| format!(" (image_id {})", ids[i]))
+                    .map(|ids| format!(" (image_id {})", names.show(ids[i])))
                     .unwrap_or_default();
                 return Err(Error::InvalidInput(format!(
                     "detection {i}{on} has a NaN score. {NAN_SCORE_WHY}"
@@ -810,7 +849,8 @@ impl Columns {
             }
             Sparse::full(boxes)
         });
-        Ok(Columns {
+        let columns = Columns {
+            names,
             crowd: crowd.unwrap_or_else(|| vec![false; n]),
             labels,
             image_ids,
@@ -830,7 +870,9 @@ impl Columns {
             obbs: None,
             group_of: group_of.map(Sparse::full),
             extra: None,
-        })
+        };
+        columns.check_id_kinds()?;
+        Ok(columns)
     }
 
     fn to_records(&self) -> Vec<Annotation> {
@@ -948,6 +990,7 @@ impl Columns {
             )));
         }
         Ok(Columns {
+            names: self.names.clone(),
             labels: take(&self.labels, rows),
             crowd: take(&self.crowd, rows),
             image_ids: self.image_ids.as_ref().map(|v| take(v, rows)),
@@ -1003,6 +1046,20 @@ impl Columns {
             }
         }
         columns
+    }
+
+    /// [`map_labels`](Self::map_labels) onto labels whose texts are in
+    /// `names`.
+    ///
+    /// # Errors
+    ///
+    /// `Error::InvalidInput` when some of the labels are then numbers and
+    /// others text.
+    fn map_named_labels(&self, map: &FxHashMap<u64, Option<u64>>, names: &IdNames) -> Result<Self> {
+        let mut columns = self.map_labels(map);
+        columns.names.join(names)?;
+        (columns.names).check_one_kind("the labels", columns.labels.iter().copied())?;
+        Ok(columns)
     }
 
     fn matches(&self, filter: &ObjectFilter) -> Vec<bool> {
@@ -1120,7 +1177,8 @@ impl Columns {
 
     /// The rows of every part, in order. With `image_of`, one image id per
     /// part, the `image_ids` column is made here: every row of part `i` is on
-    /// image `image_of[i]`, whatever the part's own column says.
+    /// image `image_of[i]`, whatever the part's own column says. The texts of
+    /// `image_of` are the caller's to know.
     fn concat_on(parts: &[&Columns], image_of: Option<&[u64]>) -> Result<Self> {
         let live: Vec<&Columns> = parts.iter().copied().filter(|p| p.len() > 0).collect();
         if live.is_empty() {
@@ -1140,6 +1198,12 @@ impl Columns {
             ),
             None => agree("image_ids", &live, |p| p.image_ids.as_ref())?.map(|v| join(&v)),
         };
+        let mut names = IdNames::default();
+        for part in &live {
+            let ids = [part.image_ids.as_ref(), part.ids.as_ref()];
+            let ids = ids.into_iter().flatten().flatten().chain(&part.labels);
+            names.join_some(&part.names, ids.copied())?;
+        }
         let extra = live.iter().any(|p| p.extra.is_some()).then(|| {
             let mut out = Vec::new();
             for part in &live {
@@ -1150,7 +1214,8 @@ impl Columns {
             }
             out
         });
-        Ok(Columns {
+        let columns = Columns {
+            names,
             labels: join(&live.iter().map(|p| &p.labels).collect::<Vec<_>>()),
             crowd: join(&live.iter().map(|p| &p.crowd).collect::<Vec<_>>()),
             image_ids,
@@ -1167,7 +1232,11 @@ impl Columns {
             group_of: agree("group_of", &live, |p| p.group_of.as_ref())?
                 .map(|v| Sparse::concat(&v)),
             extra,
-        })
+        };
+        if image_of.is_none() {
+            columns.check_id_kinds()?;
+        }
+        Ok(columns)
     }
 }
 
@@ -1225,6 +1294,8 @@ fn agree<'a, T>(
 #[non_exhaustive]
 #[derive(Debug, Clone, Default)]
 pub struct ObjectColumns {
+    /// The texts of the ids below that were written as text.
+    pub id_names: IdNames,
     /// The image each object is on.
     pub image_ids: Option<Vec<u64>>,
     /// The class of each object: COCO's `category_id`.
@@ -1254,6 +1325,14 @@ impl ObjectColumns {
             labels,
             ..Self::default()
         }
+    }
+
+    /// Sets the texts of the image ids and labels that are text: each is the
+    /// id [`IdNames::add`] gave its text.
+    #[must_use]
+    pub fn id_names(mut self, id_names: IdNames) -> Self {
+        self.id_names = id_names;
+        self
     }
 
     /// Sets the image each object is on.
@@ -1363,6 +1442,11 @@ macro_rules! object_methods {
             /// Whether there are no objects.
             pub fn is_empty(&self) -> bool {
                 self.columns.len() == 0
+            }
+
+            /// The texts of the ids that were written as text.
+            pub fn id_names(&self) -> &IdNames {
+                &self.columns.names
             }
 
             /// The image each object is on, or `None` when the objects carry
@@ -1557,18 +1641,36 @@ impl Annotations {
         records: Vec<Annotation>,
         sizes: impl Fn(u64) -> Option<(u32, u32)>,
     ) -> Result<Self> {
-        Self::from_records_read(records, sizes, false)
+        Self::from_records_read(records, IdNames::default(), sizes, false)
     }
 
-    /// [`from_records`](Self::from_records), with `parsed` when the records
-    /// were read from a JSON file.
+    /// [`from_records`](Self::from_records) of records whose ids can be text:
+    /// `names` has their texts.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`from_records`](Self::from_records), and
+    /// `Error::InvalidInput` when some of the labels, the image ids, or the
+    /// ids are numbers and others text.
+    pub fn from_named_records(
+        records: Vec<Annotation>,
+        names: IdNames,
+        sizes: impl Fn(u64) -> Option<(u32, u32)>,
+    ) -> Result<Self> {
+        Self::from_records_read(records, names, sizes, false)
+    }
+
+    /// [`from_named_records`](Self::from_named_records), with `parsed` when
+    /// the records were read from a JSON file.
     pub(super) fn from_records_read(
         records: Vec<Annotation>,
+        names: IdNames,
         sizes: impl Fn(u64) -> Option<(u32, u32)>,
         parsed: bool,
     ) -> Result<Self> {
         let size_of = |_: usize, record: &Annotation| sizes(record.image_id).unwrap_or((0, 0));
-        Columns::from_records(records, size_of, true, parsed).map(|columns| Annotations { columns })
+        Columns::from_records(records, names, size_of, true, parsed)
+            .map(|columns| Annotations { columns })
     }
 
     /// The load warning about the rows whose segmentation could not be read
@@ -1608,8 +1710,12 @@ impl Annotations {
 
     /// The rows relabeled by `map`, as [`Predictions::map_labels`] relabels
     /// its own.
-    pub(super) fn map_labels(&self, map: &FxHashMap<u64, Option<u64>>) -> Self {
-        Self::with(self, self.columns.map_labels(map))
+    pub(super) fn map_labels(
+        &self,
+        map: &FxHashMap<u64, Option<u64>>,
+        names: &IdNames,
+    ) -> Result<Self> {
+        Ok(Self::with(self, self.columns.map_named_labels(map, names)?))
     }
 
     /// What an evaluation's table holds of these rows as ground truth, row
@@ -1774,13 +1880,30 @@ impl Predictions {
         records: Vec<Annotation>,
         sizes: impl Fn(u64) -> Option<(u32, u32)>,
     ) -> Result<Self> {
+        Self::from_named_records(records, IdNames::default(), sizes)
+    }
+
+    /// [`from_records`](Self::from_records) of records whose ids can be text:
+    /// `names` has their texts.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`from_records`](Self::from_records), and
+    /// `Error::InvalidInput` when some of the labels, the image ids, or the
+    /// ids are numbers and others text.
+    pub fn from_named_records(
+        records: Vec<Annotation>,
+        names: IdNames,
+        sizes: impl Fn(u64) -> Option<(u32, u32)>,
+    ) -> Result<Self> {
         let size_of = |_: usize, record: &Annotation| sizes(record.image_id).unwrap_or((0, 0));
-        Self::from_records_sized(records, size_of, Vec::new(), false)
+        Self::from_records_sized(records, names, size_of, Vec::new(), false)
     }
 
     /// `parsed` when the records were read from a JSON file.
     fn from_records_sized<R>(
         records: R,
+        names: IdNames,
         size_of: impl Fn(usize, &Annotation) -> (u32, u32),
         mut warnings: Vec<String>,
         parsed: bool,
@@ -1789,8 +1912,9 @@ impl Predictions {
         R: IntoIterator<Item = Annotation>,
         R::IntoIter: ExactSizeIterator,
     {
-        let columns = Columns::from_records(records, size_of, false, parsed)?;
+        let columns = Columns::from_records(records, names, size_of, false, parsed)?;
         warnings.extend(columns.unreadable_note());
+        let names = &columns.names;
         if let Some(scores) = &columns.scores {
             let id = |i: usize| columns.ids.as_ref().map_or(0, |ids| ids[i]);
             let image_id = |i: usize| columns.image_ids.as_ref().map_or(0, |ids| ids[i]);
@@ -1802,12 +1926,12 @@ impl Predictions {
                 return Err(Error::InvalidInput(format!(
                     "annotation {i} (id {}, image_id {}) has no score, and other records have \
                      one: give every prediction a score, or none",
-                    id(i),
-                    image_id(i)
+                    names.show(id(i)),
+                    names.show(image_id(i))
                 )));
             }
             if let Some(i) = scores.values.iter().position(|s| s.is_nan()) {
-                return Err(nan_score_error("", i, id(i), image_id(i)));
+                return Err(names.tell_error(nan_score_error("", i, id(i), image_id(i))));
             }
         }
         Ok(Predictions { columns, warnings })
@@ -1833,15 +1957,15 @@ impl Predictions {
         // becomes columns: the same predictions, without holding 200-byte
         // records.
         use crate::json::{BoxResults, BoxRow};
-        let (results, warning) = engine::read_results_rows_file(path, "")?;
+        let ((results, warning), names) = reading(|| engine::read_results_rows_file(path, ""))?;
         let warnings = warning.into_iter().collect();
         match results {
             BoxResults::Rows(rows) => {
                 let records = rows.into_iter().map(BoxRow::into_annotation);
-                Self::from_records_sized(records, |_, _| (0, 0), warnings, true)
+                Self::from_records_sized(records, names, |_, _| (0, 0), warnings, true)
             }
             BoxResults::Records(records) => {
-                Self::from_records_sized(records, |_, _| (0, 0), warnings, true)
+                Self::from_records_sized(records, names, |_, _| (0, 0), warnings, true)
             }
         }
     }
@@ -1850,8 +1974,9 @@ impl Predictions {
     /// take: what `load` is held to.
     #[cfg(test)]
     pub(crate) fn load_records(path: &Path) -> Result<Self> {
-        let (records, warning) = engine::read_results_file(path, "")?;
-        Self::from_records_sized(records, |_, _| (0, 0), warning.into_iter().collect(), true)
+        let ((records, warning), names) = reading(|| engine::read_results_file(path, ""))?;
+        let warnings = warning.into_iter().collect();
+        Self::from_records_sized(records, names, |_, _| (0, 0), warnings, true)
     }
 
     /// What loading noticed and did not refuse.
@@ -1887,7 +2012,11 @@ impl Predictions {
         let records = self.to_records();
         let written: Vec<WrittenRecord<'_>> = records
             .iter()
-            .map(|record| WrittenRecord { record, keys })
+            .map(|record| WrittenRecord {
+                record,
+                keys,
+                names: self.id_names(),
+            })
             .collect();
         crate::report::write_json(&written, path, false)
     }
@@ -1965,6 +2094,21 @@ impl Predictions {
         Self::with(self, self.columns.map_labels(&map))
     }
 
+    /// [`map_labels`](Self::map_labels) onto labels that can be text: `names`
+    /// has their texts.
+    ///
+    /// # Errors
+    ///
+    /// `Error::InvalidInput` when some of the labels are then numbers and
+    /// others text.
+    pub fn map_named_labels(&self, map: &[(u64, Option<u64>)], names: &IdNames) -> Result<Self> {
+        let map: FxHashMap<u64, Option<u64>> = map.iter().copied().collect();
+        Ok(Self::with(
+            self,
+            self.columns.map_named_labels(&map, names)?,
+        ))
+    }
+
     /// The predictions as the detection evaluator reads them.
     ///
     /// Predictions that are boxes and scores go as box columns, with or
@@ -1994,6 +2138,13 @@ impl Predictions {
     }
 
     fn engine(&self, shared: Option<&Arc<Self>>) -> Result<engine::Predictions> {
+        let names = &self.columns.names;
+        let predictions = self.unnamed_engine(shared);
+        (predictions.map(|predictions| predictions.named(names))).map_err(|e| names.tell_error(e))
+    }
+
+    /// [`engine`](Self::engine), knowing every id as a number.
+    fn unnamed_engine(&self, shared: Option<&Arc<Self>>) -> Result<engine::Predictions> {
         let c = &self.columns;
         if self.is_empty() {
             // No rows name no image, with the column or without it.
@@ -2154,6 +2305,9 @@ impl DetectionSource for Predictions {
 /// not hold.
 #[derive(Serialize, Deserialize)]
 struct PredictionsRepr {
+    /// The texts of the ids that were text: the records hold numbers.
+    #[serde(default, skip_serializing_if = "IdNames::is_empty")]
+    names: IdNames,
     records: Vec<Annotation>,
     /// Whether there is an `image_ids` column; records always carry the field.
     image_ids: bool,
@@ -2210,6 +2364,7 @@ impl Serialize for Predictions {
         let records = self.to_records();
         let sizes = canvas_sizes(&records, self.masks());
         PredictionsRepr {
+            names: self.columns.own_names(),
             records,
             image_ids: self.columns.image_ids.is_some(),
             sizes,
@@ -2225,7 +2380,7 @@ impl<'de> Deserialize<'de> for Predictions {
         let repr = PredictionsRepr::deserialize(deserializer)?;
         let size_of = canvas_of(&repr.sizes);
         let mut predictions =
-            Predictions::from_records_sized(repr.records, size_of, Vec::new(), false)
+            Predictions::from_records_sized(repr.records, repr.names, size_of, Vec::new(), false)
                 .map_err(serde::de::Error::custom)?;
         // The warnings of the load, which already say what reading the
         // records again would.
@@ -2242,6 +2397,9 @@ impl<'de> Deserialize<'de> for Predictions {
 /// not hold.
 #[derive(Serialize, Deserialize)]
 struct AnnotationsRepr {
+    /// As [`PredictionsRepr`]'s.
+    #[serde(default, skip_serializing_if = "IdNames::is_empty")]
+    names: IdNames,
     records: Vec<Annotation>,
     /// Whether there is an `image_ids` column; records always carry the field.
     image_ids: bool,
@@ -2261,6 +2419,7 @@ impl Serialize for Annotations {
         let records = self.to_records();
         let sizes = canvas_sizes(&records, self.masks());
         AnnotationsRepr {
+            names: self.columns.own_names(),
             records,
             image_ids: self.columns.image_ids.is_some(),
             ids: self.columns.ids.is_some(),
@@ -2274,7 +2433,8 @@ impl Serialize for Annotations {
 impl<'de> Deserialize<'de> for Annotations {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
         let repr = AnnotationsRepr::deserialize(deserializer)?;
-        let mut columns = Columns::from_records(repr.records, canvas_of(&repr.sizes), true, false)
+        let sizes = canvas_of(&repr.sizes);
+        let mut columns = Columns::from_records(repr.records, repr.names, sizes, true, false)
             .map_err(serde::de::Error::custom)?;
         if !repr.image_ids {
             columns.image_ids = None;

@@ -21,6 +21,7 @@ pub mod dataset;
 pub mod masks;
 pub mod objects;
 
+pub use crate::id_names::IdNames;
 pub use classes::{Class, ClassFilter, Classes};
 pub use dataset::{Dataset, Image, ImageKeys};
 pub use masks::Masks;

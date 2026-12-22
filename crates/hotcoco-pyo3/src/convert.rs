@@ -11,6 +11,9 @@ use pyo3::types::{
     PyString, PyTuple,
 };
 
+use hotcoco_core::data::IdNames;
+
+use crate::ids::{IdReader, id_py, ids_py};
 use crate::to_pyerr;
 
 /// A required field of a Python dict, raising `ValueError("dict missing
@@ -191,7 +194,7 @@ fn float_array<const N: usize>(v: &Bound<'_, PyAny>) -> PyResult<[f64; N]> {
 
 /// The error for `v`, which is not `expected`: a `ValueError` when `v` is a
 /// number (an `int` too large for a float is one), a `TypeError` otherwise.
-fn not_a(v: &Bound<'_, PyAny>, expected: &str) -> PyResult<PyErr> {
+pub(crate) fn not_a(v: &Bound<'_, PyAny>, expected: &str) -> PyResult<PyErr> {
     let message = format!("expected {expected}, got {}", v.repr()?);
     Ok(
         if v.is_instance_of::<PyInt>() || v.extract::<f64>().is_ok() {
@@ -533,24 +536,28 @@ pub(crate) fn extra_to_py<'py>(py: Python<'py>, extra: &Extra) -> PyResult<Bound
 }
 
 pub fn annotation_to_py(py: Python<'_>, ann: &Annotation) -> PyResult<Py<PyAny>> {
-    record_to_py(py, ann, hotcoco_core::data::RecordKeys::ALL)
+    let keys = hotcoco_core::data::RecordKeys::ALL;
+    record_to_py(py, ann, keys, &IdNames::new())
 }
 
 /// A record as a dict with the fields it holds and `keys` names: the rule a
-/// saved file follows, which core owns (`record_keys`).
+/// saved file follows, which core owns (`record_keys`). `names` has the texts
+/// of its ids.
 pub(crate) fn record_to_py(
     py: Python<'_>,
     ann: &Annotation,
     keys: hotcoco_core::data::RecordKeys,
+    names: &IdNames,
 ) -> PyResult<Py<PyAny>> {
     let dict = PyDict::new(py);
     if keys.id {
-        dict.set_item(pyo3::intern!(py, "id"), ann.id)?;
+        dict.set_item(pyo3::intern!(py, "id"), id_py(names, ann.id))?;
     }
     if keys.image_id {
-        dict.set_item(pyo3::intern!(py, "image_id"), ann.image_id)?;
+        dict.set_item(pyo3::intern!(py, "image_id"), id_py(names, ann.image_id))?;
     }
-    dict.set_item(pyo3::intern!(py, "category_id"), ann.category_id)?;
+    let category_id = id_py(names, ann.category_id);
+    dict.set_item(pyo3::intern!(py, "category_id"), category_id)?;
     if let Some(ref bbox) = ann.bbox {
         dict.set_item(pyo3::intern!(py, "bbox"), &bbox[..])?;
     }
@@ -625,11 +632,16 @@ fn polygons_to_py<P: AsRef<[f64]>>(py: Python<'_>, polys: &[P]) -> PyResult<Py<P
 /// ([`py_to_annotation`]) and for a partial edit ([`merge_ann_dict`]) alike,
 /// so both read a value by the same rules. A `None` on an optional field
 /// reads as absent, as `null` does in a file ([`optional`]).
-fn set_ann_field(ann: &mut Annotation, key: &str, value: &Bound<'_, PyAny>) -> PyResult<bool> {
+fn set_ann_field(
+    ann: &mut Annotation,
+    key: &str,
+    value: &Bound<'_, PyAny>,
+    ids: &IdReader,
+) -> PyResult<bool> {
     match key {
-        "id" => ann.id = extract_int(value)?,
-        "image_id" => ann.image_id = extract_int(value)?,
-        "category_id" => ann.category_id = extract_int(value)?,
+        "id" => ann.id = ids.read(value)?,
+        "image_id" => ann.image_id = ids.read(value)?,
+        "category_id" => ann.category_id = ids.read(value)?,
         "bbox" => ann.bbox = optional(value, float_array::<4>)?,
         "area" => ann.area = optional(value, extract_float)?,
         "segmentation" => ann.segmentation = optional(value, py_to_segmentation)?,
@@ -677,8 +689,8 @@ fn py_to_keypoints(value: &Bound<'_, PyAny>) -> PyResult<Vec<f64>> {
 /// name. Every schema-unknown key is allowed to create a new custom key —
 /// used for a whole record, which has no prior state to check a key
 /// against.
-pub(crate) fn merge_ann_dict(ann: &mut Annotation, dict: &Bound<'_, PyDict>) -> PyResult<()> {
-    merge_ann_dict_checked(ann, dict, true)
+fn merge_ann_dict(ann: &mut Annotation, dict: &Bound<'_, PyDict>, ids: &IdReader) -> PyResult<()> {
+    merge_ann_dict_checked(ann, dict, true, ids)
 }
 
 /// [`merge_ann_dict`], but a schema-unknown key that is not already a
@@ -689,10 +701,11 @@ pub(crate) fn merge_ann_dict_checked(
     ann: &mut Annotation,
     dict: &Bound<'_, PyDict>,
     create: bool,
+    ids: &IdReader,
 ) -> PyResult<()> {
     let mut unknown_field = None;
     let custom = extract_extra(dict, |key, value| {
-        let set = set_ann_field(ann, key, value)?;
+        let set = set_ann_field(ann, key, value, ids)?;
         if !set && !create && unknown_field.is_none() && !ann.extra.contains_key(key) {
             unknown_field = Some(key.to_string());
         }
@@ -719,7 +732,7 @@ pub(crate) fn merge_ann_dict_checked(
 pub fn py_to_annotation(dict: &Bound<'_, PyDict>) -> PyResult<Annotation> {
     req!(dict, "image_id");
     let mut ann = Annotation::default();
-    merge_ann_dict(&mut ann, dict)?;
+    merge_ann_dict(&mut ann, dict, &IdReader::numbers())?;
     Ok(ann)
 }
 
@@ -727,10 +740,15 @@ pub fn py_to_annotation(dict: &Bound<'_, PyDict>) -> PyResult<Annotation> {
 /// needs a `category_id` too, as the JSON file it could be saved to does. A
 /// lone annotation handed to `ann_to_rle` needs only what pycocotools reads.
 pub fn py_to_record(dict: &Bound<'_, PyDict>) -> PyResult<Annotation> {
+    py_to_record_with(dict, &IdReader::numbers())
+}
+
+/// [`py_to_record`], its ids read by `ids`.
+pub(crate) fn py_to_record_with(dict: &Bound<'_, PyDict>, ids: &IdReader) -> PyResult<Annotation> {
     req!(dict, "image_id");
     req!(dict, "category_id");
     let mut ann = Annotation::default();
-    merge_ann_dict(&mut ann, dict)?;
+    merge_ann_dict(&mut ann, dict, ids)?;
     Ok(ann)
 }
 
@@ -764,7 +782,7 @@ pub fn image_to_py(py: Python<'_>, img: &Image) -> PyResult<Py<PyAny>> {
             ImageKeys::NOT_EXHAUSTIVE_CATEGORY_IDS,
             !img.not_exhaustive_category_ids.is_empty(),
         );
-    image_dict(py, img, keys)
+    image_dict(py, img, keys, &IdNames::new())
 }
 
 /// An image of a native `Dataset` as the record it holds, by the rule a
@@ -773,17 +791,19 @@ pub fn image_to_py(py: Python<'_>, img: &Image) -> PyResult<Py<PyAny>> {
 pub(crate) fn image_record_to_py(
     py: Python<'_>,
     img: &hotcoco_core::data::Image,
+    names: &IdNames,
 ) -> PyResult<Py<PyAny>> {
-    image_dict(py, img.record(), img.written())
+    image_dict(py, img.record(), img.written(), names)
 }
 
 fn image_dict(
     py: Python<'_>,
     img: &Image,
     keys: hotcoco_core::data::ImageKeys,
+    names: &IdNames,
 ) -> PyResult<Py<PyAny>> {
     let dict = PyDict::new(py);
-    dict.set_item(pyo3::intern!(py, "id"), img.id)?;
+    dict.set_item(pyo3::intern!(py, "id"), id_py(names, img.id))?;
     if keys.has(hotcoco_core::data::ImageKeys::FILE_NAME) {
         dict.set_item(pyo3::intern!(py, "file_name"), &img.file_name)?;
     }
@@ -806,31 +826,39 @@ fn image_dict(
         dict.set_item(pyo3::intern!(py, "date_captured"), dc)?;
     }
     if keys.has(hotcoco_core::data::ImageKeys::NEG_CATEGORY_IDS) {
-        dict.set_item(pyo3::intern!(py, "neg_category_ids"), &img.neg_category_ids)?;
+        let ids = ids_py(names, &img.neg_category_ids);
+        dict.set_item(pyo3::intern!(py, "neg_category_ids"), ids)?;
     }
     if keys.has(hotcoco_core::data::ImageKeys::NOT_EXHAUSTIVE_CATEGORY_IDS) {
-        dict.set_item(
-            pyo3::intern!(py, "not_exhaustive_category_ids"),
-            &img.not_exhaustive_category_ids,
-        )?;
+        let ids = ids_py(names, &img.not_exhaustive_category_ids);
+        dict.set_item(pyo3::intern!(py, "not_exhaustive_category_ids"), ids)?;
     }
     merge_extra(&dict, &img.extra)?;
     Ok(dict.into_any().unbind())
 }
 
 pub fn category_to_py(py: Python<'_>, cat: &Category) -> PyResult<Py<PyAny>> {
-    category_dict(py, cat, true)
+    category_dict(py, cat, true, &IdNames::new())
 }
 
 /// A category as the record it holds: one without a name has no `name` key,
 /// as a saved file has none.
-pub(crate) fn category_record_to_py(py: Python<'_>, cat: &Category) -> PyResult<Py<PyAny>> {
-    category_dict(py, cat, !cat.name.is_empty())
+pub(crate) fn category_record_to_py(
+    py: Python<'_>,
+    cat: &Category,
+    names: &IdNames,
+) -> PyResult<Py<PyAny>> {
+    category_dict(py, cat, !cat.name.is_empty(), names)
 }
 
-fn category_dict(py: Python<'_>, cat: &Category, name: bool) -> PyResult<Py<PyAny>> {
+fn category_dict(
+    py: Python<'_>,
+    cat: &Category,
+    name: bool,
+    names: &IdNames,
+) -> PyResult<Py<PyAny>> {
     let dict = PyDict::new(py);
-    dict.set_item(pyo3::intern!(py, "id"), cat.id)?;
+    dict.set_item(pyo3::intern!(py, "id"), id_py(names, cat.id))?;
     if name {
         dict.set_item(pyo3::intern!(py, "name"), &cat.name)?;
     }
@@ -854,7 +882,11 @@ fn category_dict(py: Python<'_>, cat: &Category, name: bool) -> PyResult<Py<PyAn
     Ok(dict.into_any().unbind())
 }
 
-pub fn dataset_stats_to_py(py: Python<'_>, stats: &DatasetStats) -> PyResult<Py<PyAny>> {
+pub fn dataset_stats_to_py(
+    py: Python<'_>,
+    stats: &DatasetStats,
+    names: &IdNames,
+) -> PyResult<Py<PyAny>> {
     let dict = PyDict::new(py);
     dict.set_item("image_count", stats.image_count)?;
     dict.set_item("annotation_count", stats.annotation_count)?;
@@ -868,7 +900,7 @@ pub fn dataset_stats_to_py(py: Python<'_>, stats: &DatasetStats) -> PyResult<Py<
             .iter()
             .map(|c| -> PyResult<Py<PyAny>> {
                 let d = PyDict::new(py);
-                d.set_item("id", c.id)?;
+                d.set_item("id", id_py(names, c.id))?;
                 d.set_item("name", &c.name)?;
                 d.set_item("ann_count", c.ann_count)?;
                 d.set_item("img_count", c.img_count)?;
@@ -1110,9 +1142,10 @@ fn set_image_field(
     given: &mut hotcoco_core::data::ImageKeys,
     key: &str,
     value: &Bound<'_, PyAny>,
+    ids: &IdReader,
 ) -> PyResult<bool> {
     match key {
-        "id" => img.id = extract_int(value)?,
+        "id" => img.id = ids.read(value)?,
         "file_name" => {
             img.file_name = value.extract()?;
             given.insert(hotcoco_core::data::ImageKeys::FILE_NAME);
@@ -1130,11 +1163,11 @@ fn set_image_field(
         "flickr_url" => img.flickr_url = value.extract()?,
         "date_captured" => img.date_captured = value.extract()?,
         "neg_category_ids" => {
-            img.neg_category_ids = extract_id_list(value)?;
+            img.neg_category_ids = extract_id_list(value, ids)?;
             given.insert(hotcoco_core::data::ImageKeys::NEG_CATEGORY_IDS);
         }
         "not_exhaustive_category_ids" => {
-            img.not_exhaustive_category_ids = extract_id_list(value)?;
+            img.not_exhaustive_category_ids = extract_id_list(value, ids)?;
             given.insert(hotcoco_core::data::ImageKeys::NOT_EXHAUSTIVE_CATEGORY_IDS);
         }
         _ => return Ok(false),
@@ -1142,18 +1175,23 @@ fn set_image_field(
     Ok(true)
 }
 
-/// A list of category ids, each read by the one id rule ([`extract_int`]),
+/// A list of category ids, each read by the one id rule ([`IdReader::read`]),
 /// as the JSON loader reads these fields.
-fn extract_id_list(value: &Bound<'_, PyAny>) -> PyResult<Vec<u64>> {
+fn extract_id_list(value: &Bound<'_, PyAny>, ids: &IdReader) -> PyResult<Vec<u64>> {
     let items: Vec<Bound<'_, PyAny>> = value.extract()?;
-    items.iter().map(extract_int).collect()
+    items.iter().map(|item| ids.read(item)).collect()
 }
 
 /// Set the category field a schema key names; `false` for any other key.
 /// See [`set_image_field`].
-fn set_category_field(cat: &mut Category, key: &str, value: &Bound<'_, PyAny>) -> PyResult<bool> {
+fn set_category_field(
+    cat: &mut Category,
+    key: &str,
+    value: &Bound<'_, PyAny>,
+    ids: &IdReader,
+) -> PyResult<bool> {
     match key {
-        "id" => cat.id = extract_int(value)?,
+        "id" => cat.id = ids.read(value)?,
         "name" => cat.name = value.extract()?,
         "supercategory" => cat.supercategory = value.extract()?,
         "skeleton" => cat.skeleton = value.extract()?,
@@ -1170,13 +1208,14 @@ fn set_category_field(cat: &mut Category, key: &str, value: &Bound<'_, PyAny>) -
 /// Read every key of `dict` in one pass: schema keys set their fields, the
 /// rest are the image's custom keys.
 pub fn py_to_image(dict: &Bound<'_, PyDict>) -> PyResult<Image> {
-    py_to_keyed_image(dict).map(|(img, _)| img)
+    py_to_keyed_image(dict, &IdReader::numbers()).map(|(img, _)| img)
 }
 
 /// [`py_to_image`], and the keys the dict has among those an image record
-/// cannot tell from an empty value.
-pub(crate) fn py_to_keyed_image(
+/// cannot tell from an empty value. Its ids are read by `ids`.
+fn py_to_keyed_image(
     dict: &Bound<'_, PyDict>,
+    ids: &IdReader,
 ) -> PyResult<(Image, hotcoco_core::data::ImageKeys)> {
     // Only `id` is required. pycocotools' assignment flow (`coco.dataset = d;
     // coco.createIndex()`) builds images as bare `{"id": …}` — that is what
@@ -1187,29 +1226,41 @@ pub(crate) fn py_to_keyed_image(
     let mut img = Image::default();
     let mut given = hotcoco_core::data::ImageKeys::default();
     img.extra = extract_extra(dict, |key, value| {
-        set_image_field(&mut img, &mut given, key, value)
+        set_image_field(&mut img, &mut given, key, value, ids)
     })?;
     Ok((img, given))
 }
 
 /// [`py_to_image`] for a category.
 pub fn py_to_category(dict: &Bound<'_, PyDict>) -> PyResult<Category> {
+    py_to_category_with(dict, &IdReader::numbers())
+}
+
+/// [`py_to_category`], its id read by `ids`.
+pub(crate) fn py_to_category_with(dict: &Bound<'_, PyDict>, ids: &IdReader) -> PyResult<Category> {
     // Only `id` is required. A missing `name` is tolerated the way pycocotools
     // tolerates it (it stores raw dicts); `COCO::create_index` fills the
     // placeholder.
     req!(dict, "id");
     let mut cat = Category::default();
-    cat.extra = extract_extra(dict, |key, value| set_category_field(&mut cat, key, value))?;
+    cat.extra = extract_extra(dict, |key, value| {
+        set_category_field(&mut cat, key, value, ids)
+    })?;
     Ok(cat)
 }
 
 /// Set the segment field a `segments_info` key names. `true` for every key:
 /// a segment keeps no extra, so any other key is dropped, as the JSON loader
 /// drops it. See [`set_image_field`].
-fn set_segment_field(seg: &mut SegmentInfo, key: &str, value: &Bound<'_, PyAny>) -> PyResult<bool> {
+fn set_segment_field(
+    seg: &mut SegmentInfo,
+    key: &str,
+    value: &Bound<'_, PyAny>,
+    classes: &IdReader,
+) -> PyResult<bool> {
     match key {
         "id" => seg.id = extract_int(value)?,
-        "category_id" => seg.category_id = extract_int(value)?,
+        "category_id" => seg.category_id = classes.read(value)?,
         "area" => seg.area = optional(value, extract_int)?,
         "bbox" => seg.bbox = optional(value, float_array::<4>)?,
         "iscrowd" => seg.iscrowd = extract_flag(value)?,
@@ -1224,6 +1275,15 @@ fn set_segment_field(seg: &mut SegmentInfo, key: &str, value: &Bound<'_, PyAny>)
 /// The one reader of a segment from Python, for a panoptic dict and for
 /// `primitives.match_segments` alike.
 pub(crate) fn py_to_segment(dict: &Bound<'_, PyDict>) -> PyResult<SegmentInfo> {
+    py_to_segment_with(dict, &IdReader::numbers())
+}
+
+/// [`py_to_segment`], its category read by `classes`. A segment's own id is a
+/// pixel value, so it is always a number.
+pub(crate) fn py_to_segment_with(
+    dict: &Bound<'_, PyDict>,
+    classes: &IdReader,
+) -> PyResult<SegmentInfo> {
     req!(dict, "id");
     req!(dict, "category_id");
     let mut seg = SegmentInfo {
@@ -1235,7 +1295,9 @@ pub(crate) fn py_to_segment(dict: &Bound<'_, PyDict>) -> PyResult<SegmentInfo> {
         segmentation: None,
     };
     // Every key is consumed, so no extra is built.
-    extract_extra(dict, |key, value| set_segment_field(&mut seg, key, value))?;
+    extract_extra(dict, |key, value| {
+        set_segment_field(&mut seg, key, value, classes)
+    })?;
     Ok(seg)
 }
 
@@ -1348,19 +1410,21 @@ fn extract_dict_list<'py, T>(
 }
 
 pub fn py_to_dataset(dict: &Bound<'_, PyDict>) -> PyResult<Dataset> {
-    py_to_keyed_dataset(dict).map(|(dataset, _)| dataset)
+    py_to_keyed_dataset(dict, &IdReader::numbers()).map(|(dataset, _)| dataset)
 }
 
 /// [`py_to_dataset`], and the keys each image dict has: what the native
-/// `Dataset.from_dict` reads.
+/// `Dataset.from_dict` reads. Every id is read by `ids`.
 pub(crate) fn py_to_keyed_dataset(
     dict: &Bound<'_, PyDict>,
+    ids: &IdReader,
 ) -> PyResult<(Dataset, Vec<hotcoco_core::data::ImageKeys>)> {
-    let (images, given): (Vec<_>, Vec<_>) = extract_dict_list(dict, "images", py_to_keyed_image)?
-        .into_iter()
-        .unzip();
-    let annotations = extract_dict_list(dict, "annotations", py_to_record)?;
-    let categories = extract_dict_list(dict, "categories", py_to_category)?;
+    let (images, given): (Vec<_>, Vec<_>) =
+        extract_dict_list(dict, "images", |image| py_to_keyed_image(image, ids))?
+            .into_iter()
+            .unzip();
+    let annotations = extract_dict_list(dict, "annotations", |ann| py_to_record_with(ann, ids))?;
+    let categories = extract_dict_list(dict, "categories", |cat| py_to_category_with(cat, ids))?;
 
     // `info` and `licenses` ride along, so reading `coco.dataset` and saving
     // writes the ones the file had. They go through `Dataset`'s own
@@ -1853,9 +1917,21 @@ pub fn u64_vec(obj: &Bound<'_, PyAny>, name: &str) -> PyResult<Vec<u64>> {
             .map(|(i, &v)| hotcoco_core::types::id_from_f64(v).ok_or_else(|| bad(i, &v)))
             .collect();
     }
+    id_vec(obj, name, "ints", extract_int)
+}
+
+/// A sequence of ids that no numpy pass reads: item by item with `read`. An
+/// error names the item's position. `what` is what the items are.
+pub(crate) fn id_vec(
+    obj: &Bound<'_, PyAny>,
+    name: &str,
+    what: &str,
+    read: impl Fn(&Bound<'_, PyAny>) -> PyResult<u64>,
+) -> PyResult<Vec<u64>> {
     let not_ids = || {
+        let array = if what == "ints" { "int " } else { "" };
         pyo3::exceptions::PyTypeError::new_err(format!(
-            "{name} must be a sequence of ints or a 1-D numpy int array"
+            "{name} must be a sequence of {what} or a 1-D numpy {array}array"
         ))
     };
     if obj.is_instance_of::<PyString>() || obj.is_instance_of::<PyBytes>() {
@@ -1866,7 +1942,7 @@ pub fn u64_vec(obj: &Bound<'_, PyAny>, name: &str) -> PyResult<Vec<u64>> {
     let items: Vec<Bound<'_, PyAny>> = obj.extract().map_err(|_| not_ids())?;
     (items.iter().enumerate())
         .map(|(i, item)| {
-            extract_int(item).map_err(|e| with_context(obj.py(), format_args!("{name}[{i}]"), e))
+            read(item).map_err(|e| with_context(obj.py(), format_args!("{name}[{i}]"), e))
         })
         .collect()
 }

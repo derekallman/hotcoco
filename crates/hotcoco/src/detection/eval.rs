@@ -21,15 +21,17 @@ use serde::{Deserialize, Serialize};
 use crate::coco::{COCO, GroundTruthColumns, GtSource};
 use crate::data;
 use crate::error::{Error, Result};
+use crate::id_names::IdNames;
 use crate::image_ids::ImageIds;
 use crate::params::{IouType, Params};
 use crate::predictions::Predictions;
 use crate::report::EvalReport;
-use crate::types::{self, Category, placeholder_cat_name};
+use crate::types::{self, Category};
 
 use super::dets::{DtSource, reads_columns};
 use super::hierarchy::Hierarchy;
 use super::inputs::{Inputs, InputsState, Kept};
+use super::ranks::Ranks;
 use super::streaming::{ParamsState, mismatch, params_mismatch};
 use super::{
     COCOeval, CalibrationResult, CompareOpts, ComparisonResult, ConfusionMatrix, EvalMode,
@@ -71,6 +73,9 @@ pub struct DetectionEval {
     updated: bool,
     /// Where the image ids so far came from.
     ids: ImageIds,
+    /// The texts of the images' ids and the categories' that are text, and
+    /// maybe of others. What is matched knows them as numbers.
+    names: IdNames,
     /// What the updates were given, where it is kept.
     kept: Kept,
 }
@@ -99,6 +104,8 @@ pub struct DetectionEval {
 pub struct ImageUpdate<'a> {
     gt: &'a data::Annotations,
     pred: &'a data::Predictions,
+    /// The texts of the ids below that are text.
+    names: Option<&'a IdNames>,
     id: Option<u64>,
     /// The id given for the predictions alone.
     pred_id: Option<u64>,
@@ -117,6 +124,7 @@ impl<'a> ImageUpdate<'a> {
         ImageUpdate {
             gt,
             pred,
+            names: None,
             id: None,
             pred_id: None,
             size: None,
@@ -135,6 +143,16 @@ impl<'a> ImageUpdate<'a> {
         self.lists = true;
         self.absent_labels = image.absent_labels();
         self.partial_labels = image.partial_labels();
+        self
+    }
+
+    /// Sets the texts of the ids that are text among those set here: of
+    /// [`image`](Self::image), [`lists`](Self::lists),
+    /// [`image_id`](Self::image_id), and
+    /// [`pred_image_id`](Self::pred_image_id). The two sides carry their own.
+    #[must_use]
+    pub fn id_names(mut self, names: &'a IdNames) -> Self {
+        self.names = Some(names);
         self
     }
 
@@ -163,6 +181,27 @@ impl<'a> ImageUpdate<'a> {
     pub fn pred_image_id(mut self, id: u64) -> Self {
         self.pred_id = Some(id);
         self
+    }
+
+    /// Adds the texts of the item's ids, its rows' included, to `names`.
+    fn join_names(&self, names: &mut IdNames) -> Result<()> {
+        if let Some(ours) = self.names {
+            let ids = self.id.into_iter().chain(self.pred_id);
+            let lists = self.absent_labels.iter().chain(self.partial_labels);
+            names.join_some(ours, ids.chain(lists.copied()))?;
+        }
+        for (theirs, image_ids, labels) in [
+            (self.gt.id_names(), self.gt.image_ids(), self.gt.labels()),
+            (
+                self.pred.id_names(),
+                self.pred.image_ids(),
+                self.pred.labels(),
+            ),
+        ] {
+            let ids = image_ids.into_iter().flatten().chain(labels);
+            names.join_some(theirs, ids.copied())?;
+        }
+        Ok(())
     }
 
     /// Whether the item is in the form that gives image ids: it has an id
@@ -306,6 +345,7 @@ impl DetectionEval {
             inferred: false,
             updated: false,
             ids: ImageIds::Unset,
+            names: classes.map_or_else(IdNames::default, |classes| classes.id_names().clone()),
             kept: Kept::default(),
         };
         if let Some(classes) = classes {
@@ -360,7 +400,14 @@ impl DetectionEval {
     pub fn category_name(&self, id: u64) -> String {
         self.stream
             .as_ref()
-            .map_or_else(|| placeholder_cat_name(id), |s| s.category_name(id))
+            .map_or_else(|| self.names.placeholder(id), |s| s.category_name(id))
+    }
+
+    /// The texts of the ids that were text: of the images and classes of the
+    /// updates, and of the annotations of a run whose inputs are
+    /// [kept](Self::keep_inputs).
+    pub fn id_names(&self) -> &IdNames {
+        &self.names
     }
 
     /// Whether every update's inputs are kept: see
@@ -401,10 +448,10 @@ impl DetectionEval {
         };
         let mut categories = stream.categories().to_vec();
         let Some(hierarchy) = stream.hierarchy() else {
-            return data::Classes::from_categories(categories).map(Some);
+            return self.classes_of(categories).map(Some);
         };
         categories.retain(|c| hierarchy.name_of(c.id).is_none());
-        let classes = data::Classes::from_categories(categories)?;
+        let classes = self.classes_of(categories)?;
         let name_of = |id: u64| {
             let class = || classes.get(id).map(data::Class::name);
             hierarchy.name_of(id).or_else(class)
@@ -420,6 +467,10 @@ impl DetectionEval {
             }
         }
         Ok(Some(classes.with_parents(edges)))
+    }
+
+    fn classes_of(&self, categories: Vec<Category>) -> Result<data::Classes> {
+        data::Classes::from_named_categories(categories, self.names.clone())
     }
 
     /// Match the images of `gt` against `pred` and keep the matches.
@@ -474,7 +525,59 @@ impl DetectionEval {
     }
 
     fn update_from(&mut self, gt: GtSource, pred: Cow<'_, Predictions>) -> Result<Vec<String>> {
+        // The texts are added before the update is known to be good: one
+        // that is refused leaves some that no id here uses.
+        if let GtSource::Columns(columns) = &gt {
+            self.learn(columns.id_names(), &gt)?;
+        }
+        let ids = pred.image_ids().chain(pred.category_ids());
+        self.names.join_some(pred.id_names(), ids)?;
+        let result = self.update_sources(gt, pred);
+        self.told(result)
+    }
+
+    /// Adds the texts `names` has of the ids of `gt`: those of its
+    /// annotations too, when they are kept for an analysis that gives them.
+    fn learn(&mut self, names: &IdNames, gt: &GtSource) -> Result<()> {
+        if self.kept.wants(true) {
+            return self.names.join(names);
+        }
+        let categories = gt.categories().iter().map(|category| category.id);
+        let ids = gt.image_ids().chain(categories);
+        self.names.join_some(names, ids.chain(gt.labels()))
+    }
+
+    /// That `ids`, images of a further update or of another evaluator, are of
+    /// the kind the images so far are, numbers or text: image `1` given again
+    /// as `"1"` would count twice.
+    fn check_images_alike(
+        &self,
+        names: &IdNames,
+        ids: impl IntoIterator<Item = u64>,
+    ) -> Result<()> {
+        let seen = self.stream.iter().flat_map(|s| s.image_ids().take(1));
+        let first = ids.into_iter().take(1);
+        names.check_one_kind("the image ids so far and these", seen.chain(first))
+    }
+
+    /// What an update gave, its messages with the texts of the ids in them.
+    fn told(&self, result: Result<Vec<String>>) -> Result<Vec<String>> {
+        match result {
+            Ok(warnings) => Ok((warnings.into_iter()).map(|w| self.names.tell(w)).collect()),
+            Err(e) => Err(self.names.tell_error(e)),
+        }
+    }
+
+    fn update_sources(&mut self, gt: GtSource, pred: Cow<'_, Predictions>) -> Result<Vec<String>> {
         self.ids.check_given()?;
+        // Paired by id, the images of one side would match none of the
+        // other's, and every object be missed with only a warning.
+        let firsts = [gt.image_ids().next(), pred.image_ids().next()];
+        self.names.check_one_kind(
+            "the image ids of the ground truth and the predictions",
+            firsts.into_iter().flatten(),
+        )?;
+        self.check_images_alike(&self.names, firsts[0])?;
         let iou_type = self.params.iou_type;
         let columns = match &gt {
             GtSource::Columns(columns) => Some(Arc::clone(columns)),
@@ -581,6 +684,22 @@ impl DetectionEval {
         images: &[ImageUpdate<'_>],
         classes: Option<&data::Classes>,
     ) -> Result<Vec<String>> {
+        if let Some(classes) = classes {
+            let ids = classes.iter().map(data::Class::id);
+            self.names.join_some(classes.id_names(), ids)?;
+        }
+        for image in images {
+            image.join_names(&mut self.names)?;
+        }
+        let result = self.update_items(images, classes);
+        self.told(result)
+    }
+
+    fn update_items(
+        &mut self,
+        images: &[ImageUpdate<'_>],
+        classes: Option<&data::Classes>,
+    ) -> Result<Vec<String>> {
         if images.is_empty() {
             return Ok(Vec::new());
         }
@@ -627,6 +746,9 @@ impl DetectionEval {
         let given = (images.iter().enumerate())
             .map(|(at, image)| image.given_id(at))
             .collect::<Result<Vec<_>>>()?;
+        let ids = given.iter().flatten().copied();
+        self.names.check_one_kind("the image ids", ids.clone())?;
+        self.check_images_alike(&self.names, ids)?;
         let first = if counted {
             self.ids.check_counted()? + 1
         } else {
@@ -796,14 +918,17 @@ impl DetectionEval {
             if !self.inferred {
                 return Err(Error::UnknownCategoryIds(unknown));
             }
+            let known = stream.categories().iter().map(|category| category.id);
+            let ids = known.chain(unknown.iter().copied());
+            self.names.check_one_kind("the labels", ids)?;
             let named = unknown.into_iter().map(|id| Category {
                 id,
-                name: placeholder_cat_name(id),
+                name: self.names.placeholder(id),
                 ..Default::default()
             });
             stream.add_categories(named.collect(), refill);
         }
-        let result = Self::match_update(stream, &mut self.kept, gt, pred, whole);
+        let result = Self::match_update(stream, &mut self.kept, &self.names, gt, pred, whole);
         if let (Err(_), Some(undo)) = (&result, undo) {
             stream.restore_category_state(undo);
         }
@@ -813,11 +938,12 @@ impl DetectionEval {
     fn match_update(
         stream: &mut StreamingEval,
         kept: &mut Kept,
+        names: &IdNames,
         gt: &GtSource,
         pred: Cow<'_, Predictions>,
         whole: bool,
     ) -> Result<Vec<String>> {
-        let ids = stream.image_scope(gt.image_ids());
+        let ids = stream.image_scope(gt.image_ids(), names);
         let (dt, warnings) = match pred.columns_for(gt) {
             Some(columns) => {
                 let columns = columns?;
@@ -837,7 +963,7 @@ impl DetectionEval {
         if !ids.is_empty() {
             let inputs = (kept.wants(whole))
                 .then(|| Inputs::new(gt.clone(), dt.clone(), ids.clone(), !whole));
-            stream.match_batch(gt.clone(), dt, ids)?;
+            stream.match_batch(gt.clone(), dt, ids, names)?;
             kept.push(inputs);
         }
 
@@ -872,6 +998,9 @@ impl DetectionEval {
             return Err(mismatch("keep_inputs"));
         }
         let (ids, offset) = self.ids.merged(other.ids)?;
+        self.names.join(&other.names)?;
+        let theirs = other.stream.iter().flat_map(StreamingEval::image_ids);
+        self.check_images_alike(&self.names, theirs)?;
         let Some(theirs) = other.stream else {
             // Nothing matched there, but the form its updates came in is
             // this evaluator's from here on, as if they had been made here.
@@ -916,7 +1045,7 @@ impl DetectionEval {
     /// `Error::InvalidState` before the first successful update: there is
     /// nothing to evaluate.
     pub fn compute(&self) -> Result<EvalReport> {
-        let mut ev = self.matched("compute()")?.finalized();
+        let mut ev = self.matched("compute()")?.finalized(&self.names);
         ev.accumulate();
         ev.summarize_lines();
         ev.report()
@@ -952,7 +1081,7 @@ impl DetectionEval {
                 "beta must be a positive number, got {beta}"
             )));
         }
-        let mut ev = self.matched("f_scores()")?.finalized();
+        let mut ev = self.matched("f_scores()")?.finalized(&self.names);
         ev.accumulate();
         let scores = ev.f_scores(beta).into_iter();
         Ok(scores
@@ -969,7 +1098,7 @@ impl DetectionEval {
     /// the first successful update.
     pub fn calibration(&self, n_bins: usize, iou_threshold: f64) -> Result<CalibrationResult> {
         self.matched("calibration()")?
-            .finalized()
+            .finalized(&self.names)
             .calibration(n_bins, iou_threshold)
     }
 
@@ -988,12 +1117,12 @@ impl DetectionEval {
         for (name, ids) in slices {
             let unknown = stream.unseen_images(ids.iter().copied());
             if !unknown.is_empty() {
-                return Err(Error::InvalidInput(format!(
+                return Err(Error::InvalidInput(self.names.tell(format!(
                     "slice {name:?}: image id(s) {unknown:?} are in no update so far"
-                )));
+                ))));
             }
         }
-        stream.finalized().slice_reports(slices)
+        stream.finalized(&self.names).slice_reports(slices)
     }
 
     /// `new` against this evaluator, the baseline, over the images both have
@@ -1040,6 +1169,8 @@ impl DetectionEval {
                     .into(),
             );
         }
+        let mut names = self.names.clone();
+        names.join(&new.names)?;
         let to_ours = missing_categories(theirs, ours);
         let to_theirs = missing_categories(ours, theirs);
         for (side, inferred, missing) in [
@@ -1048,15 +1179,15 @@ impl DetectionEval {
         ] {
             if !inferred && !missing.is_empty() {
                 let ids: Vec<u64> = missing.iter().map(|c| c.id).collect();
-                return unpaired(format!(
+                return unpaired(names.tell(format!(
                     "{side} was not given the classes {ids:?}, which the other has, and a mean \
                      over other classes is another metric. Give both the same classes"
-                ));
+                )));
             }
         }
         compare(
-            &ours.finalized_with(to_ours, self.params.cat_ids.is_empty()),
-            &theirs.finalized_with(to_theirs, new.params.cat_ids.is_empty()),
+            &ours.finalized_with(to_ours, self.params.cat_ids.is_empty(), &names),
+            &theirs.finalized_with(to_theirs, new.params.cat_ids.is_empty(), &names),
             opts,
         )
     }
@@ -1079,8 +1210,11 @@ impl DetectionEval {
         max_det: Option<usize>,
         min_score: Option<f64>,
     ) -> Result<ConfusionMatrix> {
-        let (stream, ev) = self.with_inputs("confusion_matrix()")?;
+        let (stream, ev, ranks) = self.with_inputs("confusion_matrix()")?;
         let mut matrix = ev.confusion_matrix(iou_thr, max_det, min_score)?;
+        for id in &mut matrix.cat_ids {
+            *id = ranks.labels.id(*id);
+        }
         // The evaluator's class list, which the caller may have given, names
         // the classes, not the dataset's.
         let ids = matrix.cat_ids.iter();
@@ -1104,8 +1238,8 @@ impl DetectionEval {
                     .into(),
             ));
         }
-        self.evaluated("tide_errors()")?
-            .tide_errors(pos_thr, bg_thr)
+        let (ev, _) = self.evaluated("tide_errors()")?;
+        ev.tide_errors(pos_thr, bg_thr)
     }
 
     /// What became of each annotation and detection, a score per image, and
@@ -1121,13 +1255,17 @@ impl DetectionEval {
     ///
     /// The `Error::InvalidState` of [`confusion_matrix`](Self::confusion_matrix).
     pub fn image_diagnostics(&self, iou_thr: f64, score_thr: f64) -> Result<ImageDiagnostics> {
-        self.evaluated("image_diagnostics()")?
-            .image_diagnostics(iou_thr, score_thr)
+        let (ev, ranks) = self.evaluated("image_diagnostics()")?;
+        let mut found = ev.image_diagnostics(iou_thr, score_thr)?;
+        ranks.restore(&mut found);
+        Ok(found)
     }
 
     /// A batch evaluator over what the updates were given, for `method`,
-    /// which reads it, with the matches so far.
-    fn with_inputs(&self, method: &str) -> Result<(&StreamingEval, COCOeval)> {
+    /// which reads it, with the matches so far. Ids that are text are there by
+    /// the numbers the `Ranks` give, so that a tie broken by id is broken as
+    /// the texts are ordered.
+    fn with_inputs(&self, method: &str) -> Result<(&StreamingEval, COCOeval, Ranks)> {
         let stream = self.matched(method)?;
         let Some((gt, dt)) = self.kept.joined(stream.categories()) else {
             let why = if self.kept.always() {
@@ -1142,17 +1280,36 @@ impl DetectionEval {
                 "{method} reads the boxes and masks, and this evaluator {why}"
             )));
         };
-        let (params, hierarchy) = (stream.params().clone(), stream.hierarchy().cloned());
+        let (mut params, hierarchy) = (stream.params().clone(), stream.hierarchy());
+        let (ranks, gt, dt) = Ranks::give(&self.names, gt, dt);
+        ranks.images.rank_all(&mut params.img_ids);
+        ranks.labels.rank_all(&mut params.cat_ids);
+        params.cat_ids.sort_unstable();
+        let hierarchy = hierarchy.map(|h| h.renumbered(|id| ranks.labels.rank(id)));
         let ev = COCOeval::with_mode(gt, dt, params, self.eval_mode, hierarchy);
-        Ok((stream, ev))
+        Ok((stream, ev, ranks))
     }
 
     /// [`with_inputs`](Self::with_inputs), matched again: the analyses read
     /// full per-image records, which the matches kept here are not.
-    fn evaluated(&self, method: &str) -> Result<COCOeval> {
-        let (_, mut ev) = self.with_inputs(method)?;
+    fn evaluated(&self, method: &str) -> Result<(COCOeval, Ranks)> {
+        let (_, mut ev, ranks) = self.with_inputs(method)?;
         ev.evaluate()?;
-        Ok(ev)
+        Ok((ev, ranks))
+    }
+
+    /// The texts of the ids a restored evaluator can meet, and no others: its
+    /// first dataset may have brought its every annotation's.
+    fn own_names(&self) -> IdNames {
+        if self.names.is_empty() {
+            return IdNames::default();
+        }
+        let Some(stream) = &self.stream else {
+            return self.names.clone();
+        };
+        let categories = stream.categories().iter().map(|category| category.id);
+        let ids = stream.image_ids().chain(categories);
+        self.names.only(ids.chain(self.kept.saved_annotation_ids()))
     }
 
     /// The evaluator's state as bytes, for [`from_bytes`](Self::from_bytes)
@@ -1165,6 +1322,7 @@ impl DetectionEval {
             inferred: self.inferred,
             updated: self.updated,
             ids: self.ids,
+            names: self.own_names(),
             keep_inputs: self.kept.always(),
             inputs: self.kept.state(),
         })
@@ -1218,6 +1376,7 @@ impl DetectionEval {
             inferred: header.inferred,
             updated: header.updated,
             ids: header.ids,
+            names: header.names,
             kept: Kept::restored(header.keep_inputs, header.inputs)?,
         })
     }
@@ -1314,7 +1473,8 @@ const MAGIC: &[u8; 4] = b"HCDE";
 /// Bumped whenever the bytes `to_bytes` writes change meaning.
 /// 2: where the image ids come from, and how many were counted.
 /// 3: what the updates were given, for an evaluator that keeps it.
-const VERSION: u32 = 3;
+/// 4: the texts of ids that are text.
+const VERSION: u32 = 4;
 
 #[derive(Serialize, Deserialize)]
 struct Header {
@@ -1323,6 +1483,7 @@ struct Header {
     inferred: bool,
     updated: bool,
     ids: ImageIds,
+    names: IdNames,
     keep_inputs: bool,
     inputs: Option<Vec<InputsState>>,
 }
