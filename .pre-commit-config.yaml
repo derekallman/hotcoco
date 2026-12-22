@@ -39,7 +39,7 @@ repos:
   # which files are excluded, come from [tool.ruff] in pyproject.toml
   # (line-length 120, py310, E/F/I; the notebook is excluded there).
   - repo: https://github.com/astral-sh/ruff-pre-commit
-    rev: v0.15.6
+    rev: v0.17.7
     hooks:
       - id: ruff-check
       - id: ruff-format
@@ -48,7 +48,7 @@ repos:
   # --write-changes, which would silently rewrite shipped prose (CHANGELOG
   # entries quote British spellings on purpose). Fix the hits by hand.
   - repo: https://github.com/crate-ci/typos
-    rev: v1.50.1
+    rev: v1.53.0
     hooks:
       - id: typos
         args: [--force-exclude]
