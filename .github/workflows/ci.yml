@@ -20,7 +20,7 @@ jobs:
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       # Reads the pinned channel + components from rust-toolchain.toml so CI and
       # local development use the identical rustc/clippy version. cache: false
@@ -95,9 +95,9 @@ jobs:
     name: Python lint
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: astral-sh/setup-uv@v5
+      - uses: astral-sh/setup-uv@v7
 
       # Every hook over the whole tree. The local git hook checks only staged
       # files, so this is what catches drift that entered some other way.
@@ -131,14 +131,14 @@ jobs:
           - python-version: "3.10"
             numpy: "numpy<2"
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - uses: actions-rust-lang/setup-rust-toolchain@v1
         with:
           cache: false
           rustflags: ""
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: ${{ matrix.python-version }}
 
