@@ -37,6 +37,22 @@ impl EvalMode {
         }
         params
     }
+
+    /// The mode's name in a saved evaluator state.
+    pub(super) fn state_name(self) -> &'static str {
+        match self {
+            EvalMode::Coco => "coco",
+            EvalMode::Lvis => "lvis",
+            EvalMode::OpenImages => "openimages",
+        }
+    }
+
+    /// The mode [`state_name`](Self::state_name) names, if it names one.
+    pub(super) fn from_state_name(name: &str) -> Option<Self> {
+        [EvalMode::Coco, EvalMode::Lvis, EvalMode::OpenImages]
+            .into_iter()
+            .find(|mode| mode.state_name() == name)
+    }
 }
 
 /// LVIS category frequency bucket, as stored in `Category.frequency`.

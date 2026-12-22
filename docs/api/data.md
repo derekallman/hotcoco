@@ -209,6 +209,7 @@ Annotations(
     crowd=None,
     area=None,
     keypoints=None,
+    group_of=None,
 )
 ```
 
@@ -221,6 +222,7 @@ Annotations(
 | `crowd` | Whether each object is a crowd region. Default: none is |
 | `area` | The area of each object |
 | `keypoints` | Shape `(n, K, 3)`, each keypoint `[x, y, visibility]` |
+| `group_of` | Whether each object is an Open Images [group-of box](../guide/lvis-open-images.md#group-of-annotations), one box around several instances. Default: none is |
 
 A column takes a numpy array, a list, or anything `numpy.asarray` reads, such
 as a CPU tensor. Columns of
@@ -240,6 +242,7 @@ different lengths raise `ValueError` naming them. A column is stored as given:
 | `crowd` | `bool (n,)` | Whether each object is a crowd region |
 | `area` | `float64 (n,)` or `None` | The area of each object, NaN where a row has none |
 | `keypoints` | `float64 (n, K, 3)` or `None` | The keypoints, when every row has the same number of them |
+| `group_of` | `bool (n,)` or `None` | Whether each object is an Open Images group-of box |
 
 A column that was not given reads as `None`.
 
@@ -344,6 +347,7 @@ read one from `gt.classes`.
 | `keys()`, `values()`, `items()` | `list` | The labels, the `Class` objects, and `(label, Class)` pairs, in file order |
 | `filter(...)` | `Classes` | The classes that meet every condition; see [`filter`](#classesfilter) |
 | `with_parents(mapping)` | `Classes` | The class list with parents added: `mapping` gives a child's name its parent's name, or a list of them. A name need not be a class, so a group such as `"mammal"` can be a parent and have parents of its own |
+| `with_oid_hierarchy(path, class_descriptions=None)` | `Classes` | The class list with the parents an Open Images hierarchy file gives; see [Open Images](detection.md#open-images). The file names classes by MID, such as `/m/0jbk`, so a list with display names also needs the class descriptions file. `ValueError` when the file names no class of the list |
 | `with_synsets(mapping)` | `Classes` | The class list with each listed label's `synset` set, such as `{17: "cat.n.01"}`. `KeyError` naming every label the list does not have |
 
 ### `filter` {#classesfilter}
@@ -384,6 +388,6 @@ One class: `gt.classes[1]`.
 | `isthing` | `bool \| None` | Panoptic: `True` for a countable thing, `False` for stuff |
 | `keypoints`, `skeleton` | `list \| None` | The keypoint names of a keypoint class, and the keypoint pairs that form its skeleton |
 | `synset` | `str \| None` | The `synset` the category record carries, or the one `with_synsets` set |
-| `parents` | `list[str]` | The names of the class's direct parents: its supercategory, then the parents added with `with_parents` |
+| `parents` | `list[str]` | The names of the class's direct parents: its supercategory, then the parents added with `with_parents` or `with_oid_hierarchy` |
 | `ancestors` | `list[str]` | Every name above the class in the hierarchy |
 | `extra` | `dict` | The keys of the category record outside the COCO schema, as a new dict |

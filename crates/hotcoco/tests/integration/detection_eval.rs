@@ -11,14 +11,19 @@ use hotcoco::params::IouType;
 use hotcoco::types::{Annotation, Category, Dataset, Image, Segmentation};
 use hotcoco::{
     BoxDetections, BoxFormat, COCO, COCOeval, CompareOpts, DetectionEval, EvalMode, EvalReport,
-    Predictions, compare,
+    Hierarchy, Params, Predictions, compare,
 };
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
 
+/// Every protocol, for a box run.
+const PROTOCOLS: [EvalMode; 3] = [EvalMode::Coco, EvalMode::Lvis, EvalMode::OpenImages];
+
 /// Ground truth with what changes matching: crowd regions, objects in every
-/// area range, an image with no annotations, two categories with none, and
-/// LVIS frequencies and image lists, so the same data serves both protocols.
+/// area range, an image with no annotations, two categories with none, LVIS
+/// frequencies and image lists, and Open Images group-of boxes and a class
+/// tree, so the same data serves every protocol. In the tree, c1 and c2 are
+/// under c3, which is under c6, and c4 is under a group that is no category.
 fn ground_truth(seed: u64) -> COCO {
     let mut rng = StdRng::seed_from_u64(seed);
     let images: Vec<Image> = (1..=40)
@@ -36,6 +41,9 @@ fn ground_truth(seed: u64) -> COCO {
             id,
             name: format!("c{id}"),
             frequency: Some(["r", "c", "f"][id as usize % 3].into()),
+            supercategory: [(1, "c3"), (2, "c3"), (3, "c6"), (4, "group")]
+                .iter()
+                .find_map(|&(child, parent)| (child == id).then(|| parent.into())),
             ..Default::default()
         })
         .collect();
@@ -51,6 +59,7 @@ fn ground_truth(seed: u64) -> COCO {
                 bbox: Some([x, y, w, h]),
                 area: Some(w * h),
                 iscrowd: rng.random_bool(0.05),
+                is_group_of: Some(annotations.len() % 6 == 0),
                 ..Default::default()
             });
         }
@@ -107,13 +116,19 @@ fn detections(gt: &COCO, seed: u64, n: usize) -> Vec<Annotation> {
         .collect()
 }
 
-fn batch_report(gt: COCO, dets: Vec<Annotation>, iou_type: IouType, mode: EvalMode) -> EvalReport {
+/// The batch evaluator over `gt` and `dets`, not yet run. Under Open Images,
+/// it reads the class tree off the supercategories.
+fn batch(gt: COCO, dets: Vec<Annotation>, iou_type: IouType, mode: EvalMode) -> COCOeval {
     let dt = gt.load_res_anns(dets).unwrap();
-    let mut ev = match mode {
+    match mode {
         EvalMode::Coco => COCOeval::new(gt, dt, iou_type),
         EvalMode::Lvis => COCOeval::new_lvis(gt, dt, iou_type),
-        EvalMode::OpenImages => unreachable!(),
-    };
+        EvalMode::OpenImages => COCOeval::new_oid(gt, dt, None),
+    }
+}
+
+fn batch_report(gt: COCO, dets: Vec<Annotation>, iou_type: IouType, mode: EvalMode) -> EvalReport {
+    let mut ev = batch(gt, dets, iou_type, mode);
     ev.evaluate().unwrap();
     ev.accumulate();
     ev.summarize_lines();
@@ -157,7 +172,7 @@ fn on_images(dets: &[Annotation], ids: &[u64]) -> Predictions {
 
 #[test]
 fn one_update_is_cocoeval() {
-    for mode in [EvalMode::Coco, EvalMode::Lvis] {
+    for mode in PROTOCOLS {
         for seed in 0..3 {
             let gt = ground_truth(seed);
             let dets = detections(&gt, seed + 100, 500);
@@ -179,15 +194,17 @@ fn one_update_is_cocoeval() {
 fn batches_in_any_order_are_one_update() {
     let gt = ground_truth(7);
     let dets = detections(&gt, 8, 600);
-    let want = batch_report(gt.clone(), dets.clone(), IouType::Bbox, EvalMode::Coco);
     let chunks: Vec<Vec<u64>> = vec![(1..=13).collect(), (14..=27).collect(), (28..=40).collect()];
     let parts = split(&gt, &chunks);
-    for order in [[0, 1, 2], [2, 0, 1]] {
-        let mut ev = native(IouType::Bbox, EvalMode::Coco);
-        for i in order {
-            ev.update(&parts[i], &on_images(&dets, &chunks[i])).unwrap();
+    for mode in PROTOCOLS {
+        let want = batch_report(gt.clone(), dets.clone(), IouType::Bbox, mode);
+        for order in [[0, 1, 2], [2, 0, 1]] {
+            let mut ev = native(IouType::Bbox, mode);
+            for i in order {
+                ev.update(&parts[i], &on_images(&dets, &chunks[i])).unwrap();
+            }
+            assert_same_report(&ev.compute().unwrap(), &want);
         }
-        assert_same_report(&ev.compute().unwrap(), &want);
     }
 }
 
@@ -408,40 +425,41 @@ fn compute_before_an_update_is_a_call_order_error() {
 fn merged_shards_and_restored_states_are_one_run() {
     let gt = ground_truth(9);
     let dets = detections(&gt, 10, 500);
-    let want = batch_report(gt.clone(), dets.clone(), IouType::Bbox, EvalMode::Coco);
     let chunks: Vec<Vec<u64>> = vec![(1..=20).collect(), (21..=40).collect()];
     let parts = split(&gt, &chunks);
-    let shard = |i: usize| {
-        let mut ev = native(IouType::Bbox, EvalMode::Coco);
-        ev.update(&parts[i], &on_images(&dets, &chunks[i])).unwrap();
-        ev
-    };
-    let mut merged = shard(0);
-    merged.merge(shard(1)).unwrap();
-    assert_same_report(&merged.compute().unwrap(), &want);
+    for mode in PROTOCOLS {
+        let want = batch_report(gt.clone(), dets.clone(), IouType::Bbox, mode);
+        let shard = |i: usize| {
+            let mut ev = native(IouType::Bbox, mode);
+            ev.update(&parts[i], &on_images(&dets, &chunks[i])).unwrap();
+            ev
+        };
+        let mut merged = shard(0);
+        merged.merge(shard(1)).unwrap();
+        assert_same_report(&merged.compute().unwrap(), &want);
 
-    // A shard that saw nothing merges either way.
-    let mut empty = native(IouType::Bbox, EvalMode::Coco);
-    empty.merge(merged.clone()).unwrap();
-    assert_same_report(&empty.compute().unwrap(), &want);
-    merged.merge(native(IouType::Bbox, EvalMode::Coco)).unwrap();
-    assert_same_report(&merged.compute().unwrap(), &want);
+        // A shard that saw nothing merges either way.
+        let mut empty = native(IouType::Bbox, mode);
+        empty.merge(merged.clone()).unwrap();
+        assert_same_report(&empty.compute().unwrap(), &want);
+        merged.merge(native(IouType::Bbox, mode)).unwrap();
+        assert_same_report(&merged.compute().unwrap(), &want);
 
-    // Bytes restore the same run, and an unused evaluator restores unused.
-    let restored = DetectionEval::from_bytes(&merged.to_bytes()).unwrap();
-    assert_same_report(&restored.compute().unwrap(), &want);
-    let blank =
-        DetectionEval::from_bytes(&native(IouType::Bbox, EvalMode::Coco).to_bytes()).unwrap();
-    assert!(blank.categories().is_none());
-    assert!(matches!(blank.compute(), Err(Error::InvalidState(_))));
-    assert!(DetectionEval::from_bytes(b"HCSEnot a state").is_err());
+        // Bytes restore the same run, and an unused evaluator restores unused.
+        let restored = DetectionEval::from_bytes(&merged.to_bytes()).unwrap();
+        assert_same_report(&restored.compute().unwrap(), &want);
+        let blank = DetectionEval::from_bytes(&native(IouType::Bbox, mode).to_bytes()).unwrap();
+        assert!(blank.categories().is_none());
+        assert!(matches!(blank.compute(), Err(Error::InvalidState(_))));
+        assert!(DetectionEval::from_bytes(b"HCSEnot a state").is_err());
 
-    // Different configurations do not merge.
-    let mut other = native(IouType::Bbox, EvalMode::Coco);
-    let mut params = EvalMode::Coco.default_params(IouType::Bbox);
-    params.max_dets = vec![1, 10, 50];
-    let mismatched = DetectionEval::new(params, EvalMode::Coco, None).unwrap();
-    assert!(other.merge(mismatched).is_err());
+        // Different configurations do not merge.
+        let mut other = native(IouType::Bbox, mode);
+        let mut params = mode.default_params(IouType::Bbox);
+        params.max_dets = vec![1, 10, 50];
+        let mismatched = DetectionEval::new(params, mode, None).unwrap();
+        assert!(other.merge(mismatched).is_err());
+    }
 }
 
 #[test]
@@ -483,16 +501,267 @@ fn compute_leaves_the_evaluator_open_to_updates() {
     assert_same_report(&ev.compute().unwrap(), &want);
 }
 
+// --- Open Images: the class tree -----------------------------------------------
+
+/// The Open Images defaults, with predictions expanded too when `expand_dt`.
+fn oid_params(expand_dt: bool) -> Params {
+    let mut params = EvalMode::OpenImages.default_params(IouType::Bbox);
+    params.expand_dt = expand_dt;
+    params
+}
+
+/// The batch evaluator's report under an Open Images hierarchy.
+fn oid_report(gt: &COCO, dets: &[Annotation], tree: &Hierarchy, expand_dt: bool) -> EvalReport {
+    let dt = gt.load_res_anns(dets.to_vec()).unwrap();
+    let mut ev = COCOeval::new_oid(gt.clone(), dt, Some(tree.clone()));
+    ev.params.expand_dt = expand_dt;
+    ev.evaluate().unwrap();
+    ev.accumulate();
+    ev.summarize_lines();
+    ev.report().unwrap()
+}
+
+/// The parents added to a class list are read wherever the list came from: the
+/// constructor, a dataset, or the images of a loop.
 #[test]
-fn open_images_is_refused_for_now() {
-    let err = DetectionEval::new(
-        EvalMode::OpenImages.default_params(IouType::Bbox),
+fn open_images_reads_the_parents_added_to_the_class_list() {
+    let gt = ground_truth(61);
+    let dets = on_known_images(&gt, 62, 600);
+    // c1 gains a second parent, c5, and a group above it.
+    let dataset = data::Dataset::from_records(gt.dataset.clone()).unwrap();
+    let classes = (dataset.classes()).with_parents([("c1", "c5"), ("group", "all")]);
+    let dataset = Arc::new(dataset.with_classes(classes.clone()).unwrap());
+    let (group, all) = (u64::MAX - 1, u64::MAX - 2);
+    let parents = [
+        (1, vec![3, 5]),
+        (2, vec![3]),
+        (3, vec![6]),
+        (4, vec![group]),
+        (group, vec![all]),
+    ];
+    let mut tree = Hierarchy::from_parents(parents.into());
+    tree.virtual_names = [(group, "group".into()), (all, "all".into())].into();
+    assert_eq!(Hierarchy::from_classes(&classes), tree);
+
+    for expand_dt in [false, true] {
+        let want = oid_report(&gt, &dets, &tree, expand_dt);
+        assert!(want.metrics["AP"] > Some(0.1), "{:?}", want.metrics);
+        assert!(want.per_class.contains_key("all"));
+        let bare = Hierarchy::from_categories(&gt.dataset.categories);
+        let without = oid_report(&gt, &dets, &bare, expand_dt);
+        assert_ne!(without.metrics["AP"], want.metrics["AP"]);
+
+        let params = oid_params(expand_dt);
+        let mode = EvalMode::OpenImages;
+        let mut given = DetectionEval::with_classes(params.clone(), mode, &classes).unwrap();
+        for ids in [(21..=40).collect::<Vec<u64>>(), (1..=20).collect()] {
+            let part = &split(&gt, std::slice::from_ref(&ids))[0];
+            given.update(part, &on_images(&dets, &ids)).unwrap();
+        }
+        assert_same_report(&given.compute().unwrap(), &want);
+
+        let mut whole = DetectionEval::new(params.clone(), mode, None).unwrap();
+        let pred = Predictions::from_records(dets.clone()).unwrap();
+        whole
+            .update_columns(&Arc::new(dataset.ground_truth()), pred)
+            .unwrap();
+        assert_same_report(&whole.compute().unwrap(), &want);
+
+        let mut looped = DetectionEval::new(params, mode, None).unwrap();
+        for (batch, images) in (bare_items(&gt, &dets).chunks(9)).zip(dataset.images().chunks(9)) {
+            let updates: Vec<ImageUpdate<'_>> = (batch.iter().zip(images))
+                .map(|((gt, pred), image)| ImageUpdate::new(gt, pred).image(image))
+                .collect();
+            looped
+                .update_images(&updates, Some(dataset.classes()))
+                .unwrap();
+        }
+        assert_same_report(&looped.compute().unwrap(), &want);
+
+        let restored = DetectionEval::from_bytes(&looped.to_bytes()).unwrap();
+        assert_same_report(&restored.compute().unwrap(), &want);
+        // The restored evaluator still knows the tree: it matches the same
+        // images again to the same report.
+        let mut again = restored;
+        again
+            .update_columns(&Arc::new(dataset.ground_truth()), lent(dets.clone()))
+            .unwrap();
+        assert_same_report(&again.compute().unwrap(), &want);
+    }
+}
+
+/// Two evaluators with different trees score different metrics.
+#[test]
+fn open_images_evaluators_with_different_trees_do_not_mix() {
+    let gt = ground_truth(63);
+    let dets = on_known_images(&gt, 64, 300);
+    let classes = data::Classes::from_categories(gt.dataset.categories.clone()).unwrap();
+    // The same classes and the same groups, so only the tree differs.
+    let other = classes.with_parents([("c5", "c6")]);
+    let run = |classes| {
+        let mode = EvalMode::OpenImages;
+        let mut ev = DetectionEval::with_classes(oid_params(false), mode, classes).unwrap();
+        let pred = Predictions::from_records(dets.clone()).unwrap();
+        ev.update(&Arc::new(gt.clone()), &pred).unwrap();
+        ev
+    };
+    let (mut ours, theirs) = (run(&classes), run(&other));
+    let refused = |e: Error| match e {
+        Error::InvalidInput(why) => assert!(why.contains("hierarch"), "{why}"),
+        e => panic!("{e:?}"),
+    };
+    refused(ours.compare(&theirs, &CompareOpts::default()).unwrap_err());
+    refused(ours.merge(theirs).unwrap_err());
+    ours.merge(run(&classes)).unwrap();
+}
+
+/// With no classes anywhere there is no tree, and each label is a class.
+#[test]
+fn open_images_without_classes_infers_them() {
+    let mut gt = ground_truth(65);
+    let dets = on_known_images(&gt, 66, 300);
+    for category in &mut gt.dataset.categories {
+        category.supercategory = None;
+    }
+    let gt = COCO::from_dataset(gt.dataset.clone());
+    let want = batch_report(
+        gt.clone(),
+        dets.clone(),
+        IouType::Bbox,
         EvalMode::OpenImages,
-        None,
-    )
-    .err()
-    .unwrap();
-    assert!(matches!(err, Error::InvalidInput(_)));
+    );
+    let mut ev = native(IouType::Bbox, EvalMode::OpenImages);
+    feed(&mut ev, &bare_items(&gt, &dets), 11);
+    assert_eq!(ev.compute().unwrap().metrics, want.metrics);
+}
+
+#[test]
+fn open_images_evaluates_boxes() {
+    for iou_type in [IouType::Segm, IouType::Keypoints, IouType::Obb] {
+        let params = EvalMode::OpenImages.default_params(iou_type);
+        let err = DetectionEval::new(params, EvalMode::OpenImages, None)
+            .err()
+            .unwrap();
+        assert!(matches!(err, Error::InvalidInput(_)));
+    }
+}
+
+// --- Keypoint sigmas -----------------------------------------------------------
+
+/// `rows` with only the first `k` of their keypoints.
+fn first_keypoints(rows: &[Annotation], k: usize) -> Vec<Annotation> {
+    let mut rows = rows.to_vec();
+    for row in &mut rows {
+        if let Some(keypoints) = &mut row.keypoints {
+            keypoints.truncate(3 * k);
+        }
+    }
+    rows
+}
+
+/// Another skeleton takes its own sigmas, and the numbers are `COCOeval`'s
+/// under the same ones.
+#[test]
+fn a_keypoint_run_takes_the_sigmas_of_its_skeleton() {
+    let gt = ground_truth(67);
+    let dets = first_keypoints(&posed(on_known_images(&gt, 68, 500)), 5);
+    let mut dataset = gt.dataset.clone();
+    dataset.annotations = first_keypoints(&posed(dataset.annotations), 5);
+    for ann in &mut dataset.annotations {
+        ann.num_keypoints = Some(5);
+    }
+    let gt = COCO::from_dataset(dataset);
+    let pred = || Predictions::from_records(dets.clone()).unwrap();
+
+    let report = |sigmas: &[f64]| {
+        let mut params = Params::new(IouType::Keypoints);
+        params.kpt_oks_sigmas = sigmas.to_vec();
+        let dt = gt.load_res_anns(dets.clone()).unwrap();
+        let mut batch = COCOeval::new(gt.clone(), dt, IouType::Keypoints);
+        batch.params.kpt_oks_sigmas = sigmas.to_vec();
+        batch.evaluate().unwrap();
+        batch.accumulate();
+        batch.summarize_lines();
+        let mut ev = DetectionEval::new(params, EvalMode::Coco, None).unwrap();
+        ev.update(&Arc::new(gt.clone()), &pred()).unwrap();
+        let ev = DetectionEval::from_bytes(&ev.to_bytes()).unwrap();
+        assert_same_report(&ev.compute().unwrap(), &batch.report().unwrap());
+        ev.compute().unwrap().metrics["AP"].unwrap()
+    };
+    assert!(report(&[0.02; 5]) < report(&[0.2; 5]));
+
+    // Under COCO's 17 the run would go on, and score a skeleton it is not.
+    let refused = |result: hotcoco::error::Result<Vec<String>>, who: &str| match result {
+        Err(Error::InvalidInput(why)) => {
+            assert!(
+                why.starts_with(who) && why.contains("5 keypoint(s)"),
+                "{why}"
+            );
+        }
+        other => panic!("{other:?}"),
+    };
+    let coco = || native(IouType::Keypoints, EvalMode::Coco);
+    let shared = Arc::new(gt.clone());
+    refused(coco().update(&shared, &pred()), "the ground truth has");
+    let bare = Arc::new(COCO::from_dataset(Dataset {
+        annotations: Vec::new(),
+        ..gt.dataset.clone()
+    }));
+    refused(coco().update(&bare, &pred()), "the predictions have");
+    refused(
+        coco().update(&bare, &lent(dets.clone())),
+        "the predictions have",
+    );
+    let dataset = Arc::new(data::Dataset::from_records(gt.dataset.clone()).unwrap());
+    let columns = Arc::new(dataset.ground_truth());
+    refused(
+        coco().update_columns(&columns, pred()),
+        "the ground truth has",
+    );
+    let columns = |n: usize| {
+        ObjectColumns::new(vec![1])
+            .keypoints(vec![[1.0, 1.0, 2.0].repeat(n)])
+            .scores(vec![0.5])
+    };
+    let truth = |n: usize| {
+        let mut columns = columns(n).areas(vec![9.0]);
+        columns.scores = None;
+        data::Annotations::from_columns(columns).unwrap()
+    };
+    let guess = |n: usize| data::Predictions::from_columns(columns(n)).unwrap();
+    for (gt, pred, who) in [
+        (truth(5), guess(17), "gt[0] has"),
+        (truth(17), guess(5), "pred[0] has"),
+    ] {
+        let update = [ImageUpdate::new(&gt, &pred)];
+        refused(coco().update_images(&update, None), who);
+    }
+    // Nor would the keypoints past the last sigma say that they are left out.
+    let mut params = Params::new(IouType::Keypoints);
+    params.kpt_oks_sigmas = vec![0.1; 4];
+    let mut four = DetectionEval::new(params, EvalMode::Coco, None).unwrap();
+    refused(four.update(&shared, &pred()), "the ground truth has");
+}
+
+#[test]
+fn a_sigma_is_a_positive_number() {
+    for sigmas in [
+        vec![],
+        vec![0.1, 0.0],
+        vec![-0.1],
+        vec![f64::NAN],
+        vec![f64::INFINITY],
+    ] {
+        let new = |iou_type| {
+            let mut params = Params::new(iou_type);
+            params.kpt_oks_sigmas.clone_from(&sigmas);
+            DetectionEval::new(params, EvalMode::Coco, None)
+        };
+        let err = new(IouType::Keypoints).err().unwrap();
+        assert!(matches!(err, Error::InvalidInput(_)), "{sigmas:?}");
+        // No other run reads them.
+        assert!(new(IouType::Bbox).is_ok());
+    }
 }
 
 // --- update_images: a batch given image by image -----------------------------
@@ -514,6 +783,7 @@ fn bare_items(gt: &COCO, dets: &[Annotation]) -> Vec<(data::Annotations, data::P
                     BoxFormat::Xywh,
                 )
                 .crowd(rows.iter().map(|a| a.iscrowd).collect())
+                .group_of(rows.iter().map(|a| a.is_group_of.unwrap()).collect())
                 .areas(rows.iter().map(|a| a.area.unwrap()).collect());
             let rows: Vec<&Annotation> = dets.iter().filter(|d| d.image_id == image.id).collect();
             let pred = ObjectColumns::new(rows.iter().map(|d| d.category_id).collect())
@@ -567,8 +837,8 @@ fn images_given_one_by_one_are_the_whole_dataset() {
 }
 
 #[test]
-fn images_given_with_their_facts_are_the_whole_dataset_in_both_protocols() {
-    for mode in [EvalMode::Coco, EvalMode::Lvis] {
+fn images_given_with_their_facts_are_the_whole_dataset_in_every_protocol() {
+    for mode in PROTOCOLS {
         let gt = ground_truth(23);
         let dets = on_known_images(&gt, 24, 600);
         let want = batch_report(gt.clone(), dets.clone(), IouType::Bbox, mode);
@@ -972,7 +1242,7 @@ fn a_side_without_the_column_its_geometry_reads_is_refused() {
             c = c.masks(data::Masks::from_rows(&[1, 1, 1, 1], 1, 2, 2).unwrap());
         }
         if keypoints {
-            c = c.keypoints(vec![vec![1.0, 1.0, 2.0]]);
+            c = c.keypoints(vec![[1.0, 1.0, 2.0].repeat(17)]);
         }
         c
     };
@@ -1648,12 +1918,7 @@ fn predictions_that_lend_their_keypoints_are_the_run_over_their_records() {
 
 /// The batch evaluator over `gt` and `dets`, evaluated and accumulated.
 fn batch_eval(gt: &COCO, dets: &[Annotation], mode: EvalMode, img_ids: &[u64]) -> COCOeval {
-    let dt = gt.load_res_anns(dets.to_vec()).unwrap();
-    let mut ev = match mode {
-        EvalMode::Coco => COCOeval::new(gt.clone(), dt, IouType::Bbox),
-        EvalMode::Lvis => COCOeval::new_lvis(gt.clone(), dt, IouType::Bbox),
-        EvalMode::OpenImages => unreachable!(),
-    };
+    let mut ev = batch(gt.clone(), dets.to_vec(), IouType::Bbox, mode);
     ev.params.img_ids = img_ids.to_vec();
     ev.evaluate().unwrap();
     ev.accumulate();
@@ -1677,7 +1942,7 @@ fn json(value: impl serde::Serialize) -> serde_json::Value {
 
 #[test]
 fn the_analyses_of_the_matches_are_the_batch_evaluators() {
-    for mode in [EvalMode::Coco, EvalMode::Lvis] {
+    for mode in PROTOCOLS {
         let gt = ground_truth(31);
         let (first, second) = (detections(&gt, 32, 500), detections(&gt, 33, 500));
         let (ev, batch) = (fed(&gt, &first, mode), batch_eval(&gt, &first, mode, &[]));
@@ -1695,7 +1960,13 @@ fn the_analyses_of_the_matches_are_the_batch_evaluators() {
             );
         }
 
-        for (n_bins, thr) in [(10, 0.5), (4, 0.75)] {
+        // The Open Images grid is 0.5 alone.
+        let other = if mode == EvalMode::OpenImages {
+            0.5
+        } else {
+            0.75
+        };
+        for (n_bins, thr) in [(10, 0.5), (4, other)] {
             let want = batch.calibration(n_bins, thr).unwrap();
             assert!(want.ece > 0.0 && want.per_category.len() > 1);
             assert_eq!(json(ev.calibration(n_bins, thr).unwrap()), json(want));
@@ -1980,7 +2251,10 @@ fn masked(gt: &COCO, dets: &[Annotation]) -> (COCO, Vec<Annotation>) {
 #[test]
 fn the_analyses_of_the_inputs_are_the_batch_evaluators() {
     for iou_type in [IouType::Bbox, IouType::Segm] {
-        for mode in [EvalMode::Coco, EvalMode::Lvis] {
+        for mode in PROTOCOLS {
+            if mode == EvalMode::OpenImages && iou_type != IouType::Bbox {
+                continue;
+            }
             let gt = ground_truth(51);
             // An image the ground truth lacks is dropped with its rows, which
             // a batch evaluator does by not evaluating it.
@@ -1991,12 +2265,8 @@ fn the_analyses_of_the_inputs_are_the_batch_evaluators() {
             } else {
                 (gt, dets)
             };
-            let batch = |dets: &[Annotation]| {
-                let dt = gt.load_res_anns(dets.to_vec()).unwrap();
-                let mut ev = COCOeval::new(gt.clone(), dt, iou_type);
-                if mode == EvalMode::Lvis {
-                    ev = COCOeval::new_lvis(gt.clone(), ev.coco_dt().clone(), iou_type);
-                }
+            let batch = |gt: &COCO, dets: &[Annotation]| {
+                let mut ev = batch(gt.clone(), dets.to_vec(), iou_type, mode);
                 ev.evaluate().unwrap();
                 batch_input_analyses(&ev)
             };
@@ -2008,18 +2278,24 @@ fn the_analyses_of_the_inputs_are_the_batch_evaluators() {
                     &Predictions::from_records(dets.clone()).unwrap(),
                 )
                 .unwrap();
-            let want = batch(&dets);
+            let want = batch(&gt, &dets);
             assert_eq!(input_analyses(&whole), want, "{iou_type:?} {mode:?}");
             assert!(want[2]["counts"]["Loc"].as_u64() > Some(0), "{}", want[2]);
             assert!(want[3]["label_errors"][0].is_object());
 
             let chunks: Vec<Vec<u64>> =
                 vec![(30..=40).collect(), (1..=11).collect(), (12..=29).collect()];
-            let ordered: Vec<Annotation> = (chunks.iter())
-                .flat_map(|ids| dets.iter().filter(|d| ids.contains(&d.image_id)))
-                .cloned()
-                .collect();
-            let want = batch(&ordered);
+            let ordered = |rows: &[Annotation]| -> Vec<Annotation> {
+                (chunks.iter())
+                    .flat_map(|ids| rows.iter().filter(|a| ids.contains(&a.image_id)))
+                    .cloned()
+                    .collect()
+            };
+            // The ground truth too: an Open Images box's copies under the
+            // classes above its own are numbered in the order of the boxes.
+            let mut dataset = gt.dataset.clone();
+            dataset.annotations = ordered(&dataset.annotations);
+            let want = batch(&COCO::from_dataset(dataset), &ordered(&dets));
             let parts = split(&gt, &chunks);
             let mut looped = keeping(&gt, iou_type, mode);
             for (part, ids) in parts.iter().zip(&chunks) {

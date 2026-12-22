@@ -8,7 +8,9 @@ the data classes themselves. The Rust gate (``crates/hotcoco/tests/integration/d
 compares whole reports; this file checks the Python surface over the same rule.
 """
 
+import contextlib
 import copy
+import io
 import json
 import pickle
 import random
@@ -338,13 +340,28 @@ def test_per_class_rows_are_the_means_of_pycocotools_arrays(max_dets):
         ({"max_dets": []}, "max_dets is empty"),
         ({"area_ranges": {}}, "area_ranges is empty"),
         ({"area_ranges": {"all": (10.0, 1.0)}}, "lower bound"),
-        ({"protocol": "voc"}, "protocol"),
-        ({"protocol": "openimages"}, "Open Images"),
+        ({"protocol": "voc"}, 'protocol must be "coco", "lvis", or "openimages"'),
+        ({"geometry": "mask", "protocol": "openimages"}, "Open Images protocol evaluates boxes, not mask"),
+        ({"expand_dt": True}, 'expand_dt is read by protocol="openimages" only'),
+        ({"kpt_oks_sigmas": [0.1]}, 'kpt_oks_sigmas is read by geometry="keypoints" only'),
+        ({"geometry": "keypoints", "kpt_oks_sigmas": []}, "kpt_oks_sigmas is empty"),
+        ({"geometry": "keypoints", "kpt_oks_sigmas": [0.1, 0.0]}, "kpt_oks_sigmas must be positive"),
+        ({"geometry": "keypoints", "kpt_oks_sigmas": [-0.1]}, "kpt_oks_sigmas must be positive"),
+        ({"geometry": "keypoints", "kpt_oks_sigmas": [float("nan")]}, "kpt_oks_sigmas must be positive"),
     ],
 )
 def test_a_configuration_no_evaluation_can_run_is_a_value_error(kwargs, match):
     with pytest.raises(ValueError, match=match):
-        detection.DetectionEval("box", **kwargs)
+        detection.DetectionEval(**{"geometry": "box", **kwargs})
+
+
+def test_an_option_left_at_its_default_goes_with_every_run():
+    """So that one call can pass a config through."""
+    detection.DetectionEval("box", expand_dt=False, kpt_oks_sigmas=None)
+    with pytest.raises(TypeError, match="expand_dt"):
+        detection.DetectionEval("box", protocol="openimages", expand_dt="yes")  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="kpt_oks_sigmas"):
+        detection.DetectionEval("keypoints", kpt_oks_sigmas="body")
 
 
 @pytest.mark.filterwarnings("ignore::hotcoco.DatasetWarning")
@@ -529,6 +546,7 @@ def per_image(gt, dets, form, geometry="box"):
             "labels": np.array([a["category_id"] for a in anns], dtype=np.int64),
             "iscrowd": np.array([a["iscrowd"] for a in anns], dtype=np.int64),
             "area": np.array([a["area"] for a in anns], dtype=np.float64),
+            "group_of": np.array([a.get("is_group_of", False) for a in anns], dtype=bool),
         }
         output = {
             "boxes": np.array([corners(d["bbox"]) for d in preds], dtype=np.float64).reshape(-1, 4),
@@ -540,7 +558,12 @@ def per_image(gt, dets, form, geometry="box"):
         if form == "types":
             masks = {"masks": truth["masks"]} if geometry == "mask" else {}
             truth = hotcoco.Annotations(
-                xyxy=truth["boxes"], labels=truth["labels"], crowd=truth["iscrowd"], area=truth["area"], **masks
+                xyxy=truth["boxes"],
+                labels=truth["labels"],
+                crowd=truth["iscrowd"],
+                area=truth["area"],
+                group_of=truth["group_of"],
+                **masks,
             )
             masks = {"masks": output["masks"]} if geometry == "mask" else {}
             output = Predictions(xyxy=output["boxes"], labels=output["labels"], scores=output["scores"], **masks)
@@ -999,7 +1022,7 @@ def test_a_side_without_the_column_its_geometry_reads_is_a_value_error():
     output = Predictions(labels=[1], xyxy=[[0, 0, 2, 2]], scores=[0.5])
     mask = np.ones((1, 2, 2), dtype=bool)
     masked = Predictions(labels=[1], masks=mask, scores=[0.5])
-    points = np.array([[[1.0, 1.0, 2.0]]])
+    points = np.ones((1, 17, 3))
 
     def update(geometry, gt, pred):
         ev = detection.DetectionEval(geometry)
@@ -1179,7 +1202,14 @@ def test_a_mask_of_another_size_than_its_image_is_refused_on_every_path():
 
 @pytest.mark.parametrize(
     ("key", "read"),
-    [("crowd", "iscrowd"), ("xyxy", "boxes"), ("bbox", "boxes"), ("score", "scores"), ("label", "labels")],
+    [
+        ("crowd", "iscrowd"),
+        ("xyxy", "boxes"),
+        ("bbox", "boxes"),
+        ("score", "scores"),
+        ("label", "labels"),
+        ("is_group_of", "group_of"),
+    ],
 )
 def test_a_dict_key_spelled_as_a_column_is_refused_not_ignored(key, read):
     """``crowd`` for ``iscrowd`` used to be ignored with the unknown keys, and
@@ -1202,6 +1232,183 @@ def test_a_warning_on_the_native_path_names_no_method_of_the_shim():
         detection.DetectionEval("box").update(gt, stray)
     assert caught and all("load_res" not in str(w.message) for w in caught)
     assert any("image_id 77" in str(w.message) for w in caught)
+
+
+# --- Open Images ------------------------------------------------------------------
+
+
+def open_images_case(seed):
+    """Classes under classes, one under a group that is no class, and group-of boxes."""
+    gt, dets = box_case(seed)
+    above = {1: "c5", 2: "c5", 5: "c6", 4: "group"}
+    gt["categories"] = [{**c, "supercategory": above.get(c["id"], "")} for c in gt["categories"]]
+    for ann in gt["annotations"]:
+        ann["is_group_of"] = ann["id"] % 5 == 0
+    # Copies of a detection are ranked as they are fed, so in image order.
+    return gt, sorted(dets, key=lambda d: d["image_id"])
+
+
+def legacy_scores(ev):
+    """The metrics and per-class rows of a run ``COCOeval``, with its -1 for
+    "not computed" read as None."""
+
+    def read(row):
+        return {name: None if value == -1.0 else value for name, value in row.items()}
+
+    report = ev.report()
+    return read(report["metrics"]), {name: read(row) for name, row in report["per_class"].items()}
+
+
+def open_images_run(gt, dets, expand_dt=False, hierarchy=None):
+    coco = COCO(copy.deepcopy(gt))
+    ev = COCOeval(coco, coco.loadRes(copy.deepcopy(dets)), "bbox", oid_style=True, hierarchy=hierarchy)
+    ev.params.expand_dt = expand_dt
+    ev.evaluate()
+    ev.accumulate()
+    ev.summary_lines()
+    return ev
+
+
+@pytest.mark.parametrize("how", ["whole", "datasets", "types", "dicts", "pickled", "merged"])
+@pytest.mark.parametrize("expand_dt", [False, True])
+@pytest.mark.filterwarnings("ignore::hotcoco.ReferenceDeviationWarning")
+def test_open_images_is_cocoeval_in_oid_mode(expand_dt, how):
+    gt, dets = open_images_case(90)
+    classes = Dataset.from_dict(gt).classes
+
+    def fresh():
+        return detection.DetectionEval("box", protocol="openimages", classes=classes, expand_dt=expand_dt)
+
+    ev = fresh()
+    if how == "whole":
+        ev = detection.DetectionEval("box", protocol="openimages", expand_dt=expand_dt)
+        ev.update(Dataset.from_dict(gt), Predictions.from_records(dets))
+    elif how in ("types", "dicts"):
+        fed_in_batches(ev, *per_image(gt, dets, how), 4)
+    else:
+        for part in batches(gt, dets, CHUNKS):
+            shard = fresh() if how == "merged" else ev
+            shard.update(*part)
+            if how == "merged":
+                ev.merge(pickle.loads(pickle.dumps(shard)))
+    if how == "pickled":
+        ev = pickle.loads(pickle.dumps(ev))
+
+    want = open_images_run(gt, dets, expand_dt)
+    report = ev.compute()
+    assert (report.metrics, report.per_class) == legacy_scores(want)
+    assert report.deviations == want.results()["reference_deviations"]
+    assert {"c5", "c6", "group"} <= set(report.per_class)
+    assert report.metrics["AP"] != open_images_run(gt, dets, not expand_dt).stats[0]
+    assert (ev.protocol, ev.classes) == ("openimages", classes)
+    if how == "whole":
+        assert ev.f_scores()["F1_50"] == want.f_scores()["F1_50"] and ev.f_scores()["F1_75"] is None
+        assert ev.calibration() == want.calibration()
+        assert plain(ev.confusion_matrix()) == plain(want.confusion_matrix())
+        assert ev.tide_errors() == want.tide_errors()
+
+
+@pytest.mark.filterwarnings("ignore::hotcoco.ReferenceDeviationWarning")
+def test_open_images_reads_the_class_tree_from_the_classes(tmp_path):
+    """A hierarchy file added to the class list is that file's ``Hierarchy``,
+    a class with two parents included."""
+    gt, dets = box_case(91)
+    tree = {
+        "LabelName": "/m/0",
+        "Subcategory": [
+            {"LabelName": "/m/5", "Subcategory": [{"LabelName": "/m/1"}, {"LabelName": "/m/2"}]},
+            {"LabelName": "/m/6", "Subcategory": [{"LabelName": "/m/1"}, {"LabelName": "/m/9"}]},
+        ],
+    }
+    path, names = tmp_path / "tree.json", tmp_path / "names.csv"
+    path.write_text(json.dumps(tree))
+    names.write_text("".join(f"/m/{c},c{c}\n" for c in range(1, 7)))
+    hierarchy = hotcoco.Hierarchy.from_file(str(path), label_to_id={f"/m/{c}": c for c in range(1, 7)})
+    want = legacy_scores(open_images_run(gt, dets, hierarchy=hierarchy))
+
+    data = Dataset.from_dict(gt)
+    classes = data.classes.with_oid_hierarchy(path, names)
+    assert classes[1].parents == ["c5", "c6"] and classes[5].parents == []
+    ev = detection.DetectionEval("box", protocol="openimages", classes=classes)
+    ev.update(data, Predictions.from_records(dets))
+    report = ev.compute()
+    assert (report.metrics, report.per_class) == want
+    assert detection.DetectionEval("box", protocol="openimages", classes=ev.classes).classes[1].parents == ["c5", "c6"]
+
+    flat = detection.DetectionEval("box", protocol="openimages", classes=data.classes)
+    flat.update(data, Predictions.from_records(dets))
+    assert flat.compute().metrics["AP"] != report.metrics["AP"]
+    with pytest.raises(ValueError, match="hierarchy"):
+        flat.merge(ev)
+
+
+# --- A skeleton of its own ------------------------------------------------------------
+
+
+def keypoint_case(seed, k):
+    """Poses of ``k`` keypoints, and predictions that are the poses moved a little."""
+    rng = np.random.default_rng(seed)
+    images = [{"id": i, "width": 640, "height": 480} for i in range(1, 9)]
+    annotations, dets = [], []
+    for _ in range(40):
+        img, (x, y), size = int(rng.integers(1, 9)), rng.uniform(0, 200, 2), rng.uniform(40, 200)
+        points = np.column_stack([rng.uniform(x, x + size, k), rng.uniform(y, y + size, k), rng.integers(0, 3, k)])
+        shown = int((points[:, 2] > 0).sum())
+        annotations.append(
+            {
+                "id": len(annotations) + 1,
+                "image_id": img,
+                "category_id": 1,
+                "bbox": [float(x), float(y), float(size), float(size)],
+                "area": float(size * size),
+                "iscrowd": 0,
+                "num_keypoints": shown,
+                "keypoints": points.ravel().tolist(),
+            }
+        )
+        moved = points + np.column_stack([rng.normal(0, size / 15, (k, 2)), np.zeros(k)])
+        dets.append(
+            {"image_id": img, "category_id": 1, "keypoints": moved.ravel().tolist(), "score": float(rng.random())}
+        )
+    return {"images": images, "annotations": annotations, "categories": [{"id": 1, "name": "hand"}]}, dets
+
+
+@pytest.mark.parametrize("spell", [list, tuple, np.array])
+@pytest.mark.filterwarnings("ignore::hotcoco.ReferenceDeviationWarning")
+def test_a_skeleton_with_its_own_sigmas_is_pycocotools(spell):
+    gt, dets = keypoint_case(92, 5)
+    sigmas = [0.02, 0.05, 0.1, 0.05, 0.2]
+    pycoco = pytest.importorskip("pycocotools.coco")
+    from pycocotools.cocoeval import COCOeval as PyEval
+
+    with contextlib.redirect_stdout(io.StringIO()):
+        py_gt = pycoco.COCO()
+        py_gt.dataset = copy.deepcopy(gt)
+        py_gt.createIndex()
+        py = PyEval(py_gt, py_gt.loadRes(copy.deepcopy(dets)), "keypoints")
+        py.params.kpt_oks_sigmas = np.array(sigmas)
+        py.evaluate()
+        py.accumulate()
+        py.summarize()
+    report = native_report(gt, dets, "keypoints", kpt_oks_sigmas=spell(sigmas))
+    names = ["AP", "AP50", "AP75", "APm", "APl", "AR", "AR50", "AR75", "ARm", "ARl"]
+    assert report.metrics == pytest.approx(dict(zip(names, py.stats)), abs=1e-12) and 0 < py.stats[0] < 1
+    assert any("sigmas" in line for line in report.deviations)
+    assert report.metrics != native_report(gt, dets, "keypoints", kpt_oks_sigmas=sigmas[::-1]).metrics
+
+
+def test_a_run_whose_sigmas_are_another_skeletons_is_refused():
+    """COCO's 17 sigmas over 5 keypoints used to give a number."""
+    gt, dets = keypoint_case(93, 5)
+    ev = detection.DetectionEval("keypoints")
+    said = r"the ground truth has an object with 5 keypoint\(s\), and kpt_oks_sigmas has 17"
+    with pytest.raises(ValueError, match=said):
+        ev.update(Dataset.from_dict(gt), Predictions.from_records(dets))
+    item = {"labels": [1], "boxes": [[0, 0, 9, 9]], "keypoints": np.ones((1, 17, 3))}
+    with pytest.raises(ValueError, match=r"pred\[0\] has an object with 5"):
+        ev.update([item], [{**item, "scores": [0.5], "keypoints": np.ones((1, 5, 3))}])
+    with pytest.raises(RuntimeError, match="update"):
+        ev.compute()
 
 
 # --- The analyses ---------------------------------------------------------------

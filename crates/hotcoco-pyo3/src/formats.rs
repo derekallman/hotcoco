@@ -8,7 +8,9 @@
 use std::collections::HashMap;
 use std::path::Path;
 
+use hotcoco_core::Error;
 use hotcoco_core::convert::{self, ConvertError};
+use hotcoco_core::data::Classes;
 use hotcoco_core::types::Dataset;
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
@@ -76,6 +78,26 @@ pub(crate) fn read_dota(
 ) -> PyResult<Dataset> {
     py.detach(|| convert::dota_to_coco(dir, names, &image_dims(images_dir)?))
         .map_err(convert_err)
+}
+
+/// `classes` with the parents of the hierarchy file at `path`, whose labels
+/// `class_descriptions` turns into names.
+pub(crate) fn with_oid_hierarchy(
+    py: Python<'_>,
+    classes: &Classes,
+    path: &Path,
+    class_descriptions: Option<&Path>,
+) -> PyResult<Classes> {
+    py.detach(|| {
+        let names = class_descriptions
+            .map(convert::read_class_descriptions)
+            .transpose()?
+            .unwrap_or_default();
+        let json = std::fs::read_to_string(path)
+            .map_err(|e| Error::io(e, format_args!("cannot read {}", path.display())))?;
+        classes.with_oid_hierarchy(&json, &names)
+    })
+    .map_err(to_pyerr)
 }
 
 pub(crate) fn read_oid(

@@ -23,7 +23,7 @@ use hotcoco_core::data::{
     Annotations, Class, ClassFilter, Classes, Column, Dataset, Masks, ObjectColumns, ObjectFilter,
     Predictions, RecordKeys,
 };
-use hotcoco_core::{Annotation, BoxFormat, Category, Error, GroundTruthColumns};
+use hotcoco_core::{Annotation, BoxFormat, Error, GroundTruthColumns};
 
 use crate::convert::{
     NameList, RleDict, as_array, bool_vec, boxes_arg, count_arg, dataset_stats_to_py, dict_list,
@@ -694,14 +694,6 @@ pub(crate) struct PyClasses {
 }
 
 impl PyClasses {
-    /// The class list of category records.
-    pub(crate) fn of(categories: Vec<Category>) -> PyResult<Self> {
-        let inner = Classes::from_categories(categories).map_err(to_pyerr)?;
-        Ok(PyClasses {
-            inner: Arc::new(inner),
-        })
-    }
-
     fn class(&self, id: u64) -> PyClass_ {
         PyClass_ {
             classes: Arc::clone(&self.inner),
@@ -881,6 +873,33 @@ impl PyClasses {
         Ok(PyClasses {
             inner: Arc::new(self.inner.with_parents(edges)),
         })
+    }
+
+    /// The class list with the parents an Open Images hierarchy file gives,
+    /// such as ``bbox_labels_600_hierarchy.json``. The Open Images protocol
+    /// counts a box for every class above its own.
+    ///
+    /// The file names a class by its MID, such as ``/m/0jbk``.
+    /// ``class_descriptions`` is the path of
+    /// ``class-descriptions-boxable.csv``, for a list with display names: the
+    /// file ``Dataset.from_oid`` was given. A class listed under several
+    /// parents has all of them. The outermost node, "Entity" in the files Open
+    /// Images ships, is a parent only when the list has a class of its name.
+    ///
+    /// Raises ``ValueError`` when the file is not a hierarchy, and when it
+    /// names no class of the list.
+    #[pyo3(signature = (path, class_descriptions=None))]
+    fn with_oid_hierarchy(
+        &self,
+        py: Python<'_>,
+        path: PathBuf,
+        class_descriptions: Option<PathBuf>,
+    ) -> PyResult<Self> {
+        formats::with_oid_hierarchy(py, &self.inner, &path, class_descriptions.as_deref()).map(
+            |inner| PyClasses {
+                inner: Arc::new(inner),
+            },
+        )
     }
 
     /// The class list with WordNet entries set: ``mapping`` gives a label its
@@ -1259,6 +1278,9 @@ area : array of float, optional
     The area of each object.
 keypoints : array of shape (n, K, 3), optional
     The keypoints of each object, ``[x, y, visibility]`` each.
+group_of : array of bool, optional
+    Whether each object is an Open Images group-of box, one box around
+    several instances. Default: none is.
 
 Example
 -------
@@ -1289,20 +1311,41 @@ object_methods!(PyAnnotations, "Annotations", {
     #[pyo3(
         signature = (**kwargs),
         text_signature = "(*, labels, xyxy=None, xywh=None, cxcywh=None, masks=None, \
-                          image_ids=None, crowd=None, area=None, keypoints=None)"
+                          image_ids=None, crowd=None, area=None, keypoints=None, group_of=None)"
     )]
     fn new(kwargs: Option<&Bound<'_, PyDict>>) -> PyResult<Self> {
-        let given = Keywords::read("Annotations", &COLUMNS, kwargs)?;
-        Annotations::from_columns(object_columns(&given)?)
+        let mut names = COLUMNS.to_vec();
+        names.push("group_of");
+        let given = Keywords::read("Annotations", &names, kwargs)?;
+        let mut columns = object_columns(&given)?;
+        if let Some(group_of) = given.get("group_of") {
+            let group_of = column_array(group_of, "group_of")?;
+            columns = columns.group_of(flag_vec(&group_of, "group_of")?);
+        }
+        Annotations::from_columns(columns)
             .map(Self::of)
             .map_err(to_pyerr)
+    }
+
+    /// Whether each object is an Open Images group-of box, one box around
+    /// several instances: an ``(n,)`` bool array, or ``None`` when the
+    /// objects do not say.
+    #[getter]
+    fn group_of(&self, py: Python<'_>) -> Option<Py<PyAny>> {
+        // A row that does not say holds the default, `false`.
+        let column = self.inner.group_of()?;
+        Some(
+            PyArray1::from_slice(py, column.values())
+                .into_any()
+                .unbind(),
+        )
     }
 });
 
 #[doc = "A model's objects, as equal-length columns: a whole run's, or one
 image's.
 
-The same columns as ``Annotations``, plus ``scores``. Load a results file,
+The same columns as ``Annotations`` but ``group_of``, plus ``scores``. Load a results file,
 or make them from a model's arrays. The keyword names the box layout:
 ``xyxy=``, ``xywh=``, or ``cxcywh=``. Scores are optional here; an evaluator
 that ranks predictions raises ``ValueError`` without them.

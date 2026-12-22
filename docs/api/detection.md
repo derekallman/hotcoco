@@ -46,6 +46,8 @@ examples. This page is the signatures and return shapes.
         rec_thrs: list[float] | None = None,
         max_dets: Iterable[int] | None = None,
         area_ranges: dict[str, tuple[float, float]] | None = None,
+        kpt_oks_sigmas: list[float] | None = None,
+        expand_dt: bool = False,
         use_cats: bool = True,
         keep_inputs: bool = False,
     )
@@ -54,30 +56,34 @@ examples. This page is the signatures and return shapes.
     | Parameter | Description |
     |---|---|
     | `geometry` | What is matched: `"box"`, `"mask"`, `"keypoints"`, or `"obb"`. The pycocotools words `"bbox"` and `"segm"` raise `ValueError` naming the native one |
-    | `protocol` | `"coco"` or `"lvis"`. Open Images is not supported yet and raises `ValueError`; [`COCOeval`](cocoeval.md) evaluates it |
+    | `protocol` | `"coco"`, `"lvis"`, or `"openimages"`. Open Images evaluates boxes only; see [Open Images](#open-images) |
     | `classes` | A dataset's [`classes`](data.md#classes), or a list of category records. `None` takes them from the data; see [Classes](#classes) |
-    | `iou_thrs` | IoU thresholds. Default `0.50:0.05:0.95` |
+    | `iou_thrs` | IoU thresholds. Default `0.50:0.05:0.95`, or `[0.5]` for Open Images |
     | `rec_thrs` | Recall thresholds AP averages precision over. Default 101 points, `0.00:0.01:1.00` |
-    | `max_dets` | Detections kept per image. Default `[1, 10, 100]`, or `[300]` for LVIS |
-    | `area_ranges` | Name to `(low, high)`. Default `all`, `small`, `medium`, and `large` |
+    | `max_dets` | Detections kept per image. Default `[1, 10, 100]`, `[300]` for LVIS, or `[100]` for Open Images |
+    | `area_ranges` | Name to `(low, high)`. Default `all`, `small`, `medium`, and `large`, or `all` alone for Open Images |
+    | `kpt_oks_sigmas` | How far off each keypoint may be, one positive number per keypoint, in order. Read by a `"keypoints"` run only. Default: [COCO's 17](params.md#kpt_oks_sigmas) |
+    | `expand_dt` | Count a prediction for every class above its own too. Read by Open Images only |
     | `use_cats` | Match within each category; `False` pools them |
     | `keep_inputs` | Keep every update's ground truth and predictions, for the [analyses that read them](#analyses-that-read-the-inputs) |
 
     No IoU threshold, recall threshold, cap, or area range, a threshold
     outside 0 to 1, a negative or fractional cap, an area range whose low
-    bound is above its high one, or two classes with one id raises
-    `ValueError`.
+    bound is above its high one, a sigma that is not positive, two classes
+    with one id, or `kpt_oks_sigmas` or `expand_dt=True` on a run that does not
+    read it raises `ValueError`.
 
 === "Rust"
 
     ```rust
     DetectionEval::new(params: Params, eval_mode: EvalMode, categories: Option<Vec<Category>>) -> Result<DetectionEval>
+    DetectionEval::with_classes(params: Params, eval_mode: EvalMode, classes: &Classes) -> Result<DetectionEval>
     ```
 
 | Attribute | Type | Description |
 |---|---|---|
 | `geometry` | `str` | `"box"`, `"mask"`, `"keypoints"`, or `"obb"` |
-| `protocol` | `str` | `"coco"` or `"lvis"` |
+| `protocol` | `str` | `"coco"`, `"lvis"`, or `"openimages"` |
 | `classes` | [`Classes`](data.md#classes) `\| None` | The classes once known; `None` before then |
 
 An evaluator pickles, with every update it holds, and with what the updates
@@ -127,6 +133,7 @@ CPU tensor.
 | `keypoints` | both | `(n, K, 3)`. Read on a keypoints run only |
 | `scores` | `pred` | The confidence of each object |
 | `iscrowd`, `area` | `gt` | Optional, as a torchvision target has them |
+| `group_of` | `gt` | Optional: which boxes are Open Images [group-of boxes](../guide/lvis-open-images.md#group-of-annotations) |
 | `image_id` | both | Optional: the image's id, as an int or a one-element array |
 | `absent_labels`, `partial_labels` | `gt` | The two lists the LVIS protocol reads; see [Image ids](#image-ids-in-the-list-form) |
 
@@ -136,6 +143,10 @@ A dict has no key for oriented boxes: an `"obb"` run takes a `Dataset` and a
 A side with rows needs the column the geometry reads: boxes for a box run,
 masks for a mask run. A box is never read as a mask, where `COCO.load_res`
 draws one from the other as pycocotools does.
+
+On a keypoint run every object has as many keypoints as `kpt_oks_sigmas` has
+sigmas, or `update` raises `ValueError`: COCO's 17 would score another
+skeleton without a sign that they are not its own.
 
 On a mask run every mask has its image's size. A predicted mask of another
 size raises `ValueError`, on either form of `update`. A ground-truth mask of
@@ -171,7 +182,7 @@ A rejected update leaves the evaluator as it was.
 | Exception | When |
 |---|---|
 | `KeyError` | A label outside the fixed classes |
-| `ValueError` | Predictions without `scores`; a side without the column its geometry reads; a `Predictions` with rows and no `image_ids` beside a `Dataset`; lists of different lengths; a dict without `labels`; some items with image ids and some without; two items that are one image; under LVIS, an item without the two lists. The message names the item, such as `gt[3]` |
+| `ValueError` | Predictions without `scores`; a side without the column its geometry reads; an object with more or fewer keypoints than `kpt_oks_sigmas`; a `Predictions` with rows and no `image_ids` beside a `Dataset`; lists of different lengths; a dict without `labels`; some items with image ids and some without; two items that are one image; under LVIS, an item without the two lists. The message names the item, such as `gt[3]` |
 | `TypeError` | A `Dataset` beside a list, or an item of the wrong kind. Lists that look swapped say so: ground truth comes first |
 | `RuntimeError` | Image ids in some updates to one evaluator and none in others |
 
@@ -204,9 +215,9 @@ updates after. Raises `RuntimeError` before the first update.
 
 | Attribute | Contents |
 |---|---|
-| `metrics` | `COCOeval`'s summary metrics under its names (`AP`, `AP50`, ..., `ARl`; the [LVIS set](../guide/lvis-open-images.md) for `protocol="lvis"`), `None` where nothing was computed |
-| `per_class` | Class name to `{"AP": ..., "AR": ...}`, over every IoU threshold at the largest `max_dets`; a class with nothing to score is left out |
-| `per_group` | LVIS's frequency groups; empty for COCO |
+| `metrics` | `COCOeval`'s summary metrics under its names (`AP`, `AP50`, ..., `ARl`; the [LVIS set](../guide/lvis-open-images.md) for `protocol="lvis"`, `AP` alone for `"openimages"`), `None` where nothing was computed |
+| `per_class` | Class name to `{"AP": ..., "AR": ...}`, over every IoU threshold at the largest `max_dets`; a class with nothing to score is left out. Open Images has `AP` alone |
+| `per_group` | LVIS's frequency groups; empty for the others |
 | `curves` | `pr@<iou>`, the precision at each recall threshold, one per IoU threshold, and `rec_thrs` |
 | `params` | The configuration. In 1.6 its `iou_type` still reads `"bbox"` for a `"box"` run and `"segm"` for a `"mask"` run |
 | `provenance`, `deviations` | `"parity_verified"`, or `"extension"` with the reasons, for a configuration off the protocol's; each reason is also a [`ReferenceDeviationWarning`](../guide/results.md#filtering-the-warnings) |
@@ -339,3 +350,27 @@ Once fixed by 1 or 2, a label outside them raises `KeyError`: an off-by-one
 class map would otherwise drop out of every metric without a sign. Pass
 `classes=` in a loop over dicts or `Annotations`, so that the report names
 its classes.
+
+### Open Images
+
+`protocol="openimages"` scores what
+[`COCOeval(..., oid_style=True)`](../guide/lvis-open-images.md#open-images-evaluation)
+scores. A ground-truth box counts for its class and every class above it, and a
+prediction does too with `expand_dt=True`.
+
+Which class is above which comes from the [classes](#classes): each class's
+supercategory, and the parents added with
+[`with_oid_hierarchy`](data.md#classes) or `with_parents`. There is no
+`hierarchy=` argument.
+
+```python
+classes = gt.classes.with_oid_hierarchy("bbox_labels_600_hierarchy.json")
+ev = DetectionEval("box", protocol="openimages", classes=classes)
+```
+
+A group that is no class of the list, such as a supercategory, is scored as a
+class is and counts in the mean. Without `expand_dt=True` only ground truth
+reaches it, so its AP is 0.
+
+A copy of a box under a class above it has an id of its own in
+`image_diagnostics`: the copies are numbered after the last box, in box order.

@@ -26,9 +26,9 @@ use crate::report::PyReport;
 use crate::{analyses, to_pyerr, warn_on_load};
 
 /// The `classes=` argument: a `Classes`, or a list of category records.
-fn classes_arg(obj: &Bound<'_, PyAny>) -> PyResult<Vec<Category>> {
+fn classes_arg(obj: &Bound<'_, PyAny>) -> PyResult<Arc<Classes>> {
     if let Ok(classes) = obj.cast::<PyClasses>() {
-        return Ok(classes.get().inner.to_categories());
+        return Ok(Arc::clone(&classes.get().inner));
     }
     let list = record_list(obj).ok_or_else(|| {
         pyo3::exceptions::PyTypeError::new_err(format!(
@@ -36,7 +36,9 @@ fn classes_arg(obj: &Bound<'_, PyAny>) -> PyResult<Vec<Category>> {
             type_name(obj)
         ))
     })?;
-    dict_list(&list, "classes", py_to_category)
+    let categories: Vec<Category> = dict_list(&list, "classes", py_to_category)?;
+    let classes = Classes::from_categories(categories).map_err(to_pyerr)?;
+    Ok(Arc::new(classes))
 }
 
 /// The dataset and position of an `Image`.
@@ -183,6 +185,9 @@ fn dict_columns(
         if let Some(area) = get("area")? {
             columns = columns.areas(f64_vec(&area, "area")?);
         }
+        if let Some(group_of) = get("group_of")? {
+            columns = columns.group_of(flag_vec(&group_of, "group_of")?);
+        }
     }
     Ok(columns)
 }
@@ -190,7 +195,7 @@ fn dict_columns(
 /// Keys a dict item does not read, each beside the torchvision key that
 /// holds the same column: the names of the types' own columns, and of a COCO
 /// record's fields.
-const MISSPELLED_KEYS: [(&str, &str); 10] = [
+const MISSPELLED_KEYS: [(&str, &str); 11] = [
     ("crowd", "iscrowd"),
     ("xyxy", "boxes"),
     ("xywh", "boxes"),
@@ -201,6 +206,7 @@ const MISSPELLED_KEYS: [(&str, &str); 10] = [
     ("score", "scores"),
     ("mask", "masks"),
     ("segmentation", "masks"),
+    ("is_group_of", "group_of"),
 ];
 
 /// The `TypeError` for an `Annotations` and a `Predictions` on each other's
@@ -311,7 +317,7 @@ fn items(
 }
 
 #[doc = "Detection evaluation: AP and AR for boxes, masks, keypoints, or oriented
-boxes, by the COCO or LVIS protocol.
+boxes, by the COCO, LVIS, or Open Images protocol.
 
 Feed it with ``update(gt, pred)``, once with a whole dataset or once per
 batch, and read the result with ``compute()``, a ``Report``. Each update
@@ -330,24 +336,35 @@ geometry : str
     What is matched: ``\"box\"``, ``\"mask\"``, ``\"keypoints\"``, or
     ``\"obb\"``.
 protocol : str, default \"coco\"
-    ``\"coco\"`` or ``\"lvis\"``. Open Images is not supported yet.
+    ``\"coco\"``, ``\"lvis\"``, or ``\"openimages\"``. Open Images evaluates
+    boxes only, at an IoU of 0.5, and counts a ground-truth box for every
+    class above its own.
 classes : Classes, list of dict, or None, default None
     The classes: a dataset's ``classes``, or category records. ``None``
     takes them from the first ``Dataset`` or ``Image`` passed to ``update``;
     pass them for a loop whose batches may not show every class. With no
     classes anywhere, they are the labels seen, named by id. A label
-    outside a fixed list raises ``KeyError``.
+    outside a fixed list raises ``KeyError``. Open Images reads which class
+    is above which from here: each class's supercategory, and the parents
+    added with ``Classes.with_oid_hierarchy`` or ``Classes.with_parents``.
 iou_thrs : list of float or None, default None
-    IoU thresholds. Default: the protocol's, ``0.50:0.05:0.95``.
+    IoU thresholds. Default: the protocol's, ``0.50:0.05:0.95``, or
+    ``[0.5]`` for Open Images.
 rec_thrs : list of float or None, default None
     Recall thresholds AP averages precision over. Default: the protocol's
     101 points, ``0.00:0.01:1.00``.
 max_dets : list of int or None, default None
     Detections kept per image. Default: ``[1, 10, 100]`` for COCO, ``[300]``
-    for LVIS.
+    for LVIS, ``[100]`` for Open Images.
 area_ranges : dict or None, default None
     Area range name to ``(low, high)``. Default: ``all``, ``small``,
-    ``medium``, and ``large``.
+    ``medium``, and ``large``, or ``all`` alone for Open Images.
+kpt_oks_sigmas : list of float or None, default None
+    How far off each keypoint may be, one positive number per keypoint in
+    order, for a keypoint run. Default: those of COCO's 17 body keypoints.
+    Another skeleton needs its own.
+expand_dt : bool, default False
+    Under Open Images, count a prediction for every class above its own too.
 use_cats : bool, default True
     Match within each category. ``False`` pools every category.
 keep_inputs : bool, default False
@@ -388,7 +405,8 @@ impl PyDetectionEval {
             geometry, *, protocol="coco", classes=None, use_cats=true, keep_inputs=false, **kwargs
         ),
         text_signature = "(geometry, *, protocol='coco', classes=None, iou_thrs=None, \
-                          rec_thrs=None, max_dets=None, area_ranges=None, use_cats=True, \
+                          rec_thrs=None, max_dets=None, area_ranges=None, \
+                          kpt_oks_sigmas=None, expand_dt=False, use_cats=True, \
                           keep_inputs=False)"
     )]
     fn new(
@@ -399,8 +417,15 @@ impl PyDetectionEval {
         keep_inputs: bool,
         kwargs: Option<&Bound<'_, PyDict>>,
     ) -> PyResult<Self> {
-        let axes = ["iou_thrs", "rec_thrs", "max_dets", "area_ranges"];
-        let axes = Keywords::read("DetectionEval", &axes, kwargs)?;
+        let options = [
+            "iou_thrs",
+            "rec_thrs",
+            "max_dets",
+            "area_ranges",
+            "kpt_oks_sigmas",
+            "expand_dt",
+        ];
+        let options = Keywords::read("DetectionEval", &options, kwargs)?;
         let iou_type = IouType::from_geometry(geometry).map_err(to_pyerr)?;
         let mode = match protocol {
             "coco" => EvalMode::Coco,
@@ -408,18 +433,18 @@ impl PyDetectionEval {
             "openimages" => EvalMode::OpenImages,
             other => {
                 return Err(pyo3::exceptions::PyValueError::new_err(format!(
-                    "protocol must be \"coco\" or \"lvis\", got {other:?}"
+                    "protocol must be \"coco\", \"lvis\", or \"openimages\", got {other:?}"
                 )));
             }
         };
         let mut params = mode.default_params(iou_type);
-        if let Some(thrs) = axes.get("iou_thrs") {
+        if let Some(thrs) = options.get("iou_thrs") {
             params.iou_thrs = f64_vec(thrs, "iou_thrs")?;
         }
-        if let Some(thrs) = axes.get("rec_thrs") {
+        if let Some(thrs) = options.get("rec_thrs") {
             params.rec_thrs = f64_vec(thrs, "rec_thrs")?;
         }
-        if let Some(caps) = axes.get("max_dets") {
+        if let Some(caps) = options.get("max_dets") {
             // A cap is read by the one integer rule, so a negative one is a
             // `ValueError` and not the `OverflowError` of a failed cast.
             let named = |e: PyErr| with_context(caps.py(), "max_dets", e);
@@ -428,7 +453,7 @@ impl PyDetectionEval {
                 .collect::<PyResult<_>>()
                 .map_err(named)?;
         }
-        if let Some(ranges) = axes.get("area_ranges") {
+        if let Some(ranges) = options.get("area_ranges") {
             params.area_ranges = (ranges.cast::<PyDict>()?.iter())
                 .map(|(label, range)| {
                     Ok(hotcoco_core::AreaRange {
@@ -438,9 +463,33 @@ impl PyDetectionEval {
                 })
                 .collect::<PyResult<_>>()?;
         }
+        // Only one kind of run reads either of these: given to another, the
+        // caller meant that run.
+        let unread = |name, run| {
+            Err(pyo3::exceptions::PyValueError::new_err(format!(
+                "{name} is read by {run} only"
+            )))
+        };
+        if let Some(sigmas) = options.get("kpt_oks_sigmas") {
+            if iou_type != IouType::Keypoints {
+                return unread("kpt_oks_sigmas", "geometry=\"keypoints\"");
+            }
+            params.kpt_oks_sigmas = f64_vec(sigmas, "kpt_oks_sigmas")?;
+        }
+        if let Some(expand) = options.get("expand_dt") {
+            params.expand_dt = expand
+                .extract()
+                .map_err(|e| with_context(expand.py(), "expand_dt", e))?;
+            if params.expand_dt && mode != EvalMode::OpenImages {
+                return unread("expand_dt", "protocol=\"openimages\"");
+            }
+        }
         params.use_cats = use_cats;
-        let categories = classes.map(classes_arg).transpose()?;
-        let inner = DetectionEval::new(params, mode, categories).map_err(to_pyerr)?;
+        let inner = match classes.map(classes_arg).transpose()? {
+            Some(classes) => DetectionEval::with_classes(params, mode, &classes),
+            None => DetectionEval::new(params, mode, None),
+        };
+        let inner = inner.map_err(to_pyerr)?;
         Ok(PyDetectionEval {
             inner: inner.keep_inputs(keep_inputs),
         })
@@ -461,8 +510,8 @@ impl PyDetectionEval {
     /// ``Predictions`` or a dict. A dict holds arrays, torchvision style:
     /// ``boxes`` as ``[x1, y1, x2, y2]``, ``labels``, ``masks`` of shape
     /// ``(n, H, W)`` for a mask run, ``scores`` for predictions, and
-    /// optionally ``iscrowd`` and ``area`` for ground truth, and
-    /// ``image_id``, as a torchvision target has it. Any other key is
+    /// optionally ``iscrowd``, ``area``, and ``group_of`` for ground truth,
+    /// and ``image_id``, as a torchvision target has it. Any other key is
     /// ignored. A value is a numpy array or anything ``numpy.asarray``
     /// reads, such as a CPU tensor.
     ///
@@ -483,7 +532,8 @@ impl PyDetectionEval {
     ///
     /// Raises ``KeyError`` for a label outside the fixed classes;
     /// ``ValueError`` for predictions without ``scores``, for a side
-    /// without the column its geometry reads, for a ``Predictions`` with
+    /// without the column its geometry reads, for an object with more or
+    /// fewer keypoints than ``kpt_oks_sigmas``, for a ``Predictions`` with
     /// rows and without ``image_ids`` beside a ``Dataset``, for lists of
     /// different lengths, for a dict without ``labels``, and under LVIS for
     /// an item without the two lists, naming the item; ``TypeError`` for a ``Dataset`` beside a
@@ -853,13 +903,14 @@ not keep what its updates were given."]
 
     /// The classes, as a ``Classes``, once known: given at construction, read
     /// off the first update's dataset, or the labels seen so far. ``None``
-    /// before then.
+    /// before then. Under Open Images they have the parents the run reads,
+    /// and a report also scores the groups above them.
     #[getter]
     fn classes(&self) -> PyResult<Option<PyClasses>> {
-        self.inner
-            .categories()
-            .map(|cats| PyClasses::of(cats.to_vec()))
-            .transpose()
+        let classes = self.inner.classes().map_err(to_pyerr)?;
+        Ok(classes.map(|classes| PyClasses {
+            inner: Arc::new(classes),
+        }))
     }
 
     fn __reduce__<'py>(slf: &Bound<'py, Self>) -> PyResult<Bound<'py, PyAny>> {

@@ -1465,6 +1465,10 @@ impl Dataset {
 struct Shared(Arc<Dataset>);
 
 impl GroundTruthSource for Shared {
+    fn classes(&self) -> &Classes {
+        &self.0.classes
+    }
+
     fn to_coco(&self) -> COCO {
         self.0.to_coco()
     }

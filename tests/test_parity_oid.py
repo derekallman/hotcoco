@@ -35,7 +35,7 @@ import json
 import pytest
 from gen_oid_fixtures import MIN_DISCRIMINATING
 from helpers import FIXTURES_DIR, suppress_output
-from hotcoco import COCO, COCOeval, Hierarchy
+from hotcoco import COCO, COCOeval, Dataset, Hierarchy, Predictions, detection
 
 # Every Open Images run warns that the Challenge's image-level-label rule is
 # unimplemented. The numbers are what this file checks.
@@ -77,6 +77,27 @@ def hotcoco_aps(case) -> tuple[float, dict[str, float]]:
     return float(ev.stats[0]), per_class
 
 
+def native_aps(case, tmp_path) -> tuple[float | None, dict[str, float | None]]:
+    """``hotcoco_aps`` through ``DetectionEval``, the tree read from the class list."""
+    gt = Dataset.from_dict(
+        {
+            "images": [{"id": 1, "width": 800, "height": 800, "file_name": "a.jpg"}],
+            "annotations": case["annotations"],
+            "categories": case["categories"],
+        }
+    )
+    classes = gt.classes
+    if "tree" in case:
+        path = tmp_path / "hierarchy.json"
+        path.write_text(case["tree"])
+        classes = classes.with_oid_hierarchy(path)
+    ev = detection.DetectionEval("box", protocol="openimages", classes=classes)
+    ev.update(gt, Predictions.from_records(case["detections"]))
+    report = ev.compute()
+    per_class = {str(c["id"]): report.per_class.get(c["name"], {}).get("AP") for c in case["categories"]}
+    return report.metrics["AP"], per_class
+
+
 def per_class_mismatches(expected: dict, got: dict) -> list[str]:
     """Per-category disagreements, as human-readable strings.
 
@@ -112,10 +133,11 @@ def test_fixture_set_discriminates():
     )
 
 
+@pytest.mark.parametrize("api", ["COCOeval", "DetectionEval"])
 @pytest.mark.parametrize("case", CASES, ids=[c["name"] for c in CASES])
-def test_map_and_per_class_ap_match_tf(case):
+def test_map_and_per_class_ap_match_tf(case, api, tmp_path):
     expected = case["expected"]
-    got_map, got_per_class = hotcoco_aps(case)
+    got_map, got_per_class = hotcoco_aps(case) if api == "COCOeval" else native_aps(case, tmp_path)
 
     why = []
     diff = abs(got_map - expected["mAP"])
@@ -151,3 +173,6 @@ def test_a_box_expands_to_the_classes_tf_expands_it_to(case, known, tmp_path):
         assert len(set(rest)) == len(rest) == len(above), label
         if known == "every class":
             assert set(rest) == {ids[a] for a in above}, label
+        records = [{"id": id, "name": name} for name, id in label_to_id.items()]
+        classes = Dataset.from_dict({"categories": records}).classes.with_oid_hierarchy(path)
+        assert sorted(classes[ids[label]].ancestors) == sorted(above), label

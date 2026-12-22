@@ -21,7 +21,7 @@ float column, a box table, the similarity matrix, scores, and thresholds of
 ``flag_vec`` (``iscrowd``, ``gt_ignore``, ``dt_ignore``), ``bool_vec`` (``matched``),
 ``mask_stack`` and ``keypoints_arg`` (the mask and keypoint columns of ``Masks``,
 ``Annotations``, and ``Predictions``), the dict items of ``DetectionEval.update``
-(``boxes``, ``labels``, ``scores``, ``masks``, ``iscrowd``, ``area``, through
+(``boxes``, ``labels``, ``scores``, ``masks``, ``iscrowd``, ``area``, ``group_of``, through
 ``as_array`` and then the readers above), and the numpy scalars that
 ``extract_int`` reads inside a record.
 
@@ -31,6 +31,8 @@ finds, before fixing it.
 """
 
 from __future__ import annotations
+
+import pickle
 
 import numpy as np
 import pytest
@@ -534,6 +536,13 @@ def test_an_object_crowd_column_reads_the_same_in_every_spelling(dtype, layout, 
     assert got.crowd.dtype == np.bool_ and got.crowd.tolist() == MATCHED
 
 
+@pytest.mark.parametrize("layout", COLUMN_LAYOUTS)
+@pytest.mark.parametrize("dtype", [np.bool_] + INT_DTYPES, ids=lambda d: np.dtype(d).name)
+def test_a_group_of_column_reads_the_same_in_every_spelling(dtype, layout):
+    got = objects(Annotations, group_of=spelled_column(FLAGS, dtype, layout))
+    assert got.group_of.dtype == np.bool_ and got.group_of.tolist() == MATCHED
+
+
 # Multiples of 1/8, exact in every float dtype; (4, 2, 3) is not square on any
 # pair of axes, so a buffer read in the wrong order cannot keep its values.
 KEYPOINTS = (np.arange(24, dtype=np.float64) / 8).reshape(4, 2, 3)
@@ -604,7 +613,7 @@ CORNERS = BOXES.copy()
 CORNERS[:, 2:] += CORNERS[:, :2]  # [x1, y1, x2, y2]; fits every integer dtype
 
 
-def dict_report(geometry="box", **spelled_keys):
+def dict_report(geometry="box", protocol="coco", **spelled_keys):
     """One image, its four objects predicted exactly, with ``spelled_keys``
     replacing a key of the ground truth (``boxes``, ``labels``, ``masks``) or of
     the predictions (``pred_boxes``, ``pred_labels``, ``pred_masks``, ``scores``)."""
@@ -617,7 +626,7 @@ def dict_report(geometry="box", **spelled_keys):
             output[key.removeprefix("pred_")] = value
         else:
             truth[key] = value
-    ev = detection.DetectionEval(geometry, classes=CATEGORIES)
+    ev = detection.DetectionEval(geometry, protocol=protocol, classes=CATEGORIES)
     ev.update([truth], [output])
     return ev.compute().to_dict()
 
@@ -676,3 +685,29 @@ def test_dict_crowd_flags_and_areas_read_the_same_in_every_spelling(dtype, layou
     assert got == want
     if dtype is not np.bool_:
         assert dict_report(iscrowd=flags, area=spelled_column(AREAS, dtype, layout)) == want
+
+
+@pytest.mark.filterwarnings("ignore::hotcoco.ReferenceDeviationWarning")
+@pytest.mark.parametrize("layout", COLUMN_LAYOUTS)
+@pytest.mark.parametrize("dtype", [np.bool_] + INT_DTYPES + FLOAT_DTYPES, ids=lambda d: np.dtype(d).name)
+def test_dict_group_of_flags_read_the_same_in_every_spelling(dtype, layout):
+    # A quarter of each object, which only a group-of box takes for a match.
+    corner = CORNERS.copy()
+    corner[:, 2:] = (corner[:, :2] + corner[:, 2:]) // 2
+    flags, part = [0, 1, 0, 0], {"protocol": "openimages", "pred_boxes": corner}
+    want = dict_report(group_of=flags, **part)
+    assert want != dict_report(group_of=[1, 0, 0, 0], **part)
+    assert dict_report(group_of=spelled_column(flags, dtype, layout), **part) == want
+
+
+@pytest.mark.parametrize("name", ["iou_thrs", "rec_thrs", "kpt_oks_sigmas"])
+@pytest.mark.parametrize("layout", COLUMN_LAYOUTS)
+@pytest.mark.parametrize("dtype", FLOAT_DTYPES, ids=lambda d: np.dtype(d).name)
+def test_an_evaluator_option_reads_the_same_in_every_spelling(dtype, layout, name):
+    values = [0.125, 0.5, 0.75, 1.0]  # exact in every float dtype
+
+    def state(value):
+        return pickle.dumps(detection.DetectionEval("keypoints", **{name: value}))
+
+    assert state(values) != state(values[::-1])
+    assert state(spelled_column(values, dtype, layout)) == state(values)

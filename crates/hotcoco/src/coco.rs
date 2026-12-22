@@ -2103,6 +2103,9 @@ pub(crate) trait GroundTruthSource:
     /// What [`COCO::check_mask_dims`] says of [`to_coco`](Self::to_coco).
     fn check_mask_dims(&self, img_ids: &[u64], cat_ids: Option<&[u64]>)
     -> crate::error::Result<()>;
+    /// The classes, with the hierarchy they sit in, which records of the
+    /// categories hold one level of.
+    fn classes(&self) -> &crate::data::Classes;
     /// What [`off_size_note`] says of the annotations whose mask, an RLE
     /// with a size of its own, is not the size of its image; `None` when
     /// there is none.
@@ -2184,6 +2187,11 @@ enum Drawn {
 }
 
 impl GroundTruthColumns {
+    /// The classes, with the hierarchy they sit in.
+    pub(crate) fn classes(&self) -> &crate::data::Classes {
+        self.source.classes()
+    }
+
     pub(crate) fn new(source: Box<dyn GroundTruthSource>) -> Self {
         GroundTruthColumns {
             source,
@@ -2345,6 +2353,21 @@ pub(crate) enum GtSource {
 }
 
 impl GtSource {
+    /// The length of each annotation's keypoint list, those without one left
+    /// out.
+    pub(crate) fn keypoint_lens(&self) -> Box<dyn Iterator<Item = usize> + '_> {
+        let lens: Box<dyn Iterator<Item = usize> + '_> = match self {
+            GtSource::Records(coco) => Box::new(
+                (coco.dataset.annotations.iter())
+                    .map(|ann| ann.keypoints.as_ref().map_or(0, Vec::len)),
+            ),
+            GtSource::Columns(columns) => {
+                Box::new((0..columns.view().len()).map(|row| columns.keypoints(row).len()))
+            }
+        };
+        Box::new(lens.filter(|&len| len > 0))
+    }
+
     /// The `(height, width)` of the image with `id`, as the ground truth's
     /// lookup finds it, or `None` for an image it lacks.
     /// The warning about the annotations whose mask, an RLE with a size of

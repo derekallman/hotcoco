@@ -9,6 +9,8 @@ checks the names and parameters.
 from collections.abc import Iterable, Mapping, Sequence
 from typing import Any
 
+import numpy.typing as npt
+
 from . import Annotations, Classes, Dataset, Image, Predictions, Report
 from . import COCOeval as COCOeval
 from . import Hierarchy as Hierarchy
@@ -29,6 +31,8 @@ class DetectionEval:
         rec_thrs: list[float] | None = None,
         max_dets: Iterable[int] | None = None,
         area_ranges: dict[str, tuple[float, float]] | None = None,
+        kpt_oks_sigmas: npt.ArrayLike | None = None,
+        expand_dt: bool = False,
         use_cats: bool = True,
         keep_inputs: bool = False,
     ) -> None: ...

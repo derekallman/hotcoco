@@ -22,6 +22,7 @@ import copy
 import json
 import pickle
 import warnings
+from pathlib import Path
 
 import hotcoco
 import numpy as np
@@ -429,6 +430,36 @@ def test_classes_with_parents_adds_a_chain(gt):
         classes.with_parents([("dog", "pet")])  # type: ignore[arg-type]
 
 
+def test_classes_with_oid_hierarchy_reads_the_parents_of_a_file(gt, tmp_path):
+    path, names = tmp_path / "tree.json", tmp_path / "names.csv"
+    animals = {"LabelName": "/m/a", "Subcategory": [{"LabelName": "/m/cat"}, {"LabelName": "/m/dog"}]}
+    pets = {"LabelName": "/m/p", "Subcategory": [{"LabelName": "/m/dog"}]}
+    path.write_text(json.dumps({"LabelName": "/m/0", "Subcategory": [animals, pets]}))
+    names.write_text("/m/cat,cat\n/m/dog,dog\n/m/a,beast\n")
+    for spell in (str, Path):
+        classes = gt.classes.with_oid_hierarchy(spell(path), spell(names))
+        # A label the descriptions lack stands for itself, and the outermost
+        # node is nobody's parent.
+        assert classes[3].parents == ["animal", "beast", "/m/p"] and classes[1].parents == gt.classes[1].parents
+        assert classes[2].ancestors == ["animal", "beast"]
+    assert gt.classes[3].parents == ["animal"], "the original is unchanged"
+    # Both sides by label, as `Dataset.from_oid` names classes without the file.
+    labels = Dataset.from_dict({"categories": [{"id": 1, "name": "/m/dog"}]}).classes
+    assert labels.with_oid_hierarchy(path)[1].parents == ["/m/a", "/m/p"]
+
+    with pytest.raises(ValueError, match='names none of the 3 classes.*"/m/a".*"person"'):
+        gt.classes.with_oid_hierarchy(path)
+    for missing in ((tmp_path / "nope.json",), (path, tmp_path / "nope.csv")):
+        with pytest.raises(FileNotFoundError, match="nope"):
+            gt.classes.with_oid_hierarchy(*missing)
+    names.write_text("/m/cat\n")
+    with pytest.raises(ValueError, match="names.csv"):
+        gt.classes.with_oid_hierarchy(path, names)
+    path.write_text("[1, 2]")
+    with pytest.raises(ValueError):
+        gt.classes.with_oid_hierarchy(path)
+
+
 def test_classes_with_synsets_sets_an_entry_per_label(gt):
     classes = gt.classes.with_synsets({1: "person.n.01", 3: "dog.n.01"})
     assert [c.synset for c in classes.values()] == ["person.n.01", "cat.n.01", "dog.n.01"]
@@ -509,6 +540,27 @@ def test_a_column_that_was_not_given_reads_as_none(cls):
     assert rows.to_records() == (records if cls is Predictions else [{**r, "iscrowd": 0} for r in records])
     empty = cls(labels=[])
     assert len(empty) == 0 and empty.labels.shape == (0,) and empty.to_records() == []
+
+
+def test_group_of_is_a_ground_truth_column(gt):
+    rows = Annotations(labels=[1, 2], group_of=[1, 0])
+    assert rows.group_of.dtype == np.bool_ and rows.group_of.tolist() == [True, False]
+    assert [r["is_group_of"] for r in rows.to_records()] == [True, False]
+    assert roundtrip(rows) == rows != Annotations(labels=[1, 2])
+    assert rows[1:].group_of.tolist() == [False]
+    assert rows.filter(rows.group_of).labels.tolist() == [1]
+    assert Annotations(labels=[1]).group_of is None and gt.annotations.group_of is None
+    # A record without the key says no.
+    records = [{**a, "is_group_of": True} if a["id"] == 101 else a for a in DATA["annotations"]]
+    flags = Dataset.from_dict({**DATA, "annotations": records}).annotations.group_of
+    assert flags.tolist() == [a["id"] == 101 for a in DATA["annotations"]]
+    with pytest.raises(ValueError, match="group_of has 1 entries and labels has 2"):
+        Annotations(labels=[1, 2], group_of=[True])
+    with pytest.raises(ValueError, match="0/1 flag"):
+        Annotations(labels=[1], group_of=[0.5])
+    with pytest.raises(TypeError, match="unexpected keyword argument 'group_of'"):
+        Predictions(labels=[1], group_of=[True])  # type: ignore[call-arg]
+    assert not hasattr(Predictions(labels=[1]), "group_of")
 
 
 @BOTH

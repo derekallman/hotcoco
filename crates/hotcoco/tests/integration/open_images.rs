@@ -6,6 +6,8 @@
 use std::collections::{HashMap, HashSet};
 
 use hotcoco::convert::{oid_results_to_anns, oid_to_coco};
+use hotcoco::data::Classes;
+use hotcoco::error::Error;
 use hotcoco::types::{Annotation, Category, Dataset, Image, Segmentation};
 use hotcoco::{COCO, COCOeval, Hierarchy};
 
@@ -309,6 +311,105 @@ fn test_hierarchy_from_oid_json_keeps_every_parent() {
     // A class directly under the outermost node is a root, and still known.
     assert_eq!(h.ancestors(6), &[6]);
     assert!(h.virtual_names.is_empty());
+}
+
+const TEA_TREE: &str = r#"{"LabelName": "/m/0", "Subcategory": [
+    {"LabelName": "/m/home", "Subcategory": [
+        {"LabelName": "/m/kitchen", "Subcategory": [{"LabelName": "/m/cup"}]}]},
+    {"LabelName": "/m/table", "Subcategory": [{"LabelName": "/m/cup"}]}]}"#;
+
+/// The file's edges on a class list are the hierarchy read from the file:
+/// under the labels it uses, and under the names a descriptions file gives.
+#[test]
+fn a_class_list_holds_the_parents_of_a_hierarchy_file() {
+    let names: HashMap<String, String> = [("/m/home", "Home"), ("/m/kitchen", "Kitchenware")]
+        .into_iter()
+        .chain([("/m/table", "Tableware"), ("/m/cup", "Cup")])
+        .map(|(mid, name)| (mid.to_string(), name.to_string()))
+        .collect();
+    // "Home" and "Tableware" are no classes here, so they get virtual nodes.
+    let labels = [("/m/cup", 7), ("/m/kitchen", 8)];
+    let label_to_id = labels.map(|(l, id)| (l.to_string(), id)).into();
+    let file = Hierarchy::from_oid_json(TEA_TREE, &label_to_id).unwrap();
+    let above = |h: &Hierarchy, id: u64| -> HashSet<String> {
+        h.ancestors(id)
+            .iter()
+            .map(|&id| match (id, h.name_of(id)) {
+                (7, _) => "/m/cup".into(),
+                (8, _) => "/m/kitchen".into(),
+                (_, Some(name)) => (names.iter())
+                    .find(|(_, n)| *n == name)
+                    .map_or(name, |(mid, _)| mid)
+                    .into(),
+                (id, None) => panic!("{id} has no name"),
+            })
+            .collect()
+    };
+    let list = |name: &dyn Fn(&str) -> String| {
+        let categories = labels.map(|(l, id)| cat(id, &name(l)));
+        Classes::from_categories(categories.into()).unwrap()
+    };
+    let by_label = list(&|l| l.to_string());
+    let by_label = by_label
+        .with_oid_hierarchy(TEA_TREE, &HashMap::new())
+        .unwrap();
+    let by_name = list(&|l| names[l].clone());
+    let by_name = by_name.with_oid_hierarchy(TEA_TREE, &names).unwrap();
+    for classes in [&by_label, &by_name] {
+        let h = Hierarchy::from_classes(classes);
+        for id in [7, 8] {
+            assert_eq!(above(&h, id), above(&file, id));
+        }
+        assert_eq!(h.ancestors(7).len(), 4, "cup, kitchen, table, home");
+    }
+
+    // A list that names the outermost node as a class keeps it.
+    let rooted = Classes::from_categories(vec![cat(1, "/m/cup"), cat(2, "/m/0")]).unwrap();
+    let rooted = rooted
+        .with_oid_hierarchy(TEA_TREE, &HashMap::new())
+        .unwrap();
+    assert!(Hierarchy::from_classes(&rooted).ancestors(1).contains(&2));
+}
+
+/// Names on one side and MIDs on the other match nowhere, and every box would
+/// be scored in its own class alone.
+#[test]
+fn a_hierarchy_file_that_names_no_class_is_refused() {
+    let classes = Classes::from_categories(vec![cat(7, "Cup")]).unwrap();
+    let err = classes.with_oid_hierarchy(TEA_TREE, &HashMap::new());
+    match err {
+        Err(Error::InvalidInput(why)) => {
+            assert!(
+                why.contains("\"/m/home\"") && why.contains("\"Cup\""),
+                "{why}"
+            );
+        }
+        other => panic!("{other:?}"),
+    }
+    assert!(classes.with_oid_hierarchy("[1]", &HashMap::new()).is_err());
+}
+
+/// For classes with a supercategory and no added parent, both ways to read
+/// the hierarchy agree. An empty supercategory is none.
+#[test]
+fn a_class_list_and_its_records_hold_one_hierarchy() {
+    let above = |mut category: Category, group: &str| {
+        category.supercategory = Some(group.to_string());
+        category
+    };
+    let categories = vec![
+        above(cat(1, "dog"), "animal"),
+        above(cat(2, "cat"), "animal"),
+        above(cat(3, "animal"), "thing"),
+        above(cat(4, "car"), "vehicle"),
+        above(cat(5, "tree"), "tree"),
+        above(cat(6, "sky"), ""),
+        cat(7, "road"),
+    ];
+    let records = Hierarchy::from_categories(&categories);
+    let classes = Classes::from_categories(categories).unwrap();
+    assert_eq!(Hierarchy::from_classes(&classes), records);
+    assert_eq!(records.virtual_names.len(), 2, "thing and vehicle");
 }
 
 #[test]

@@ -30,6 +30,8 @@ use crate::params::{AreaRange, IouType, Params};
 use crate::primitives::sim::worth_parallel;
 use crate::types::{Annotation, Category, Dataset, Image};
 
+use super::expand::virtual_categories;
+use super::hierarchy::{Hierarchy, HierarchyState};
 use super::matching::Cells;
 use super::{COCOeval, EvalMode};
 
@@ -57,8 +59,9 @@ use super::{COCOeval, EvalMode};
 /// # Restrictions
 ///
 /// - **No Open Images.** [`new`](Self::new) returns an error for
-///   [`EvalMode::OpenImages`]: hierarchy expansion needs the whole ground
-///   truth before the first image is evaluated.
+///   [`EvalMode::OpenImages`]: it has no argument for the class hierarchy,
+///   which has to be known before the first image is matched.
+///   [`DetectionEval`](super::DetectionEval) evaluates Open Images in batches.
 /// - **The category list is fixed at construction.** Batch `evaluate()` reads
 ///   the ground truth's categories before the first cell is matched, so a
 ///   category with no annotations still gets a `-1.0` slot on the K axis
@@ -109,6 +112,9 @@ pub struct StreamingEval {
     /// in `batches`. An image seen again points at its newest run; the stale
     /// run stays in its arena until `finalize()` drops them all.
     images: BTreeMap<u64, (usize, Range<usize>)>,
+    /// The hierarchy an Open Images run expands its boxes up. `None` in the
+    /// other modes.
+    hierarchy: Option<Hierarchy>,
 }
 
 impl StreamingEval {
@@ -125,18 +131,43 @@ impl StreamingEval {
     /// Returns an error for [`EvalMode::OpenImages`] — see the
     /// [restrictions](Self#restrictions).
     pub fn new(
-        mut params: Params,
+        params: Params,
         eval_mode: EvalMode,
         categories: Vec<Category>,
     ) -> crate::error::Result<Self> {
         if eval_mode == EvalMode::OpenImages {
             return Err(crate::error::Error::InvalidInput(
-                "StreamingEval does not support Open Images: hierarchy expansion needs the \
-                 whole ground truth before the first image is evaluated. Use COCOeval::new_oid."
+                "StreamingEval does not support Open Images: the class hierarchy has to be \
+                 known before the first image is matched, and this has no argument for it. Use \
+                 DetectionEval, or COCOeval::new_oid."
                     .to_string(),
             ));
         }
+        Ok(Self::empty(params, eval_mode, categories, None))
+    }
 
+    /// [`new`](Self::new) for [`EvalMode::OpenImages`]: each batch's boxes are
+    /// expanded up `hierarchy` before they are matched, as
+    /// [`COCOeval::evaluate`] expands a dataset's. An image's copies depend on
+    /// its own boxes alone, so batches give the cells a batch run does.
+    ///
+    /// The hierarchy's nodes that are no category are added to `categories`,
+    /// where `evaluate()` adds them to the ground truth's.
+    pub(super) fn open_images(
+        params: Params,
+        mut categories: Vec<Category>,
+        hierarchy: Hierarchy,
+    ) -> Self {
+        categories.extend(virtual_categories(&categories, &hierarchy));
+        Self::empty(params, EvalMode::OpenImages, categories, Some(hierarchy))
+    }
+
+    fn empty(
+        mut params: Params,
+        eval_mode: EvalMode,
+        categories: Vec<Category>,
+        hierarchy: Option<Hierarchy>,
+    ) -> Self {
         let categories = COCO::from_dataset(Dataset {
             categories,
             ..Default::default()
@@ -147,13 +178,14 @@ impl StreamingEval {
         params.img_ids.sort_unstable();
         params.img_ids.dedup();
 
-        Ok(StreamingEval {
+        StreamingEval {
             params,
             eval_mode,
             categories,
             batches: Vec::new(),
             images: BTreeMap::new(),
-        })
+            hierarchy,
+        }
     }
 
     /// The ids of categories in `anns` that this evaluator was not constructed
@@ -231,6 +263,11 @@ impl StreamingEval {
     /// The categories the evaluator was built with, or has added.
     pub(super) fn categories(&self) -> &[Category] {
         &self.categories.dataset.categories
+    }
+
+    /// The hierarchy an Open Images run expands its boxes up.
+    pub(super) fn hierarchy(&self) -> Option<&Hierarchy> {
+        self.hierarchy.as_ref()
     }
 
     /// The configuration, with `cat_ids` filled from the categories.
@@ -352,7 +389,7 @@ impl StreamingEval {
         // than the whole run's list.
         let mut params = self.params.clone();
         params.img_ids.clone_from(&ids);
-        let mut ev = COCOeval::with_mode(gt, dt, params, self.eval_mode, None);
+        let mut ev = COCOeval::with_mode(gt, dt, params, self.eval_mode, self.hierarchy.clone());
         ev.evaluate()?;
         let cells = std::mem::take(&mut ev.cells);
         // The evaluator still holds the batch's IoU matrices, one vector per
@@ -411,6 +448,9 @@ impl StreamingEval {
         }
         if let Some(field) = params_mismatch(&self.params, &other.params) {
             return Err(mismatch(&format!("params.{field}")));
+        }
+        if self.hierarchy != other.hierarchy {
+            return Err(mismatch("hierarchy"));
         }
         let offset = self.batches.len();
         self.batches.extend(other.batches);
@@ -502,6 +542,7 @@ impl StreamingEval {
             categories: self.categories,
             batches: vec![cells],
             images,
+            hierarchy: self.hierarchy,
         }
     }
 
@@ -526,13 +567,9 @@ impl StreamingEval {
             .collect();
         debug_assert_eq!(next, counts.0);
         let header = serde_json::to_vec(&StateHeader {
-            eval_mode: match self.eval_mode {
-                EvalMode::Coco => "coco",
-                EvalMode::Lvis => "lvis",
-                EvalMode::OpenImages => unreachable!("rejected by new()"),
-            }
-            .to_string(),
+            eval_mode: self.eval_mode.state_name().to_string(),
             params: ParamsState::from(&self.params),
+            hierarchy: self.hierarchy.as_ref().map(HierarchyState::from),
             categories: self.categories.dataset.categories.clone(),
             images,
             n_pairs: counts.0,
@@ -586,11 +623,12 @@ impl StreamingEval {
             .ok_or_else(|| bad("truncated header".into()))?;
         let header: StateHeader =
             serde_json::from_slice(&bytes[16..header_end]).map_err(|e| bad(e.to_string()))?;
-        let eval_mode = match header.eval_mode.as_str() {
-            "coco" => EvalMode::Coco,
-            "lvis" => EvalMode::Lvis,
-            other => return Err(bad(format!("unknown eval mode {other:?}"))),
-        };
+        let eval_mode = EvalMode::from_state_name(&header.eval_mode)
+            .ok_or_else(|| bad(format!("unknown eval mode {:?}", header.eval_mode)))?;
+        let hierarchy = header.hierarchy.map(Hierarchy::from);
+        if hierarchy.is_some() != (eval_mode == EvalMode::OpenImages) {
+            return Err(bad("a class hierarchy belongs to an Open Images run".into()));
+        }
         let params = Params::from(header.params);
         // No working evaluator has either axis empty, and refusing them keeps a
         // crafted state off every summary path that indexes them.
@@ -605,7 +643,7 @@ impl StreamingEval {
         )
         .map_err(bad)?;
 
-        let mut se = StreamingEval::new(params, eval_mode, header.categories)?;
+        let mut se = StreamingEval::empty(params, eval_mode, header.categories, hierarchy);
         let mut start: usize = 0;
         let mut prev: Option<u64> = None;
         for (id, n) in header.images {
@@ -694,6 +732,7 @@ impl StreamingEval {
             categories: self.categories.clone(),
             batches: Vec::new(),
             images: BTreeMap::new(),
+            hierarchy: None,
         };
         named.add_categories(more, refill_cat_ids);
         Self::finalized_from(
@@ -768,6 +807,9 @@ const STATE_VERSION: u32 = 3;
 struct StateHeader {
     eval_mode: String,
     params: ParamsState,
+    /// An Open Images run's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    hierarchy: Option<HierarchyState>,
     categories: Vec<Category>,
     /// `(image id, pair count)`, image-ascending.
     images: Vec<(u64, usize)>,

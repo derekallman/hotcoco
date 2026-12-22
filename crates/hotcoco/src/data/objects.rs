@@ -766,6 +766,7 @@ impl Columns {
             crowd,
             areas,
             keypoints,
+            group_of,
         } = columns;
         let n = labels.len();
         for (name, len) in [
@@ -776,6 +777,7 @@ impl Columns {
             ("crowd", crowd.as_ref().map(Vec::len)),
             ("areas", areas.as_ref().map(Vec::len)),
             ("keypoints", keypoints.as_ref().map(Vec::len)),
+            ("group_of", group_of.as_ref().map(Vec::len)),
         ] {
             if let Some(len) = len.filter(|&len| len != n) {
                 return Err(Error::InvalidInput(format!(
@@ -826,7 +828,7 @@ impl Columns {
             keypoints: keypoints.map(Sparse::full),
             num_keypoints: None,
             obbs: None,
-            group_of: None,
+            group_of: group_of.map(Sparse::full),
             extra: None,
         })
     }
@@ -1240,6 +1242,9 @@ pub struct ObjectColumns {
     pub areas: Option<Vec<f64>>,
     /// The keypoints of each object, a flat `[x, y, v, x, y, v, ...]` list.
     pub keypoints: Option<Vec<Vec<f64>>>,
+    /// Whether each object is an Open Images group-of box: one box around
+    /// several instances.
+    pub group_of: Option<Vec<bool>>,
 }
 
 impl ObjectColumns {
@@ -1283,6 +1288,13 @@ impl ObjectColumns {
     #[must_use]
     pub fn crowd(mut self, crowd: Vec<bool>) -> Self {
         self.crowd = Some(crowd);
+        self
+    }
+
+    /// Sets which objects are Open Images group-of boxes.
+    #[must_use]
+    pub fn group_of(mut self, group_of: Vec<bool>) -> Self {
+        self.group_of = Some(group_of);
         self
     }
 

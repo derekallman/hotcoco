@@ -69,20 +69,8 @@ pub fn expand_annotations(coco: &COCO, hierarchy: &Hierarchy) -> COCO {
         }
     }
 
-    // Collect existing category IDs
-    let existing_cat_ids: HashSet<u64> = coco.dataset.categories.iter().map(|c| c.id).collect();
-
-    // Add virtual categories for hierarchy-only nodes
     let mut categories = coco.dataset.categories.clone();
-    for &id in &hierarchy.all_ids() {
-        if !existing_cat_ids.contains(&id) {
-            categories.push(Category {
-                id,
-                name: hierarchy.name_of(id).unwrap_or("_unknown").to_string(),
-                ..Default::default()
-            });
-        }
-    }
+    categories.extend(virtual_categories(&categories, hierarchy));
 
     let dataset = Dataset {
         info: coco.dataset.info.clone(),
@@ -93,6 +81,19 @@ pub fn expand_annotations(coco: &COCO, hierarchy: &Hierarchy) -> COCO {
     };
 
     COCO::from_dataset(dataset)
+}
+
+/// A category for each node of `hierarchy` that is none of `categories`.
+pub(super) fn virtual_categories(categories: &[Category], hierarchy: &Hierarchy) -> Vec<Category> {
+    let existing: HashSet<u64> = categories.iter().map(|c| c.id).collect();
+    (hierarchy.all_ids().into_iter())
+        .filter(|id| !existing.contains(id))
+        .map(|id| Category {
+            id,
+            name: hierarchy.name_of(id).unwrap_or("_unknown").to_string(),
+            ..Default::default()
+        })
+        .collect()
 }
 
 /// What makes two annotations the same annotation for expansion: everything

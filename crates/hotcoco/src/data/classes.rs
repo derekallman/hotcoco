@@ -40,7 +40,7 @@
 //! # Ok::<(), hotcoco::Error>(())
 //! ```
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
@@ -252,6 +252,48 @@ fn add_edge(parents: &mut Edges, child: &str, parent: &str) {
     }
 }
 
+/// A node of an Open Images hierarchy file.
+#[derive(Deserialize)]
+struct OidNode {
+    #[serde(rename = "LabelName")]
+    label: String,
+    #[serde(rename = "Subcategory", default)]
+    children: Vec<OidNode>,
+}
+
+/// An Open Images hierarchy file: the label of its outermost node, and a
+/// `(child, parent)` pair of labels for every other node, in file order.
+///
+/// The outermost node only holds the classes together: "Entity", in the files
+/// Open Images ships, which the class list lacks. What reads the edges leaves
+/// out those to it unless it is a class.
+pub(crate) struct OidTree {
+    pub(crate) root: String,
+    pub(crate) edges: Vec<(String, String)>,
+}
+
+impl OidTree {
+    /// # Errors
+    ///
+    /// [`Error::Json`] if `json` is not nested `LabelName` and `Subcategory`
+    /// fields.
+    pub(crate) fn read(json: &str) -> Result<Self> {
+        fn walk(node: OidNode, edges: &mut Vec<(String, String)>) {
+            for child in node.children {
+                edges.push((child.label.clone(), node.label.clone()));
+                walk(child, edges);
+            }
+        }
+        let root: OidNode = serde_json::from_str(json)?;
+        let mut tree = OidTree {
+            root: root.label.clone(),
+            edges: Vec::new(),
+        };
+        walk(root, &mut tree.edges);
+        Ok(tree)
+    }
+}
+
 impl Classes {
     /// An empty class list.
     pub fn new() -> Self {
@@ -362,7 +404,7 @@ impl Classes {
     /// The direct parents of `class`: its own supercategory, then the edges
     /// added under its name. The supercategory of another class of the same
     /// name is not one of them.
-    fn parents_of<'a>(&'a self, class: &'a Class) -> Vec<&'a str> {
+    pub(crate) fn parents_of<'a>(&'a self, class: &'a Class) -> Vec<&'a str> {
         let mut out: Vec<&str> = Vec::new();
         let added = self.parents.get(class.name()).into_iter().flatten();
         for parent in class.group().into_iter().chain(added.map(String::as_str)) {
@@ -375,7 +417,7 @@ impl Classes {
 
     /// The direct parents of the name `name`: the supercategory of every
     /// class the list started with under that name, then the added edges.
-    fn parents_of_name<'a>(&'a self, name: &str) -> impl Iterator<Item = &'a str> {
+    pub(crate) fn parents_of_name<'a>(&'a self, name: &str) -> impl Iterator<Item = &'a str> {
         let recorded = self.supercategories.get(name).into_iter().flatten();
         let added = self.parents.get(name).into_iter().flatten();
         recorded.chain(added).map(String::as_str)
@@ -450,6 +492,52 @@ impl Classes {
             add_edge(&mut out.parents, &child.into(), &parent.into());
         }
         out
+    }
+
+    /// Adds the edges of an Open Images hierarchy file, such as
+    /// `bbox_labels_600_hierarchy.json`, and returns the new list.
+    ///
+    /// The file names a class by its MID, such as "/m/0jbk". `names` gives a
+    /// MID its name in this list, as
+    /// [`convert::read_class_descriptions`](crate::convert::read_class_descriptions)
+    /// reads it; a MID it lacks stands for itself. The file's outermost node,
+    /// which only holds the classes together, is no parent unless this list
+    /// has a class of its name.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Json`] if `json` is not nested `LabelName` and `Subcategory`
+    /// fields, and [`Error::InvalidInput`] when the file names no class of the
+    /// list: the two then name classes differently, and no box would have a
+    /// parent.
+    pub fn with_oid_hierarchy(&self, json: &str, names: &HashMap<String, String>) -> Result<Self> {
+        let tree = OidTree::read(json)?;
+        let name_of = |label: &str| {
+            names
+                .get(label)
+                .map_or_else(|| label.to_string(), Clone::clone)
+        };
+        let known: FxHashSet<&str> = self.classes.iter().map(Class::name).collect();
+        let root = name_of(&tree.root);
+        let mut edges: Vec<(String, String)> = Vec::with_capacity(tree.edges.len());
+        let mut found = known.contains(root.as_str());
+        for (child, parent) in &tree.edges {
+            let (child, parent) = (name_of(child), name_of(parent));
+            found |= known.contains(child.as_str());
+            if parent != root || known.contains(root.as_str()) {
+                edges.push((child, parent));
+            }
+        }
+        if !found && !self.is_empty() {
+            let first = tree.edges.first().map_or(&tree.root, |(child, _)| child);
+            return Err(Error::InvalidInput(format!(
+                "the hierarchy file names none of the {} classes: it has {first:?} where the \
+                 list has {:?}. Give the class descriptions the names came from",
+                self.len(),
+                self.classes[0].name(),
+            )));
+        }
+        Ok(self.with_parents(edges))
     }
 
     /// Sets the WordNet entry of the given classes, each an `(id, entry)`

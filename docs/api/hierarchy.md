@@ -14,6 +14,9 @@ ev.run()
 
 See the [Open Images evaluation](../guide/lvis-open-images.md#open-images-evaluation) guide for a full walkthrough.
 
+[`DetectionEval`](detection.md#open-images) takes no `Hierarchy`: it reads the
+parents its class list holds.
+
 ---
 
 ## Constructors
@@ -88,15 +91,15 @@ ev = COCOeval(coco_gt, coco_dt, "bbox", oid_style=True)   # hierarchy derived
 ```
 
 Each category with a `supercategory` is linked to the category of that name; when
-no such category exists a virtual node is created, and self-referencing
-supercategories (`name == supercategory`) are skipped. Categories without a
+no such category exists a virtual node is created, and an empty or self-referencing
+supercategory (`name == supercategory`) is skipped. Categories without a
 `supercategory` produce a flat hierarchy, which makes expansion a no-op — matching
 still uses Open Images semantics (group-of handling, a single IoU threshold).
 
 !!! note "Rust-only constructor"
-    The explicit form, `Hierarchy::from_categories(&categories)`, is available in
-    the Rust crate. Python has no `from_categories` — use the automatic derivation
-    above, or build the hierarchy explicitly with `from_parent_map`, `from_file`,
+    The explicit forms, `Hierarchy::from_categories(&categories)` and
+    `Hierarchy::from_classes(&classes)`, are available in the Rust crate. Python has
+    neither — use the automatic derivation above, or build the hierarchy explicitly with `from_parent_map`, `from_file`,
     or `from_dict`.
 
 ---

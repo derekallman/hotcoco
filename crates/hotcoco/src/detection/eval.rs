@@ -27,6 +27,7 @@ use crate::report::EvalReport;
 use crate::types::{self, Category, placeholder_cat_name};
 
 use super::dets::{DtSource, reads_columns};
+use super::hierarchy::Hierarchy;
 use super::inputs::{Inputs, InputsState, Kept};
 use super::streaming::{ParamsState, mismatch, params_mismatch};
 use super::{
@@ -35,7 +36,7 @@ use super::{
 };
 
 /// Detection evaluation: AP and AR over boxes, masks, keypoints, or oriented
-/// boxes, by the COCO or LVIS protocol.
+/// boxes, by the COCO, LVIS, or Open Images protocol.
 ///
 /// Categories come from the data unless given: the first ground truth that
 /// [`update`](Self::update) receives fixes them, and an annotation or
@@ -269,44 +270,83 @@ impl DetectionEval {
     /// An evaluator with `params` under `eval_mode`'s protocol, its
     /// categories `categories`, or the data's when `None`.
     ///
+    /// Under [`EvalMode::OpenImages`], ground-truth boxes count for every
+    /// class above their own, and predictions do with `params.expand_dt`. The
+    /// hierarchy is the one the categories hold in their supercategories;
+    /// [`with_classes`](Self::with_classes) takes one with added parents.
+    ///
     /// # Errors
     ///
     /// `Error::InvalidInput` for no IoU threshold, recall threshold,
     /// `max_dets` cap, or area range, a threshold outside 0 to 1, an area
-    /// range whose lower bound is above its upper, two categories with one
-    /// id, and [`EvalMode::OpenImages`], which is not supported yet:
-    /// hierarchy expansion needs the whole ground truth before the first
-    /// image is matched.
+    /// range whose lower bound is above its upper, a keypoint run's sigma that
+    /// is not a positive number, two categories with one id, and
+    /// [`EvalMode::OpenImages`] with a geometry other than boxes.
     pub fn new(
         params: Params,
         eval_mode: EvalMode,
         categories: Option<Vec<Category>>,
     ) -> Result<Self> {
-        if eval_mode == EvalMode::OpenImages {
-            return Err(Error::InvalidInput(
-                "DetectionEval does not support Open Images yet: hierarchy expansion needs the \
-                 whole ground truth before the first image is matched. COCOeval evaluates \
-                 Open Images."
-                    .to_string(),
-            ));
-        }
+        // A class list holds an id once; this is its error.
+        let classes = categories.map(data::Classes::from_categories).transpose()?;
+        Self::over(params, eval_mode, classes.as_ref())
+    }
+
+    /// [`new`](Self::new) with the categories `classes`, and the parents added
+    /// to them with [`Classes::with_parents`](data::Classes::with_parents) or
+    /// [`Classes::with_oid_hierarchy`](data::Classes::with_oid_hierarchy),
+    /// which the Open Images protocol reads.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`new`](Self::new).
+    pub fn with_classes(
+        params: Params,
+        eval_mode: EvalMode,
+        classes: &data::Classes,
+    ) -> Result<Self> {
+        Self::over(params, eval_mode, Some(classes))
+    }
+
+    fn over(params: Params, eval_mode: EvalMode, classes: Option<&data::Classes>) -> Result<Self> {
         check_params(&params)?;
-        if let Some(categories) = &categories {
-            // A class list holds an id once; this is its error.
-            data::Classes::from_categories(categories.clone())?;
+        if eval_mode == EvalMode::OpenImages && params.iou_type != IouType::Bbox {
+            return Err(Error::InvalidInput(format!(
+                "the Open Images protocol evaluates boxes, not {}",
+                params.iou_type.geometry()
+            )));
         }
-        let stream = categories
-            .map(|c| StreamingEval::new(params.clone(), eval_mode, c))
-            .transpose()?;
-        Ok(DetectionEval {
+        let mut ev = DetectionEval {
             params,
             eval_mode,
-            stream,
+            stream: None,
             inferred: false,
             updated: false,
             ids: ImageIds::Unset,
             kept: Kept::default(),
-        })
+        };
+        if let Some(classes) = classes {
+            ev.stream = Some(ev.stream_over(classes.to_categories(), Some(classes))?);
+        }
+        Ok(ev)
+    }
+
+    /// What matches images of `categories`. `classes` is the list they came
+    /// from, when there is one: it can hold parents that records cannot.
+    fn stream_over(
+        &self,
+        categories: Vec<Category>,
+        classes: Option<&data::Classes>,
+    ) -> Result<StreamingEval> {
+        let params = self.params.clone();
+        if self.eval_mode != EvalMode::OpenImages {
+            return StreamingEval::new(params, self.eval_mode, categories);
+        }
+        let hierarchy = classes.map_or_else(
+            || Hierarchy::from_categories(&categories),
+            Hierarchy::from_classes,
+        );
+        Ok(StreamingEval::open_images(params, categories, hierarchy))
     }
 
     /// Whether to keep what every update is given, for
@@ -357,9 +397,46 @@ impl DetectionEval {
     }
 
     /// The categories, once known: given at construction, read off the first
-    /// ground truth, or inferred from the labels seen so far.
+    /// ground truth, or inferred from the labels seen so far. Under Open
+    /// Images they include the hierarchy's groups that are no class of the
+    /// data, which are scored as classes are.
     pub fn categories(&self) -> Option<&[Category]> {
         self.stream.as_ref().map(StreamingEval::categories)
+    }
+
+    /// The class list, once known: [`categories`](Self::categories) without
+    /// the groups that are no class of the data, and with the parents the
+    /// Open Images protocol reads. An evaluator made with it is this one's
+    /// match.
+    ///
+    /// # Errors
+    ///
+    /// `Error::InvalidInput` when two categories of the data have one id.
+    pub fn classes(&self) -> Result<Option<data::Classes>> {
+        let Some(stream) = &self.stream else {
+            return Ok(None);
+        };
+        let mut categories = stream.categories().to_vec();
+        let Some(hierarchy) = stream.hierarchy() else {
+            return data::Classes::from_categories(categories).map(Some);
+        };
+        categories.retain(|c| hierarchy.name_of(c.id).is_none());
+        let classes = data::Classes::from_categories(categories)?;
+        let name_of = |id: u64| {
+            let class = || classes.get(id).map(data::Class::name);
+            hierarchy.name_of(id).or_else(class)
+        };
+        let mut edges = Vec::new();
+        for child in hierarchy.all_ids() {
+            let parents = hierarchy.parents(child).iter();
+            for (child, parent) in parents.filter_map(|&p| name_of(child).zip(name_of(p))) {
+                // A supercategory is in the records already.
+                if classes.parents_of_name(child).all(|known| known != parent) {
+                    edges.push((child, parent));
+                }
+            }
+        }
+        Ok(Some(classes.with_parents(edges)))
     }
 
     /// Match the images of `gt` against `pred` and keep the matches.
@@ -381,6 +458,8 @@ impl DetectionEval {
     /// geometry the run reads: boxes for a box run, masks for a mask run,
     /// keypoints, or oriented boxes. `load_res` draws a mask from a box
     /// result that has none, as pycocotools does; this evaluator does not.
+    /// Also when an object has more or fewer keypoints than
+    /// `params.kpt_oks_sigmas` has sigmas, which pair with them in order.
     ///
     /// `Error::InvalidState` after an
     /// [`update_images`](Self::update_images) whose images carried no ids:
@@ -416,6 +495,11 @@ impl DetectionEval {
             return Err(mixed_ids("image ids", "none"));
         }
         let iou_type = self.params.iou_type;
+        let columns = match &gt {
+            GtSource::Columns(columns) => Some(Arc::clone(columns)),
+            GtSource::Records(_) => None,
+        };
+        let classes = columns.as_ref().map(|columns| columns.classes());
         let gt = match gt {
             GtSource::Columns(columns) if !reads_columns(iou_type, self.eval_mode) => {
                 GtSource::Records(Arc::clone(columns.evaluated_coco(iou_type)))
@@ -445,12 +529,14 @@ impl DetectionEval {
         if !pred.is_empty() && !pred.any_record(iou_type, has) {
             return Err(no_geometry(iou_type, "the predictions have"));
         }
+        self.check_sigmas(gt.keypoint_lens(), format_args!("the ground truth has"))?;
+        self.check_sigmas(pred.keypoint_lens(), format_args!("the predictions have"))?;
         let mut off_size = None;
         if iou_type == IouType::Segm {
             pred.check_mask_sizes(|id| gt.image_size(id))?;
             off_size = gt.mask_size_note();
         }
-        let mut warnings = self.apply(&gt, pred, true)?;
+        let mut warnings = self.apply(&gt, pred, classes, true)?;
         warnings.extend(off_size);
         self.ids = ImageIds::Given;
         Ok(warnings)
@@ -532,6 +618,15 @@ impl DetectionEval {
             }
             if !image.pred.is_empty() && !image.pred.has_geometry(iou_type) {
                 return Err(no_geometry(iou_type, &format!("pred[{at}] has")));
+            }
+            for (side, column) in [
+                ("gt", image.gt.keypoints()),
+                ("pred", image.pred.keypoints()),
+            ] {
+                // A row without keypoints holds an empty list.
+                let rows = column.map_or(&[][..], |column| column.values());
+                let lens = rows.iter().map(Vec::len).filter(|&len| len > 0);
+                self.check_sigmas(lens, format_args!("{side}[{at}] has"))?;
             }
             if !image.pred.is_empty() && image.pred.scores().is_none() {
                 return Err(Error::InvalidInput(format!(
@@ -642,29 +737,52 @@ impl DetectionEval {
         }
         let pred = Arc::new(data::Predictions::stacked(&parts, &image_of)?).to_engine_shared()?;
         let gt = GtSource::Records(Arc::new(COCO::from_dataset(records)));
-        warnings.extend(self.apply(&gt, Cow::Owned(pred), false)?);
+        warnings.extend(self.apply(&gt, Cow::Owned(pred), classes, false)?);
         self.ids = source;
         Ok(warnings)
     }
 
+    /// That a keypoint run has a sigma for each keypoint of every object.
+    /// `lens` are the lengths of one side's `[x, y, v, ...]` lists, and `who`
+    /// is the side and its verb.
+    ///
+    /// The default sigmas are those of COCO's 17 body keypoints. With another
+    /// skeleton they would leave keypoints out, or weigh a hand as a nose.
+    fn check_sigmas(
+        &self,
+        mut lens: impl Iterator<Item = usize>,
+        who: std::fmt::Arguments<'_>,
+    ) -> Result<()> {
+        let sigmas = self.params.kpt_oks_sigmas.len();
+        if self.params.iou_type != IouType::Keypoints {
+            return Ok(());
+        }
+        match lens.find(|&len| len != 3 * sigmas) {
+            None => Ok(()),
+            Some(len) => Err(Error::InvalidInput(format!(
+                "{who} an object with {} keypoint(s), and kpt_oks_sigmas has {sigmas}: give one \
+                 sigma for each keypoint, in order",
+                len / 3
+            ))),
+        }
+    }
+
     /// [`update`](Self::update), once the caller has settled where the image
-    /// ids come from. `whole` says the update is a dataset and its
-    /// predictions, not a batch given image by image.
+    /// ids come from. `classes` is the class list `gt` came with, and `whole`
+    /// says the update is a dataset and its predictions, not a batch given
+    /// image by image.
     fn apply(
         &mut self,
         gt: &GtSource,
         pred: Cow<'_, Predictions>,
+        classes: Option<&data::Classes>,
         whole: bool,
     ) -> Result<Vec<String>> {
         let created = self.stream.is_none();
         if created {
             let categories = gt.categories().to_vec();
             self.inferred = categories.is_empty();
-            self.stream = Some(StreamingEval::new(
-                self.params.clone(),
-                self.eval_mode,
-                categories,
-            )?);
+            self.stream = Some(self.stream_over(categories, classes)?);
         }
         let result = self.update_stream(gt, pred, whole);
         if result.is_err() && created {
@@ -957,6 +1075,13 @@ impl DetectionEval {
             }
             _ => {}
         }
+        if self.eval_mode == new.eval_mode && ours.hierarchy() != theirs.hierarchy() {
+            return unpaired(
+                "the two have different class hierarchies, so a box counts for other classes in \
+                 one than in the other. Give both the same classes"
+                    .into(),
+            );
+        }
         let to_ours = missing_categories(theirs, ours);
         let to_theirs = missing_categories(ours, theirs);
         for (side, inferred, missing) in [
@@ -1059,7 +1184,8 @@ impl DetectionEval {
                 "{method} reads the boxes and masks, and this evaluator {why}"
             )));
         };
-        let ev = COCOeval::with_mode(gt, dt, stream.params().clone(), self.eval_mode, None);
+        let (params, hierarchy) = (stream.params().clone(), stream.hierarchy().cloned());
+        let ev = COCOeval::with_mode(gt, dt, params, self.eval_mode, hierarchy);
         Ok((stream, ev))
     }
 
@@ -1076,7 +1202,7 @@ impl DetectionEval {
     /// across hotcoco versions.
     pub fn to_bytes(&self) -> Vec<u8> {
         let header = serde_json::to_vec(&Header {
-            eval_mode: mode_name(self.eval_mode).to_string(),
+            eval_mode: self.eval_mode.state_name().to_string(),
             params: ParamsState::from(&self.params),
             inferred: self.inferred,
             updated: self.updated,
@@ -1121,11 +1247,8 @@ impl DetectionEval {
             .ok_or_else(|| bad("truncated header"))?;
         let header: Header =
             serde_json::from_slice(&bytes[16..header_end]).map_err(|e| bad(&e.to_string()))?;
-        let eval_mode = match header.eval_mode.as_str() {
-            "coco" => EvalMode::Coco,
-            "lvis" => EvalMode::Lvis,
-            other => return Err(bad(&format!("unknown eval mode {other:?}"))),
-        };
+        let eval_mode = EvalMode::from_state_name(&header.eval_mode)
+            .ok_or_else(|| bad(&format!("unknown eval mode {:?}", header.eval_mode)))?;
         let rest = &bytes[header_end..];
         let stream = (!rest.is_empty())
             .then(|| StreamingEval::from_bytes(rest))
@@ -1214,6 +1337,15 @@ fn check_params(params: &Params) -> Result<()> {
     if params.area_ranges.is_empty() {
         return bad("area_ranges is empty: give at least one area range".into());
     }
+    if params.iou_type == IouType::Keypoints {
+        let positive = |s: &f64| s.is_finite() && *s > 0.0;
+        if params.kpt_oks_sigmas.is_empty() {
+            return bad("kpt_oks_sigmas is empty: give one sigma for each keypoint".into());
+        }
+        if let Some(s) = params.kpt_oks_sigmas.iter().find(|s| !positive(s)) {
+            return bad(format!("kpt_oks_sigmas must be positive numbers, got {s}"));
+        }
+    }
     // Ordered or equal, which a NaN bound is not.
     let ordered = |r: &&crate::params::AreaRange| {
         matches!(
@@ -1245,12 +1377,4 @@ struct Header {
     ids: ImageIds,
     keep_inputs: bool,
     inputs: Option<Vec<InputsState>>,
-}
-
-fn mode_name(mode: EvalMode) -> &'static str {
-    match mode {
-        EvalMode::Coco => "coco",
-        EvalMode::Lvis => "lvis",
-        EvalMode::OpenImages => unreachable!("rejected by new()"),
-    }
 }

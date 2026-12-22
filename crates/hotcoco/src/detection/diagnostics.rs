@@ -384,6 +384,12 @@ impl COCOeval {
             }
         }
 
+        // `gt_status` iterates in hash order, and two missed objects on one box
+        // tie: the lowest id is the earliest.
+        for cand in by_image.values_mut() {
+            cand.fn_gts.sort_unstable_by_key(|gt| gt.gt_id);
+        }
+
         let mut errors: Vec<LabelError> = by_image
             .iter()
             .flat_map(|(&img_id, cand)| {
@@ -525,6 +531,36 @@ mod tests {
     fn make_dt(gt: &COCO, anns_json: serde_json::Value) -> COCO {
         let anns: Vec<Annotation> = serde_json::from_value(anns_json).unwrap();
         gt.load_res_anns(anns).unwrap()
+    }
+
+    /// Two missed objects on one box, as Open Images expansion writes them, are
+    /// as good a match for a stray detection. The one with the lowest id is
+    /// named, every time.
+    #[test]
+    fn a_tie_between_missed_objects_names_the_first() {
+        let anns: Vec<serde_json::Value> = (1..=8)
+            .map(|id| {
+                serde_json::json!({"id": id, "image_id": 1, "category_id": id,
+                                   "bbox": [10, 10, 20, 20], "area": 400, "iscrowd": 0})
+            })
+            .collect();
+        let categories: Vec<serde_json::Value> = (1..=9)
+            .map(|id| serde_json::json!({"id": id, "name": format!("c{id}")}))
+            .collect();
+        let gt = make_gt(serde_json::json!({
+            "images": [{"id": 1, "width": 100, "height": 100}],
+            "annotations": anns, "categories": categories,
+        }));
+        let dt = make_dt(
+            &gt,
+            serde_json::json!([{"image_id": 1, "category_id": 9, "bbox": [10, 10, 20, 20], "score": 0.9}]),
+        );
+        let mut ev = COCOeval::new(gt, dt, IouType::Bbox);
+        ev.evaluate().unwrap();
+        for _ in 0..8 {
+            let diag = ev.image_diagnostics(0.5, 0.5).unwrap();
+            assert_eq!(diag.label_errors[0].gt_id, Some(1));
+        }
     }
 
     fn make_gt_dt() -> (COCO, COCO) {

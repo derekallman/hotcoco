@@ -23,11 +23,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   and equal to `COCOeval`'s; `compare` takes two of them. The last three read boxes and
   masks, so a loop's evaluator needs `keep_inputs=True`. `slice_by` gives a `Report`
   per slice, and "not computed" is `None`.
+- **`DetectionEval` scores Open Images**: `protocol="openimages"`, on a whole dataset or in
+  a loop, equal to `COCOeval(oid_style=True)`. The class hierarchy comes from the class
+  list; `Classes.with_oid_hierarchy` adds the one in an Open Images file. `expand_dt=True`
+  expands predictions too, and `Annotations` and dict items take a `group_of` column.
+- **`DetectionEval` takes `kpt_oks_sigmas`**, for a skeleton other than COCO's 17 keypoints.
 
 ### Changed
 
 - **`StreamingEval.finalize().calibration()` works**: it reads the matches a stream
   keeps. It raised `RuntimeError`.
+- **`DetectionEval` refuses an object with more or fewer keypoints than it has sigmas**,
+  with a `ValueError`. It scored any skeleton with COCO's 17 sigmas. `COCOeval` still does.
 - **`DetectionEval` holds on to the dataset and predictions** of a run that is one
   `update` of a whole `Dataset`, for the analyses: about 70 bytes a box beside the
   matches. A pickle it wrote in 1.7 is refused with an error.
@@ -40,6 +47,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   Name it in `label_to_id` to keep it. In Rust, `Hierarchy::from_parents` is new.
 - **Open Images: an expanded box follows the box it was made from**, as in the reference,
   so a detection inside two group-of boxes goes to the same one.
+- **Open Images: an empty `supercategory` is no class.** Every category with `""` was put
+  under a class of that name, which counted in the mean.
+- **`image_diagnostics` names the same missed object every run** when a wrong-class
+  detection overlaps two of them equally. It named either.
 - **`Dataset.concat` keeps image ids.** It gave the images of every dataset after the
   first new ids, so their predictions scored against the wrong image or none: two
   datasets at AP 1.0 joined into one at 0.42. Two datasets that share an image id are

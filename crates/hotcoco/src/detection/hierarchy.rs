@@ -1,21 +1,25 @@
 //! Category hierarchy for Open Images detection evaluation.
 //!
-//! Supports four construction methods:
+//! Supports five construction methods:
 //! - [`Hierarchy::from_parent_map`] — from an explicit child→parent mapping.
 //! - [`Hierarchy::from_parents`] — the same, for a category with several parents.
 //! - [`Hierarchy::from_categories`] — derives hierarchy from `Category.supercategory` fields.
+//! - [`Hierarchy::from_classes`] — reads the parents a class list holds.
 //! - [`Hierarchy::from_oid_json`] — parses the Open Images hierarchy JSON format.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::Category;
+use crate::data::Classes;
+use crate::data::classes::OidTree;
 
 /// Resolve a name to its category id, minting a virtual one on first miss.
 ///
-/// Shared by [`Hierarchy::from_categories`] (over supercategory names) and
-/// [`Hierarchy::from_oid_json`] (over OID labels) — both need "real id if
+/// Shared by [`Hierarchy::from_categories`] (over supercategory names),
+/// [`Hierarchy::from_classes`] (over parents' names), and
+/// [`Hierarchy::from_oid_json`] (over OID labels) — all need "real id if
 /// known, else a stable id reused across repeat references, else a fresh one
 /// counting down from `u64::MAX - 1`." The caller does its own real-id lookup
 /// (its map's key type varies — `&str` vs `String`) and passes the result in,
@@ -43,7 +47,7 @@ fn resolve_id(
 /// A category can have several parents, as 45 of the 601 Open Images classes
 /// do. The hierarchy supports ancestor lookups (self + every category above it)
 /// for GT/DT expansion.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Hierarchy {
     /// cat_id → list of direct child cat_ids
     children_map: HashMap<u64, Vec<u64>>,
@@ -157,8 +161,9 @@ impl Hierarchy {
 
         for cat in categories {
             if let Some(ref supercat) = cat.supercategory {
-                if supercat == &cat.name {
-                    // Skip self-referencing supercategories
+                if supercat == &cat.name || supercat.is_empty() {
+                    // Skip self-referencing supercategories, and the empty
+                    // name some exporters write for "none".
                     continue;
                 }
                 let real_id = name_to_id.get(supercat.as_str()).copied();
@@ -169,6 +174,53 @@ impl Hierarchy {
 
         let mut h = Self::from_parent_map(parent_map);
         // Invert virtual_names (name → id) back to (id → name) for expand.rs.
+        h.virtual_names = virtual_names.into_iter().map(|(k, v)| (v, k)).collect();
+        h
+    }
+
+    /// The hierarchy a class list holds: each class's supercategory and the
+    /// parents added with [`Classes::with_parents`].
+    ///
+    /// A parent that is the name of a class is that class, the last of
+    /// several that share the name. Any other gets a virtual node, and so do
+    /// the parents of its own. For a list without added parents, this is
+    /// [`from_categories`](Self::from_categories) of its records.
+    pub fn from_classes(classes: &Classes) -> Self {
+        let name_to_id: HashMap<&str, u64> = classes.iter().map(|c| (c.name(), c.id())).collect();
+        let mut virtual_id = u64::MAX - 1;
+        let mut virtual_names: HashMap<String, u64> = HashMap::new();
+        // The virtual nodes in the order they were made, whose parents go by
+        // name.
+        let mut groups: Vec<(&str, u64)> = Vec::new();
+        let mut parents: HashMap<u64, Vec<u64>> = HashMap::new();
+        let mut id_of = |name| {
+            let made = virtual_names.len();
+            let real_id = name_to_id.get(name).copied();
+            let id = resolve_id(name, real_id, &mut virtual_names, &mut virtual_id);
+            (id, virtual_names.len() > made)
+        };
+        for class in classes {
+            for name in classes.parents_of(class) {
+                let (id, new) = id_of(name);
+                if new {
+                    groups.push((name, id));
+                }
+                parents.entry(class.id()).or_default().push(id);
+            }
+        }
+        let mut at = 0;
+        while let Some(&(group, group_id)) = groups.get(at) {
+            for name in classes.parents_of_name(group) {
+                let (id, new) = id_of(name);
+                if new {
+                    groups.push((name, id));
+                }
+                parents.entry(group_id).or_default().push(id);
+            }
+            at += 1;
+        }
+
+        let mut h = Self::from_parents(parents);
         h.virtual_names = virtual_names.into_iter().map(|(k, v)| (v, k)).collect();
         h
     }
@@ -193,49 +245,27 @@ impl Hierarchy {
         json: &str,
         label_to_id: &HashMap<String, u64>,
     ) -> crate::error::Result<Self> {
-        struct Walk<'a> {
-            label_to_id: &'a HashMap<String, u64>,
-            parents: HashMap<u64, Vec<u64>>,
-            virtual_labels: HashMap<String, u64>,
-            next_virtual_id: u64,
-        }
-
-        impl Walk<'_> {
-            /// Record the nodes under `node`, whose own id is `parent`.
-            fn children(&mut self, node: &OidNode, parent: Option<u64>) {
-                for child in &node.subcategory {
-                    let id = resolve_id(
-                        &child.label_name,
-                        self.label_to_id.get(&child.label_name).copied(),
-                        &mut self.virtual_labels,
-                        &mut self.next_virtual_id,
-                    );
-                    let parents = self.parents.entry(id).or_default();
-                    if let Some(parent) = parent {
-                        if !parents.contains(&parent) {
-                            parents.push(parent);
-                        }
-                    }
-                    self.children(child, Some(id));
-                }
+        let tree = OidTree::read(json)?;
+        let mut virtual_id = u64::MAX - 1;
+        let mut virtual_labels: HashMap<String, u64> = HashMap::new();
+        let mut parents: HashMap<u64, Vec<u64>> = HashMap::new();
+        for (child, parent) in &tree.edges {
+            let mut id_of = |label: &str| {
+                let real_id = label_to_id.get(label).copied();
+                resolve_id(label, real_id, &mut virtual_labels, &mut virtual_id)
+            };
+            let above = parents.entry(id_of(child)).or_default();
+            if *parent == tree.root && !label_to_id.contains_key(parent) {
+                continue;
+            }
+            let parent = id_of(parent);
+            if !above.contains(&parent) {
+                above.push(parent);
             }
         }
 
-        let root: OidNode = serde_json::from_str(json)?;
-        let mut walk = Walk {
-            label_to_id,
-            parents: HashMap::new(),
-            virtual_labels: HashMap::new(),
-            next_virtual_id: u64::MAX - 1,
-        };
-        walk.children(&root, label_to_id.get(&root.label_name).copied());
-
-        let mut h = Self::from_parents(walk.parents);
-        h.virtual_names = walk
-            .virtual_labels
-            .into_iter()
-            .map(|(k, v)| (v, k))
-            .collect();
+        let mut h = Self::from_parents(parents);
+        h.virtual_names = virtual_labels.into_iter().map(|(k, v)| (v, k)).collect();
         Ok(h)
     }
 
@@ -290,11 +320,26 @@ impl Hierarchy {
     }
 }
 
-/// A node in the Open Images hierarchy JSON format.
-#[derive(Deserialize)]
-struct OidNode {
-    #[serde(rename = "LabelName")]
-    label_name: String,
-    #[serde(rename = "Subcategory", default)]
-    subcategory: Vec<OidNode>,
+/// A [`Hierarchy`] as a saved state holds it.
+#[derive(Serialize, Deserialize)]
+pub(super) struct HierarchyState {
+    parents: BTreeMap<u64, Vec<u64>>,
+    names: BTreeMap<u64, String>,
+}
+
+impl From<&Hierarchy> for HierarchyState {
+    fn from(h: &Hierarchy) -> Self {
+        HierarchyState {
+            parents: h.parents_map.clone().into_iter().collect(),
+            names: h.virtual_names.clone().into_iter().collect(),
+        }
+    }
+}
+
+impl From<HierarchyState> for Hierarchy {
+    fn from(state: HierarchyState) -> Self {
+        let mut h = Hierarchy::from_parents(state.parents.into_iter().collect());
+        h.virtual_names = state.names.into_iter().collect();
+        h
+    }
 }

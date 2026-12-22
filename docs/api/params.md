@@ -157,7 +157,7 @@ Whether to evaluate per-category. When `False`, all detections and ground truth 
 
 ### `kpt_oks_sigmas`
 
-Per-keypoint OKS sigma values. Controls how strictly each keypoint is evaluated — higher sigma means more tolerance.
+Per-keypoint OKS sigma values. Controls how strictly each keypoint is evaluated — higher sigma means more tolerance. A skeleton other than COCO's needs its own, one for each keypoint in order: `COCOeval` does not check the count, and [`DetectionEval`](detection.md#update) refuses a different one.
 
 | | Python | Rust |
 |---|---|---|

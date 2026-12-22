@@ -310,6 +310,21 @@ impl Predictions {
         }
     }
 
+    /// The length of each detection's keypoint list, those without one left out.
+    pub(crate) fn keypoint_lens(&self) -> Box<dyn Iterator<Item = usize> + '_> {
+        let lens: Box<dyn Iterator<Item = usize> + '_> = match &self.source {
+            Source::Records(anns) => {
+                Box::new((anns.iter()).map(|ann| ann.keypoints.as_ref().map_or(0, Vec::len)))
+            }
+            Source::Posed(_, source) => {
+                Box::new((0..self.len()).map(|row| source.keypoints(row).len()))
+            }
+            // Read by a box or a mask run.
+            Source::Boxes(_) | Source::Masked(..) => Box::new(std::iter::empty()),
+        };
+        Box::new(lens.filter(|&len| len > 0))
+    }
+
     /// The detections as records, as given: no id, area, or other field is
     /// derived until they are paired with a ground truth. Detections loaded
     /// as columns are made records here, their boxes `[x, y, width, height]`.
