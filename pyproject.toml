@@ -101,6 +101,9 @@ select = ["E", "F", "I"]
 split-on-trailing-comma = false
 
 [tool.ruff.format]
+# Ruff 0.17 formats the code blocks in Markdown files too. The examples in the
+# docs are laid out by hand, so only Python files are formatted.
+exclude = ["*.md"]
 quote-style = "double"
 skip-magic-trailing-comma = true
 
