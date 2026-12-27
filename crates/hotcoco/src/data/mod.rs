@@ -1,7 +1,7 @@
 //! The native data model: what an evaluator reads.
 //!
 //! [`types`](crate::types) is the COCO file format, one record per object.
-//! This module is the model the 2.0 API is built on: the objects of a dataset
+//! This module is the model the native API is built on: the objects of a dataset
 //! or of a model's output held as equal-length columns, with the pieces that
 //! cannot be a plain column given a type of their own.
 //!
@@ -14,7 +14,8 @@
 //! | [`dataset::Image`] | One image and its facts. |
 //! | [`dataset::Dataset`] | Images, classes, and annotations: a ground truth. |
 //!
-//! Preview: nothing here is stable until 2.0.
+//! Preview: [Stability and versions](https://derekallman.github.io/hotcoco/getting-started/stability/)
+//! says what might change, and when.
 
 pub mod classes;
 pub mod dataset;

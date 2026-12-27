@@ -1,8 +1,9 @@
 {
-  "_comment": "Open Images detection AP produced by the TensorFlow Object Detection API (OpenImagesDetectionEvaluator, group_of_weight=1.0), NOT by hotcoco. This is the Challenge detection metric without the non-exhaustive image-level-label filter, which hotcoco does not implement. Consumed by scripts/parity_oid.py. Regenerate with scripts/gen_oid_fixtures.py (needs network access).",
+  "_comment": "Open Images detection AP produced by the TensorFlow Object Detection API (OpenImagesDetectionEvaluator, group_of_weight=1.0), NOT by hotcoco. This is the Challenge detection metric without the non-exhaustive image-level-label filter, which hotcoco does not implement. Consumed by tests/test_parity_oid.py. Regenerate with scripts/gen_oid_fixtures.py (needs network access).",
   "reference": {
     "source": "github.com/tensorflow/models @ 4d7bdd8c170ee90850f2f9ccef0f6d19b817de35, research/object_detection",
     "evaluator": "OpenImagesDetectionEvaluator(group_of_weight=1.0)",
+    "expansion": "OIDHierarchicalLabelsExpansion",
     "numpy": "2.4.3"
   },
   "cases": [
@@ -599,6 +600,198 @@
           "2": 1.0
         },
         "mAP": 1.0
+      }
+    },
+    {
+      "name": "expanded_group_of_boxes_keep_their_order",
+      "categories": [
+        {
+          "id": 1,
+          "name": "c1"
+        },
+        {
+          "id": 2,
+          "name": "c2"
+        }
+      ],
+      "annotations": [
+        {
+          "id": 1,
+          "image_id": 1,
+          "category_id": 1,
+          "bbox": [
+            0.0,
+            0.0,
+            200.0,
+            200.0
+          ],
+          "area": 40000.0,
+          "iscrowd": 0,
+          "is_group_of": true
+        },
+        {
+          "id": 2,
+          "image_id": 1,
+          "category_id": 2,
+          "bbox": [
+            100.0,
+            0.0,
+            200.0,
+            200.0
+          ],
+          "area": 40000.0,
+          "iscrowd": 0,
+          "is_group_of": true
+        }
+      ],
+      "detections": [
+        {
+          "id": 1,
+          "image_id": 1,
+          "category_id": 2,
+          "bbox": [
+            120.0,
+            20.0,
+            60.0,
+            60.0
+          ],
+          "area": 3600.0,
+          "iscrowd": 0,
+          "score": 0.9
+        },
+        {
+          "id": 2,
+          "image_id": 1,
+          "category_id": 2,
+          "bbox": [
+            10.0,
+            20.0,
+            60.0,
+            60.0
+          ],
+          "area": 3600.0,
+          "iscrowd": 0,
+          "score": 0.8
+        }
+      ],
+      "tree": "{\"LabelName\": \"entity\", \"Subcategory\": [{\"LabelName\": \"c2\", \"Subcategory\": [{\"LabelName\": \"c1\", \"Subcategory\": []}]}]}",
+      "expected": {
+        "per_class": {
+          "1": 0.0,
+          "2": 0.5
+        },
+        "mAP": 0.25
+      }
+    },
+    {
+      "name": "class_under_two_parents",
+      "categories": [
+        {
+          "id": 1,
+          "name": "c1"
+        },
+        {
+          "id": 2,
+          "name": "c2"
+        },
+        {
+          "id": 3,
+          "name": "c3"
+        }
+      ],
+      "annotations": [
+        {
+          "id": 1,
+          "image_id": 1,
+          "category_id": 1,
+          "bbox": [
+            300.0,
+            300.0,
+            100.0,
+            100.0
+          ],
+          "area": 10000.0,
+          "iscrowd": 0
+        },
+        {
+          "id": 2,
+          "image_id": 1,
+          "category_id": 2,
+          "bbox": [
+            0.0,
+            0.0,
+            200.0,
+            200.0
+          ],
+          "area": 40000.0,
+          "iscrowd": 0
+        },
+        {
+          "id": 3,
+          "image_id": 1,
+          "category_id": 3,
+          "bbox": [
+            100.0,
+            0.0,
+            200.0,
+            200.0
+          ],
+          "area": 40000.0,
+          "iscrowd": 0
+        }
+      ],
+      "detections": [
+        {
+          "id": 1,
+          "image_id": 1,
+          "category_id": 1,
+          "bbox": [
+            300.0,
+            300.0,
+            100.0,
+            100.0
+          ],
+          "area": 10000.0,
+          "iscrowd": 0,
+          "score": 0.9
+        },
+        {
+          "id": 2,
+          "image_id": 1,
+          "category_id": 2,
+          "bbox": [
+            0.0,
+            0.0,
+            200.0,
+            200.0
+          ],
+          "area": 40000.0,
+          "iscrowd": 0,
+          "score": 0.8
+        },
+        {
+          "id": 3,
+          "image_id": 1,
+          "category_id": 3,
+          "bbox": [
+            300.0,
+            300.0,
+            100.0,
+            100.0
+          ],
+          "area": 10000.0,
+          "iscrowd": 0,
+          "score": 0.7
+        }
+      ],
+      "tree": "{\"LabelName\": \"entity\", \"Subcategory\": [{\"LabelName\": \"c2\", \"Subcategory\": [{\"LabelName\": \"c1\", \"Subcategory\": []}]}, {\"LabelName\": \"c3\", \"Subcategory\": [{\"LabelName\": \"c1\", \"Subcategory\": []}]}]}",
+      "expected": {
+        "per_class": {
+          "1": 1.0,
+          "2": 0.5,
+          "3": 0.5
+        },
+        "mAP": 0.6666666666666666
       }
     },
     {
@@ -7925,6 +8118,185 @@
           "2": 1.0
         },
         "mAP": 0.5
+      }
+    }
+  ],
+  "hierarchies": [
+    {
+      "name": "hierarchy_00",
+      "tree": "{\"LabelName\": \"/m/entity\", \"Subcategory\": [{\"LabelName\": \"/m/0\", \"Subcategory\": [{\"LabelName\": \"/m/2\", \"Subcategory\": [{\"LabelName\": \"/m/3\", \"Subcategory\": [{\"LabelName\": \"/m/4\", \"Subcategory\": [{\"LabelName\": \"/m/5\", \"Subcategory\": [{\"LabelName\": \"/m/6\", \"Subcategory\": [{\"LabelName\": \"/m/8\"}]}]}]}]}, {\"LabelName\": \"/m/4\", \"Subcategory\": [{\"LabelName\": \"/m/5\", \"Subcategory\": [{\"LabelName\": \"/m/6\", \"Subcategory\": [{\"LabelName\": \"/m/8\"}]}]}]}]}, {\"LabelName\": \"/m/3\", \"Subcategory\": [{\"LabelName\": \"/m/4\", \"Subcategory\": [{\"LabelName\": \"/m/5\", \"Subcategory\": [{\"LabelName\": \"/m/6\", \"Subcategory\": [{\"LabelName\": \"/m/8\"}]}]}]}]}, {\"LabelName\": \"/m/4\", \"Subcategory\": [{\"LabelName\": \"/m/5\", \"Subcategory\": [{\"LabelName\": \"/m/6\", \"Subcategory\": [{\"LabelName\": \"/m/8\"}]}]}]}, {\"LabelName\": \"/m/8\"}]}, {\"LabelName\": \"/m/1\", \"Subcategory\": [{\"LabelName\": \"/m/2\", \"Subcategory\": [{\"LabelName\": \"/m/3\", \"Subcategory\": [{\"LabelName\": \"/m/4\", \"Subcategory\": [{\"LabelName\": \"/m/5\", \"Subcategory\": [{\"LabelName\": \"/m/6\", \"Subcategory\": [{\"LabelName\": \"/m/8\"}]}]}]}]}, {\"LabelName\": \"/m/4\", \"Subcategory\": [{\"LabelName\": \"/m/5\", \"Subcategory\": [{\"LabelName\": \"/m/6\", \"Subcategory\": [{\"LabelName\": \"/m/8\"}]}]}]}]}, {\"LabelName\": \"/m/7\"}, {\"LabelName\": \"/m/8\"}, {\"LabelName\": \"/m/9\", \"Subcategory\": [{\"LabelName\": \"/m/10\"}]}]}]}",
+      "expected": {
+        "/m/0": "",
+        "/m/1": "",
+        "/m/10": "/m/1 /m/9",
+        "/m/2": "/m/0 /m/1",
+        "/m/3": "/m/0 /m/1 /m/2",
+        "/m/4": "/m/0 /m/1 /m/2 /m/3",
+        "/m/5": "/m/0 /m/1 /m/2 /m/3 /m/4",
+        "/m/6": "/m/0 /m/1 /m/2 /m/3 /m/4 /m/5",
+        "/m/7": "/m/1",
+        "/m/8": "/m/0 /m/1 /m/2 /m/3 /m/4 /m/5 /m/6",
+        "/m/9": "/m/1"
+      }
+    },
+    {
+      "name": "hierarchy_01",
+      "tree": "{\"LabelName\": \"/m/entity\", \"Subcategory\": [{\"LabelName\": \"/m/0\", \"Subcategory\": [{\"LabelName\": \"/m/1\", \"Subcategory\": [{\"LabelName\": \"/m/2\", \"Subcategory\": [{\"LabelName\": \"/m/3\"}]}]}, {\"LabelName\": \"/m/2\", \"Subcategory\": [{\"LabelName\": \"/m/3\"}]}]}, {\"LabelName\": \"/m/4\"}, {\"LabelName\": \"/m/5\"}]}",
+      "expected": {
+        "/m/0": "",
+        "/m/1": "/m/0",
+        "/m/2": "/m/0 /m/1",
+        "/m/3": "/m/0 /m/1 /m/2",
+        "/m/4": "",
+        "/m/5": ""
+      }
+    },
+    {
+      "name": "hierarchy_02",
+      "tree": "{\"LabelName\": \"/m/entity\", \"Subcategory\": [{\"LabelName\": \"/m/0\"}, {\"LabelName\": \"/m/1\"}, {\"LabelName\": \"/m/2\"}, {\"LabelName\": \"/m/3\"}]}",
+      "expected": {
+        "/m/0": "",
+        "/m/1": "",
+        "/m/2": "",
+        "/m/3": ""
+      }
+    },
+    {
+      "name": "hierarchy_03",
+      "tree": "{\"LabelName\": \"/m/entity\", \"Subcategory\": [{\"LabelName\": \"/m/0\", \"Subcategory\": [{\"LabelName\": \"/m/1\", \"Subcategory\": [{\"LabelName\": \"/m/2\", \"Subcategory\": [{\"LabelName\": \"/m/3\", \"Subcategory\": [{\"LabelName\": \"/m/4\", \"Subcategory\": [{\"LabelName\": \"/m/6\"}, {\"LabelName\": \"/m/11\"}]}, {\"LabelName\": \"/m/5\"}]}]}]}, {\"LabelName\": \"/m/2\", \"Subcategory\": [{\"LabelName\": \"/m/3\", \"Subcategory\": [{\"LabelName\": \"/m/4\", \"Subcategory\": [{\"LabelName\": \"/m/6\"}, {\"LabelName\": \"/m/11\"}]}, {\"LabelName\": \"/m/5\"}]}]}, {\"LabelName\": \"/m/6\"}, {\"LabelName\": \"/m/9\"}]}, {\"LabelName\": \"/m/7\"}, {\"LabelName\": \"/m/8\", \"Subcategory\": [{\"LabelName\": \"/m/11\"}]}, {\"LabelName\": \"/m/10\", \"Subcategory\": [{\"LabelName\": \"/m/11\"}]}]}",
+      "expected": {
+        "/m/0": "",
+        "/m/1": "/m/0",
+        "/m/10": "",
+        "/m/11": "/m/0 /m/1 /m/10 /m/2 /m/3 /m/4 /m/8",
+        "/m/2": "/m/0 /m/1",
+        "/m/3": "/m/0 /m/1 /m/2",
+        "/m/4": "/m/0 /m/1 /m/2 /m/3",
+        "/m/5": "/m/0 /m/1 /m/2 /m/3",
+        "/m/6": "/m/0 /m/1 /m/2 /m/3 /m/4",
+        "/m/7": "",
+        "/m/8": "",
+        "/m/9": "/m/0"
+      }
+    },
+    {
+      "name": "hierarchy_04",
+      "tree": "{\"LabelName\": \"/m/entity\", \"Subcategory\": [{\"LabelName\": \"/m/0\", \"Subcategory\": [{\"LabelName\": \"/m/1\", \"Subcategory\": [{\"LabelName\": \"/m/3\", \"Subcategory\": [{\"LabelName\": \"/m/5\"}]}]}, {\"LabelName\": \"/m/3\", \"Subcategory\": [{\"LabelName\": \"/m/5\"}]}, {\"LabelName\": \"/m/4\"}]}, {\"LabelName\": \"/m/2\", \"Subcategory\": [{\"LabelName\": \"/m/3\", \"Subcategory\": [{\"LabelName\": \"/m/5\"}]}]}]}",
+      "expected": {
+        "/m/0": "",
+        "/m/1": "/m/0",
+        "/m/2": "",
+        "/m/3": "/m/0 /m/1 /m/2",
+        "/m/4": "/m/0",
+        "/m/5": "/m/0 /m/1 /m/2 /m/3"
+      }
+    },
+    {
+      "name": "hierarchy_05",
+      "tree": "{\"LabelName\": \"/m/entity\", \"Subcategory\": [{\"LabelName\": \"/m/0\", \"Subcategory\": [{\"LabelName\": \"/m/3\", \"Subcategory\": [{\"LabelName\": \"/m/6\"}, {\"LabelName\": \"/m/9\"}]}, {\"LabelName\": \"/m/4\"}, {\"LabelName\": \"/m/5\", \"Subcategory\": [{\"LabelName\": \"/m/6\"}]}]}, {\"LabelName\": \"/m/1\", \"Subcategory\": [{\"LabelName\": \"/m/2\", \"Subcategory\": [{\"LabelName\": \"/m/8\"}]}, {\"LabelName\": \"/m/6\"}]}, {\"LabelName\": \"/m/7\"}]}",
+      "expected": {
+        "/m/0": "",
+        "/m/1": "",
+        "/m/2": "/m/1",
+        "/m/3": "/m/0",
+        "/m/4": "/m/0",
+        "/m/5": "/m/0",
+        "/m/6": "/m/0 /m/1 /m/3 /m/5",
+        "/m/7": "",
+        "/m/8": "/m/1 /m/2",
+        "/m/9": "/m/0 /m/3"
+      }
+    },
+    {
+      "name": "hierarchy_06",
+      "tree": "{\"LabelName\": \"/m/entity\", \"Subcategory\": [{\"LabelName\": \"/m/0\", \"Subcategory\": [{\"LabelName\": \"/m/1\", \"Subcategory\": [{\"LabelName\": \"/m/2\", \"Subcategory\": [{\"LabelName\": \"/m/4\", \"Subcategory\": [{\"LabelName\": \"/m/7\", \"Subcategory\": [{\"LabelName\": \"/m/10\"}]}, {\"LabelName\": \"/m/8\"}]}, {\"LabelName\": \"/m/6\", \"Subcategory\": [{\"LabelName\": \"/m/11\"}]}]}, {\"LabelName\": \"/m/6\", \"Subcategory\": [{\"LabelName\": \"/m/11\"}]}]}, {\"LabelName\": \"/m/3\", \"Subcategory\": [{\"LabelName\": \"/m/5\", \"Subcategory\": [{\"LabelName\": \"/m/8\"}]}, {\"LabelName\": \"/m/6\", \"Subcategory\": [{\"LabelName\": \"/m/11\"}]}]}]}, {\"LabelName\": \"/m/9\"}]}",
+      "expected": {
+        "/m/0": "",
+        "/m/1": "/m/0",
+        "/m/10": "/m/0 /m/1 /m/2 /m/4 /m/7",
+        "/m/11": "/m/0 /m/1 /m/2 /m/3 /m/6",
+        "/m/2": "/m/0 /m/1",
+        "/m/3": "/m/0",
+        "/m/4": "/m/0 /m/1 /m/2",
+        "/m/5": "/m/0 /m/3",
+        "/m/6": "/m/0 /m/1 /m/2 /m/3",
+        "/m/7": "/m/0 /m/1 /m/2 /m/4",
+        "/m/8": "/m/0 /m/1 /m/2 /m/3 /m/4 /m/5",
+        "/m/9": ""
+      }
+    },
+    {
+      "name": "hierarchy_07",
+      "tree": "{\"LabelName\": \"/m/entity\", \"Subcategory\": [{\"LabelName\": \"/m/0\", \"Subcategory\": [{\"LabelName\": \"/m/1\", \"Subcategory\": [{\"LabelName\": \"/m/4\", \"Subcategory\": [{\"LabelName\": \"/m/5\", \"Subcategory\": [{\"LabelName\": \"/m/6\"}]}]}, {\"LabelName\": \"/m/6\"}]}, {\"LabelName\": \"/m/4\", \"Subcategory\": [{\"LabelName\": \"/m/5\", \"Subcategory\": [{\"LabelName\": \"/m/6\"}]}]}, {\"LabelName\": \"/m/5\", \"Subcategory\": [{\"LabelName\": \"/m/6\"}]}]}, {\"LabelName\": \"/m/2\", \"Subcategory\": [{\"LabelName\": \"/m/4\", \"Subcategory\": [{\"LabelName\": \"/m/5\", \"Subcategory\": [{\"LabelName\": \"/m/6\"}]}]}, {\"LabelName\": \"/m/5\", \"Subcategory\": [{\"LabelName\": \"/m/6\"}]}]}, {\"LabelName\": \"/m/3\"}]}",
+      "expected": {
+        "/m/0": "",
+        "/m/1": "/m/0",
+        "/m/2": "",
+        "/m/3": "",
+        "/m/4": "/m/0 /m/1 /m/2",
+        "/m/5": "/m/0 /m/1 /m/2 /m/4",
+        "/m/6": "/m/0 /m/1 /m/2 /m/4 /m/5"
+      }
+    },
+    {
+      "name": "hierarchy_08",
+      "tree": "{\"LabelName\": \"/m/entity\", \"Subcategory\": [{\"LabelName\": \"/m/0\", \"Subcategory\": [{\"LabelName\": \"/m/1\", \"Subcategory\": [{\"LabelName\": \"/m/2\", \"Subcategory\": [{\"LabelName\": \"/m/3\", \"Subcategory\": [{\"LabelName\": \"/m/4\"}, {\"LabelName\": \"/m/5\", \"Subcategory\": [{\"LabelName\": \"/m/6\", \"Subcategory\": [{\"LabelName\": \"/m/8\"}]}, {\"LabelName\": \"/m/10\"}]}]}, {\"LabelName\": \"/m/4\"}, {\"LabelName\": \"/m/10\"}]}, {\"LabelName\": \"/m/5\", \"Subcategory\": [{\"LabelName\": \"/m/6\", \"Subcategory\": [{\"LabelName\": \"/m/8\"}]}, {\"LabelName\": \"/m/10\"}]}, {\"LabelName\": \"/m/9\", \"Subcategory\": [{\"LabelName\": \"/m/10\"}]}]}, {\"LabelName\": \"/m/3\", \"Subcategory\": [{\"LabelName\": \"/m/4\"}, {\"LabelName\": \"/m/5\", \"Subcategory\": [{\"LabelName\": \"/m/6\", \"Subcategory\": [{\"LabelName\": \"/m/8\"}]}, {\"LabelName\": \"/m/10\"}]}]}, {\"LabelName\": \"/m/7\"}]}, {\"LabelName\": \"/m/11\"}]}",
+      "expected": {
+        "/m/0": "",
+        "/m/1": "/m/0",
+        "/m/10": "/m/0 /m/1 /m/2 /m/3 /m/5 /m/9",
+        "/m/11": "",
+        "/m/2": "/m/0 /m/1",
+        "/m/3": "/m/0 /m/1 /m/2",
+        "/m/4": "/m/0 /m/1 /m/2 /m/3",
+        "/m/5": "/m/0 /m/1 /m/2 /m/3",
+        "/m/6": "/m/0 /m/1 /m/2 /m/3 /m/5",
+        "/m/7": "/m/0",
+        "/m/8": "/m/0 /m/1 /m/2 /m/3 /m/5 /m/6",
+        "/m/9": "/m/0 /m/1"
+      }
+    },
+    {
+      "name": "hierarchy_09",
+      "tree": "{\"LabelName\": \"/m/entity\", \"Subcategory\": [{\"LabelName\": \"/m/0\", \"Subcategory\": [{\"LabelName\": \"/m/1\"}, {\"LabelName\": \"/m/2\", \"Subcategory\": [{\"LabelName\": \"/m/3\", \"Subcategory\": [{\"LabelName\": \"/m/4\"}]}, {\"LabelName\": \"/m/4\"}]}, {\"LabelName\": \"/m/4\"}]}]}",
+      "expected": {
+        "/m/0": "",
+        "/m/1": "/m/0",
+        "/m/2": "/m/0",
+        "/m/3": "/m/0 /m/2",
+        "/m/4": "/m/0 /m/2 /m/3"
+      }
+    },
+    {
+      "name": "hierarchy_10",
+      "tree": "{\"LabelName\": \"/m/entity\", \"Subcategory\": [{\"LabelName\": \"/m/0\", \"Subcategory\": [{\"LabelName\": \"/m/1\", \"Subcategory\": [{\"LabelName\": \"/m/8\"}]}, {\"LabelName\": \"/m/3\", \"Subcategory\": [{\"LabelName\": \"/m/4\", \"Subcategory\": [{\"LabelName\": \"/m/9\"}]}, {\"LabelName\": \"/m/5\", \"Subcategory\": [{\"LabelName\": \"/m/8\"}]}, {\"LabelName\": \"/m/6\"}]}, {\"LabelName\": \"/m/6\"}, {\"LabelName\": \"/m/9\"}]}, {\"LabelName\": \"/m/2\", \"Subcategory\": [{\"LabelName\": \"/m/7\", \"Subcategory\": [{\"LabelName\": \"/m/10\"}]}, {\"LabelName\": \"/m/9\"}]}]}",
+      "expected": {
+        "/m/0": "",
+        "/m/1": "/m/0",
+        "/m/10": "/m/2 /m/7",
+        "/m/2": "",
+        "/m/3": "/m/0",
+        "/m/4": "/m/0 /m/3",
+        "/m/5": "/m/0 /m/3",
+        "/m/6": "/m/0 /m/3",
+        "/m/7": "/m/2",
+        "/m/8": "/m/0 /m/1 /m/3 /m/5",
+        "/m/9": "/m/0 /m/2 /m/3 /m/4"
+      }
+    },
+    {
+      "name": "hierarchy_11",
+      "tree": "{\"LabelName\": \"/m/entity\", \"Subcategory\": [{\"LabelName\": \"/m/0\", \"Subcategory\": [{\"LabelName\": \"/m/1\", \"Subcategory\": [{\"LabelName\": \"/m/2\", \"Subcategory\": [{\"LabelName\": \"/m/5\", \"Subcategory\": [{\"LabelName\": \"/m/6\"}, {\"LabelName\": \"/m/8\"}]}, {\"LabelName\": \"/m/6\"}]}, {\"LabelName\": \"/m/3\", \"Subcategory\": [{\"LabelName\": \"/m/7\"}]}, {\"LabelName\": \"/m/6\"}]}, {\"LabelName\": \"/m/2\", \"Subcategory\": [{\"LabelName\": \"/m/5\", \"Subcategory\": [{\"LabelName\": \"/m/6\"}, {\"LabelName\": \"/m/8\"}]}, {\"LabelName\": \"/m/6\"}]}, {\"LabelName\": \"/m/4\"}]}]}",
+      "expected": {
+        "/m/0": "",
+        "/m/1": "/m/0",
+        "/m/2": "/m/0 /m/1",
+        "/m/3": "/m/0 /m/1",
+        "/m/4": "/m/0",
+        "/m/5": "/m/0 /m/1 /m/2",
+        "/m/6": "/m/0 /m/1 /m/2 /m/5",
+        "/m/7": "/m/0 /m/1 /m/3",
+        "/m/8": "/m/0 /m/1 /m/2 /m/5"
       }
     }
   ]

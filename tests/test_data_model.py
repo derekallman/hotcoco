@@ -1573,12 +1573,43 @@ def test_merge_joins_datasets_by_the_rules_of_coco(tmp_path):
             hotcoco.COCO.merge(bad)  # type: ignore[arg-type]
 
 
-def sorted_ids(report):
-    """A health report with each finding's ids in ascending order:
-    ``COCO.healthcheck`` lists some in an order that changes call to call."""
-    for finding in report["errors"] + report["warnings"]:
-        finding["affected_ids"] = sorted(finding["affected_ids"])
-    return report
+def test_merge_and_concat_remap_lvis_image_category_lists():
+    first = {
+        "images": [{"id": 1, "width": 64, "height": 64, "neg_category_ids": [2], "not_exhaustive_category_ids": [3]}],
+        "categories": [
+            {"id": 1, "name": "person", "supercategory": "person"},
+            {"id": 2, "name": "cat", "supercategory": "animal"},
+            {"id": 3, "name": "dog", "supercategory": "animal"},
+        ],
+        "annotations": [
+            {"id": 1, "image_id": 1, "category_id": 1, "bbox": [0.0, 0.0, 10.0, 10.0], "area": 100.0, "iscrowd": 0}
+        ],
+    }
+    second = {
+        "images": [
+            {"id": 2, "width": 64, "height": 64, "neg_category_ids": [10, 30], "not_exhaustive_category_ids": [20]}
+        ],
+        "categories": [
+            {"id": 30, "name": "dog", "supercategory": "animal"},
+            {"id": 10, "name": "person", "supercategory": "person"},
+            {"id": 20, "name": "cat", "supercategory": "animal"},
+        ],
+        "annotations": [
+            {"id": 1, "image_id": 2, "category_id": 20, "bbox": [0.0, 0.0, 10.0, 10.0], "area": 100.0, "iscrowd": 0}
+        ],
+    }
+
+    coco_merged = hotcoco.COCO.merge([hotcoco.COCO(copy.deepcopy(first)), hotcoco.COCO(copy.deepcopy(second))])
+    assert coco_merged.dataset["images"][0]["neg_category_ids"] == [2]
+    assert coco_merged.dataset["images"][0]["not_exhaustive_category_ids"] == [3]
+    assert coco_merged.dataset["images"][1]["neg_category_ids"] == [1, 3]
+    assert coco_merged.dataset["images"][1]["not_exhaustive_category_ids"] == [2]
+
+    native_merged = Dataset.concat([Dataset.from_dict(copy.deepcopy(first)), Dataset.from_dict(copy.deepcopy(second))])
+    assert native_merged[0].absent_labels == [2]
+    assert native_merged[0].partial_labels == [3]
+    assert native_merged[1].absent_labels == [1, 3]
+    assert native_merged[1].partial_labels == [2]
 
 
 @pytest.mark.parametrize("broken", [False, True])
@@ -1598,7 +1629,7 @@ def test_stats_and_healthcheck_are_what_coco_returns(broken):
         assert stats == legacy.stats() and type(stats) is dict
         assert stats["image_count"] == len(native) and type(stats["per_category"]) is list
         health = native.healthcheck()
-        assert sorted_ids(health) == sorted_ids(legacy.healthcheck())
+        assert health == legacy.healthcheck()
         assert list(health) == ["errors", "warnings", "summary"]
         assert health["summary"]["num_images"] == len(native)
     codes = {finding["code"] for finding in gt.healthcheck()["errors"]}

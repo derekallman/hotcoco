@@ -333,8 +333,8 @@ report = coco.healthcheck(dt)
 ## The preview data model
 
 !!! note "Preview"
-    New in 1.6. Names, arguments, and return shapes might change before 2.0;
-    see [Stability and versions](../getting-started/stability.md). `COCO` is
+    New in 1.6, and still free to change: see
+    [Stability and versions](../getting-started/stability.md). `COCO` is
     unchanged and remains the stable API.
 
 `Dataset` is a ground truth that reads as a list of images, with its

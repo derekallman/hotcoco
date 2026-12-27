@@ -593,3 +593,100 @@ fn healthcheck_flags_bbox_past_top_left_edge() {
     ids.sort_unstable();
     assert_eq!(ids, vec![1, 2, 3, 6]);
 }
+
+#[test]
+fn merge_remaps_lvis_category_lists() {
+    let cats_a = vec![cat(1, "cat"), cat(2, "dog"), cat(3, "bird")];
+    let cats_b = vec![cat(30, "bird"), cat(10, "cat"), cat(20, "dog")];
+
+    let mut img_a = img(1);
+    img_a.neg_category_ids = vec![2];
+    img_a.not_exhaustive_category_ids = vec![3];
+
+    let mut img_b = img(2);
+    img_b.neg_category_ids = vec![10, 30];
+    img_b.not_exhaustive_category_ids = vec![20];
+
+    let ds_a = dataset(
+        vec![img_a],
+        cats_a,
+        vec![ann(1, [0.0, 0.0, 10.0, 10.0]).in_img(1)],
+    );
+    let mut ann_b = ann(1, [0.0, 0.0, 10.0, 10.0]).in_img(2);
+    ann_b.category_id = 20;
+    let ds_b = dataset(vec![img_b], cats_b, vec![ann_b]);
+
+    let coco_merged = COCO::merge(&[&ds_a, &ds_b]).unwrap();
+    assert_eq!(coco_merged.images.len(), 2);
+    assert_eq!(coco_merged.images[0].neg_category_ids, vec![2]);
+    assert_eq!(coco_merged.images[0].not_exhaustive_category_ids, vec![3]);
+    assert_eq!(coco_merged.images[1].neg_category_ids, vec![1, 3]);
+    assert_eq!(coco_merged.images[1].not_exhaustive_category_ids, vec![2]);
+
+    let native_a = hotcoco::data::Dataset::from_records(ds_a).unwrap();
+    let native_b = hotcoco::data::Dataset::from_records(ds_b).unwrap();
+    let native_merged = hotcoco::data::Dataset::merge(&[&native_a, &native_b]).unwrap();
+    assert_eq!(native_merged.images()[0].absent_labels(), &[2]);
+    assert_eq!(native_merged.images()[0].partial_labels(), &[3]);
+    assert_eq!(native_merged.images()[1].absent_labels(), &[1, 3]);
+    assert_eq!(native_merged.images()[1].partial_labels(), &[2]);
+}
+
+#[test]
+fn healthcheck_distribution_affected_ids_are_sorted_by_category_id() {
+    // Categories listed out of ID order: 50, 10, 30, 20, 40.
+    let cats = vec![
+        cat(50, "c50"),
+        cat(10, "c10"),
+        cat(30, "c30"),
+        cat(20, "c20"),
+        cat(40, "c40"),
+    ];
+    // 50 and 20 have 0 annotations; 30 and 10 have 1 annotation (< 10);
+    // 40 has 10 annotations (not low).
+    let mut anns = vec![
+        Annotation {
+            id: 1,
+            image_id: 1,
+            category_id: 30,
+            bbox: Some([0.0, 0.0, 10.0, 10.0]),
+            area: Some(100.0),
+            ..Default::default()
+        },
+        Annotation {
+            id: 2,
+            image_id: 1,
+            category_id: 10,
+            bbox: Some([20.0, 20.0, 10.0, 10.0]),
+            area: Some(100.0),
+            ..Default::default()
+        },
+    ];
+    for i in 0..10u64 {
+        anns.push(Annotation {
+            id: 100 + i,
+            image_id: 1,
+            category_id: 40,
+            bbox: Some([0.0, 0.0, 10.0, 10.0]),
+            area: Some(100.0),
+            ..Default::default()
+        });
+    }
+    let ds = dataset(vec![img(1)], cats, anns);
+    for _ in 0..8 {
+        let report = quality::healthcheck(&ds);
+        let zero = report
+            .warnings
+            .iter()
+            .find(|f| f.code == "zero_instance_category")
+            .expect("zero_instance_category warning");
+        assert_eq!(zero.affected_ids, vec![20, 50]);
+
+        let low = report
+            .warnings
+            .iter()
+            .find(|f| f.code == "low_instance_category")
+            .expect("low_instance_category warning");
+        assert_eq!(low.affected_ids, vec![10, 30]);
+    }
+}

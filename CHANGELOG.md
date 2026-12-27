@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [1.8.0] - 2026-12-27
+
 ### Added
 
 - **`DetectionEval` takes `rec_thrs`**, the recall thresholds AP averages over, as
@@ -15,15 +17,42 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - **Reports have AR per class.** `report.per_class["person"]` holds `AR` beside `AP`,
   from `DetectionEval.compute()` and `COCOeval.report()`. `results()` and
   `get_results()` are unchanged.
+- **Rust: `Hierarchy::from_parents` and `Hierarchy::parents`** build and read
+  hierarchies where a category has multiple parents.
 
 ### Changed
 
+- **Build and documentation updates.** Removed the unused `[profile.dist-release]` Cargo
+  profile from `Cargo.toml`, and updated `README.md`, `ROADMAP.md`, and
+  [Stability and versions](https://derekallman.github.io/hotcoco/getting-started/stability/)
+  to reflect permanent `1.x` shim support, the `1.6` native preview policy, the
+  `pub mod data` Rust decoupling rule, and the forward-looking roadmap.
+
 ### Fixed
 
+- **Open Images: a class with multiple parents keeps all of them.** `Hierarchy.from_file`
+  and `from_dict` kept only the last parent read, which dropped ancestors for 45 of the
+  601 official classes, and scored the outermost node (`"Entity"`) as a class. That node
+  is now an ancestor only when `label_to_id` names it. `COCOeval` pickles written by
+  `1.7.0` still load.
+- **Open Images: an expanded box follows the box it was made from**, matching the
+  TensorFlow Object Detection API ordering, so a detection inside two group-of boxes
+  matches the same one.
+- **Open Images: empty `supercategory` values are skipped in
+  `Hierarchy.from_categories`**, avoiding a nameless virtual category in the Open Images
+  mean when exporters emit `"supercategory": ""`.
 - **`Dataset.concat` keeps image ids.** It gave the images of every dataset after the
   first new ids, so their predictions scored against the wrong image or none: two
   datasets at AP 1.0 joined into one at 0.42. Two datasets that share an image id are
   now a `ValueError`. Annotation ids change only when two are the same.
+- **`COCO.merge` and `Dataset.concat` remap LVIS per-image category lists.**
+  `neg_category_ids` and `not_exhaustive_category_ids` are now remapped alongside
+  annotations when merged datasets number matching categories differently (Rust:
+  `COCO::merge` and `Dataset::merge`).
+- **Deterministic `image_diagnostics` tie-breaking and `healthcheck` category order.**
+  `image_diagnostics` breaks ties among missed objects on the same box by lowest
+  ground-truth id, and `healthcheck` sorts `zero_instance_category` and
+  `low_instance_category` `affected_ids` by category id.
 
 ## [1.7.0] - 2026-12-21
 

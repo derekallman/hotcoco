@@ -117,6 +117,8 @@ ev = COCOeval(coco_gt, coco_dt, "bbox", oid_style=True, hierarchy=h)
 ev.run()
 ```
 
+The file names each class by its MID, such as `/m/0jbk`. `COCO.from_oid` names classes that way unless it is given `class_descriptions`; with display names, `label_to_id` has to map the MIDs itself, because a label it lacks matches no class of yours.
+
 If you don't have a hierarchy JSON, omit `hierarchy=` entirely and `oid_style=True` derives one from each category's `supercategory` field. A hierarchy can also be built from an explicit parent map or an in-memory dict — see [Hierarchy](../api/hierarchy.md) for the constructors and the derivation rules.
 
 ### Detection expansion
@@ -143,6 +145,6 @@ Your annotations need `"is_group_of": true` in the JSON for this to take effect.
 
 ### Verification
 
-Open Images evaluation is compared against the TensorFlow Object Detection API, and every case agrees to within one ulp — the cases, the figures, and the two things the comparison does not cover (which is why `provenance` still reports `"extension"`) are in [Open Images parity](../benchmarks.md#open-images).
+Open Images evaluation is compared against the TensorFlow Object Detection API, and every case agrees to within one ulp — the cases, the figures, and the one thing the comparison does not cover (which is why `provenance` still reports `"extension"`) are in [Open Images parity](../benchmarks.md#open-images).
 
 See [Hierarchy](../api/hierarchy.md) in the API reference for full construction and query methods.

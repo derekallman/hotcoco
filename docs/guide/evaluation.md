@@ -310,8 +310,8 @@ Analyses that need per-image records — TIDE, the confusion matrix, calibration
 ## The native API
 
 !!! note "Preview"
-    New in 1.6. Names, arguments, and return shapes might change before 2.0;
-    see [Stability and versions](../getting-started/stability.md). `COCO` and
+    New in 1.6, and still free to change: see
+    [Stability and versions](../getting-started/stability.md). `COCO` and
     `COCOeval` are unchanged and remain the stable API.
 
 The preceding sections use the pycocotools surface. hotcoco's own API loads

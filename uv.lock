@@ -640,7 +640,7 @@ wheels = [
 
 [[package]]
 name = "hotcoco"
-version = "1.7.0"
+version = "1.8.0"
 source = { virtual = "." }
 default-groups = ["panoptic"]
 dependencies = [

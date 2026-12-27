@@ -5,7 +5,7 @@
 [![Crates.io](https://img.shields.io/crates/v/hotcoco)](https://crates.io/crates/hotcoco)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
-**A drop-in replacement for [pycocotools](https://github.com/ppwwyyxx/cocoapi), written in Rust.** Same numbers, bit for bit. Up to 160× faster. No compiler to install.
+**Perception evaluation for Python, written in Rust.** Detection over COCO, LVIS, and Open Images for boxes, masks, keypoints, and oriented boxes; panoptic segmentation; semantic segmentation; and multi-object tracking. `init_as_pycocotools()` replaces [pycocotools](https://github.com/ppwwyyxx/cocoapi) in one line — the same numbers bit for bit, up to 160× faster, with no compiler to install.
 
 ```bash
 pip install hotcoco

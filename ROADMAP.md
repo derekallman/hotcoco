@@ -1,87 +1,110 @@
 # Roadmap
 
-What's planned, in order. This page is forward-looking only — for what has already
+What is planned, in order. This page is forward-looking only — for what has already
 shipped, see the [CHANGELOG](CHANGELOG.md).
 
-hotcoco is one engine — `primitives` for similarity and matching, `metrics` for the
-numbers — with a family driver per task on top. Detection, panoptic, semantic, and tracking on MOTChallenge boxes ship today. Each
-family below lands as an additive minor release on the same layering, so nothing
-about the shipped families changes when a sibling arrives. The families are listed in the order they
-are planned; a version number is assigned when one is ready to ship.
+hotcoco builds out its engine one permanent seam per new perception vertical, driven by
+concrete protocols and reference oracles rather than speculative abstractions. Existing
+`COCO` and `COCOeval` surfaces remain stable on Python `1.x`, `hotcoco.io` is the
+single home for new format loaders and ecosystem bridges, and each planned family ships
+as an additive minor release. See
+[Stability and versions](https://derekallman.github.io/hotcoco/getting-started/stability/)
+for surface guarantees.
 
-## Near term
+## Next steps
 
-- **2.0: one native API** — `Dataset` and `Predictions` loading the other community
-  formats (YOLO, VOC, CVAT, DOTA, Open Images) and framework outputs, the analyses and
-  Open Images on `DetectionEval`, panoptic `update()`, and the pycocotools and lvis-api
-  surfaces rebuilt on them. The hotcoco extras on those surfaces warn for a release,
-  then go; see [Stability and versions](https://derekallman.github.io/hotcoco/getting-started/stability/).
+### Step 2 — Bootstrap intervals and CLI exit codes
 
-- **HTML evaluation report** — one self-contained HTML file per eval run:
-  headline metrics, provenance, PR curves, and error impact at a glance, with
-  a sortable per-category table and hover detail below the fold.
-  `ev.report().to_html(path)` plus a CLI flag; print CSS covers casual PDF
-  needs. The charts are the browse dashboard's Plotly charts, which already
-  draw the same six figures, so the two surfaces share one template set, and
-  the matplotlib PDF report retires once the HTML report prints well.
-- **Plot quality pass** — the matplotlib figures need design work beyond the
-  Cyanotype color swap: typography, spacing, legends, and defaults that look
-  right in a paper and a notebook without arguments.
+- **Weighted Efron resampling** — replace `HashSet` deduplication in `bootstrap_ci`
+  and `detection/compare.rs` with weighted unit multiplicities (`&[(UnitId, u32)]`) so
+  95% confidence intervals achieve nominal coverage instead of over-rejecting true
+  nulls, verified by a 400-pair null regression gate. Promote to a shared
+  `UnitEvaluator` trait only once at least two families share it.
+- **`coco compare` exit codes** — separate exit codes cleanly (`0` pass, `1` gate
+  failed, `2` input or load error) before adding gate flags.
+- **Statistical power notes** — document bootstrap power limits on small-sequence
+  tracking benchmarks such as MOT17 (7 sequences).
 
-## Multi-object tracking, beyond MOTChallenge boxes
+### Step 3 — Distribution and parity polish
 
-HOTA, CLEAR, and Identity on more of what TrackEval covers, each verified
-against it with a frozen fixture of its own: MOTS (masks and ignore regions),
-TAO and COCO-video JSON with per-class evaluation and class averaging, the
-other TrackEval datasets (KITTI, BDD100K), and Track AP as the natural
-extension once the video model is in. That model — videos, tracks, `track_id`
-on annotations — brings MOTChallenge and video-COCO interchange, video-aware
-`merge`, `split`, and `sample`, healthcheck rules for video datasets, and a
-`coco tracking` CLI subcommand. Also planned: a parity run on real MOT17
-data, against TrackEval's example tracker.
+- **Framework and packaging updates** — broaden the RF-DETR version range (`<2`),
+  check with `torchmetrics` maintainers before rebasing a backend integration, and add
+  an optional `conda-forge` recipe.
+- **Faster PyTorch `CocoEvaluator`** — update `hotcoco.integrations.CocoEvaluator` to
+  use columnar ingest and batch mask encoding instead of per-mask Fortran copies and
+  Python dict loops.
+- **Real-dataset parity** — close remaining parity gaps on real LVIS v1 val (zero-area
+  detection handling against `lvis-api`) and real MOT17 sequences against TrackEval.
 
-## Concept segmentation
+### Step 4 — Detection HTML diff and external validation gate
 
-Promptable concept evaluation in the SAM 3 style: cgF1 for images, pHOTA for
-video. Gated on a feasibility spike — it ships only if a reference oracle solid
-enough to verify against exists, the same bar every other family clears.
+- **Self-contained Cyanotype HTML diff** — build a single-file report directly on
+  existing detection `compare()` using inline SVG, minimal vanilla JavaScript, and
+  system fonts with zero optional dependencies by default.
+- **Optional failure crops** — keep `images_dir=None` by default so CI logs carry no
+  image data; passing `images_dir=` embeds resized JPEG or WebP failure crops with SVG
+  overlays using optional Pillow.
+- **Reporting surface roles** — print-to-PDF CSS supersedes the matplotlib PDF report,
+  `hotcoco.plot` stays for individual publication figures, and `hotcoco.browse` remains
+  frozen and experimental in `1.x`.
+- **External validation gate** — wait for external user adoption of the detection HTML
+  diff before generalizing `UnitEvaluator` across all families, adding `coco compare`
+  gating flags (`--fail-if`, `--require-standard`, `--gate`), or shipping a GitHub Action
+  wrapper.
 
-## Not tied to a release
+### Step 5 — MOTS, TAO, and YouTube-VIS
 
-- **Frozen primitives API** — the similarity kernels, matchers, and count
-  structs are callable today but provisional. Once the families above have
-  exercised them, their signatures freeze, and batched variants land for
-  tracking-scale work.
-- **Open-vocabulary detection guide** — evaluating open-vocabulary detector
-  outputs (Grounding DINO, OWL-ViT, YOLO-World) with hotcoco. OV-LVIS is
-  federated LVIS AP over rare categories, which hotcoco already computes; the
-  work is documentation. Grounding metrics (Recall@k over box–phrase matches,
-  RefCOCO-style accuracy) would join the concept segmentation family above,
-  and only if demand shows up.
-- **Ecosystem backends** — a FiftyOne evaluation backend surfacing TIDE errors
-  and confusion matrices in its UI; `MeanAveragePrecision(backend="hotcoco")`
-  for torchmetrics; a Hugging Face `evaluate` metric module.
-- **Bounded-memory evaluation** — a chunked results-file reader for
-  `StreamingEval`, and an `accumulate()` whose working set does not scale with
-  total detections, for evaluation sets past Objects365 scale.
-- **Compact detection results** — `load_res` keeps an array of boxes as
-  columns, but a results file, a list of dicts, and an array with masks still
-  build one 200-byte annotation record per detection. Columns for those, masks
-  included, would carry the saving to segm and to file-based evaluation.
-- **Browse enhancements** — model A/B overlay toggle, failure clustering by
-  TIDE error type, PR-curve click-through, aggregate → category → image
-  drill-down.
-- **Report tables as DataFrames** — a `Report`'s `per_class` and `per_group`
-  are tables in disguise (rows are categories or groups, columns are the
-  metrics), and the idiom today is `pd.DataFrame(report.per_class).T`. A
-  helper that returns those two as frames, pandas optional, the way sklearn's
-  `classification_report(output_dict=True)` is used. The headline `metrics`
-  stay a dict and `curves` stay arrays; neither is a table.
-- **CrowdPose** — crowded-scene keypoint evaluation with the modified OKS
-  crowd factor.
+- **Seam 1 (open typed column store)** — separate an extensible column store
+  (`ColumnData`, unit table, and child tables) from lossless COCO-JSON round-tripping,
+  paired with a `Sequence` view and generic `GroupIndex` over 1–3 integer keys such as
+  `(seq, frame)` and `(seq, frame, class)`.
+- **Video tracking formats and CLI** — add `hotcoco.io` loaders (`io.load_mot`,
+  `io.load_mots`, `io.load_tao`, `io.load_ytvis`, plus thin wrappers delegating to
+  existing converters) along with `coco track` and `coco-eval track` CLI subcommands.
+- **Preview decision gate** — use MOTS and TAO to decide whether the `1.6` native
+  preview (`Dataset`, `Annotations`, `Predictions`, `Masks`, `Classes`, `DetectionEval`)
+  is promoted, reshaped onto the open column store, or retired.
+- **Tracking diagnostics (following minor)** — add TIDE-for-tracking failure
+  attribution (missed detections, localization errors, crowd ID swaps, and track
+  fragmentation) and sequence-level HTML diffs.
+
+## Ecosystem bridges
+
+Lower priority, following Steps 4 and 5:
+
+- **`hotcoco.io` adapters** — `io.from_supervision` (`sv.Detections`),
+  `io.from_arrow`, `io.from_dlpack` (zero-copy Python-side views handling
+  `.detach().cpu()` and `bfloat16` to `float32`), and `io.from_torchvision`.
+- **Training and experiment helpers** — thin Hugging Face `transformers` (`Trainer`
+  `compute_metrics`) and `evaluate` helpers, plus W&B and MLflow HTML report logging.
+
+## Later verticals
+
+### Step 6 — VLM, open-vocabulary, and GUI-agent spatial evaluation
+
+- **Seam 2 on the column store** — add dictionary-encoded string and phrase keys,
+  `Point` geometry, score-less predictions, and a `Direct` matcher (module name chosen
+  when work begins).
+- **Protocols** — SAM 3 `cgF1` (image) and `pHOTA` (video, reusing `Sequence`),
+  RefCOCO and gRefCOCO (`cIoU` and `gIoU`), ScreenSpot and OSWorld click-in-box and
+  click-in-mask pointing, OV-LVIS, and score-less F1 verified against an independent
+  oracle.
+- **Diagnostics** — TIDE-for-VLMs failure taxonomy and strict leaderboard `Provenance`.
+
+### Step 7 — 3D robotics perception
+
+Pull-gated on adoption across Steps 2–6:
+
+- **Seam 3 on the column store** — add a `LowerIsBetter` distance matcher, a `Box3D`
+  column, and per-match error payloads.
+- **Protocols and export** — nuScenes, KITTI, and Waymo 3D detection and tracking,
+  with optional Rerun export (`to_rerun()` or an example integration).
 
 ## Not planned
 
-Caption metrics (CIDEr, SPICE) and model-in-the-loop metrics (CLIPScore, FID).
-Their values depend on a model checkpoint, so no parity claim is possible — the
-exact failure the `provenance` field exists to prevent.
+- **Caption metrics** (CIDEr, SPICE) and **model-in-the-loop metrics** (CLIPScore,
+  FID) — their values depend on a model checkpoint rather than a deterministic
+  reference.
+- **WordNet bundling** in the wheel.
+- **Papers with Code long-tail benchmarks** — legacy VOC 11-point, Flickr30k, LaSOT,
+  GOT-10k, optical flow, stereo, PSNR and SSIM, HOI, and scene graphs.

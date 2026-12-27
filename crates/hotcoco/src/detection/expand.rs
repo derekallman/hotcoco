@@ -41,16 +41,16 @@ pub fn expand_annotations(coco: &COCO, hierarchy: &Hierarchy) -> COCO {
     let mut expanded_anns: Vec<Annotation> = Vec::with_capacity(anns.len());
     let mut next_id = anns.iter().map(|a| a.id).max().unwrap_or(0) + 1;
 
-    // Record the input annotations in `input` and copy them to output
     for (ann, &digest) in anns.iter().zip(&digests) {
         input.insert((ann.image_id, ann.category_id, digest));
-        expanded_anns.push(ann.clone());
     }
 
-    // For each original annotation, add ancestor copies. `input` holds only
-    // the input annotations: a copy is never recorded, so it cannot suppress
-    // another source's copy.
+    // `input` holds only the input annotations: a copy is never recorded, so
+    // it cannot suppress another source's copy. An annotation's copies follow
+    // it, as the reference writes them: a detection inside two group-of boxes
+    // goes to the first.
     for (ann, &digest) in anns.iter().zip(&digests) {
+        expanded_anns.push(ann.clone());
         let ancestors = hierarchy.ancestors(ann.category_id);
 
         for &ancestor_id in ancestors {

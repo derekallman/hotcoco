@@ -31,6 +31,10 @@ So we drive `OpenImagesDetectionEvaluator(group_of_weight=1.0)`, which is the
 Challenge detection metric with that filter absent. That is exactly the surface
 hotcoco claims, and mixing in an unimplemented mechanism would produce a red
 comparison that says nothing about the code under test.
+
+The class hierarchy comes from the reference too: `OIDHierarchicalLabelsExpansion`,
+the script Open Images has challenge participants expand the ground truth with,
+gives the classes each class expands to.
 """
 
 from __future__ import annotations
@@ -71,20 +75,24 @@ MODULES = (
     "utils/np_box_mask_list.py",
     "utils/np_box_mask_list_ops.py",
     "utils/np_mask_ops.py",
+    "dataset_tools/oid_hierarchical_labels_expansion.py",
 )
 
 
 def _install_reference(root: Path):
-    """Materialize a minimal `object_detection` package and import the evaluator.
+    """Materialize a minimal `object_detection` package and import it.
 
-    Two imports are stubbed rather than downloaded. `tensorflow.compat.v1` is
+    Returns the evaluation module and the hierarchy expansion module.
+
+    Three imports are stubbed rather than downloaded. `tensorflow.compat.v1` is
     imported at module scope but only *used* by the estimator helpers, so a bare
     module object satisfies the import and nothing calls into it.
     `label_map_util` pulls in compiled protobufs and is only used by
-    label-map-based constructors we do not touch.
+    label-map-based constructors we do not touch. `absl` only declares the
+    expansion script's command-line flags.
     """
     pkg = root / "object_detection"
-    for sub in ("", "core", "utils"):
+    for sub in ("", "core", "utils", "dataset_tools"):
         d = pkg / sub
         d.mkdir(parents=True, exist_ok=True)
         (d / "__init__.py").write_text("")
@@ -104,10 +112,15 @@ def _install_reference(root: Path):
         create_category_index=lambda categories: {c["id"]: c for c in categories},
     )
 
+    ignore = lambda *args: None  # noqa: E731
+    flags = stub_module("absl.flags", DEFINE_string=ignore, DEFINE_integer=ignore, FLAGS=None)
+    stub_module("absl", app=stub_module("absl.app"), flags=flags)
+
     sys.path.insert(0, str(root))
+    from object_detection.dataset_tools import oid_hierarchical_labels_expansion as expansion  # noqa: PLC0415
     from object_detection.utils import object_detection_evaluation as ode  # noqa: PLC0415
 
-    return ode
+    return ode, expansion
 
 
 def _xywh_to_yxyx(b):
@@ -186,6 +199,44 @@ def curated_cases():
     ]
 
 
+def expansion_cases():
+    """Cases scored under a class tree: the ground truth is expanded up it by
+    `OIDHierarchicalLabelsExpansion`, then scored."""
+    G1, G2 = (0.0, 0.0, 200.0, 200.0), (100.0, 0.0, 200.0, 200.0)  # group-of boxes that overlap
+    BOTH, FIRST = (120.0, 20.0, 60.0, 60.0), (10.0, 20.0, 60.0, 60.0)
+    OBJ = (300.0, 300.0, 100.0, 100.0)
+
+    def tree(*nodes):
+        return json.dumps({"LabelName": "entity", "Subcategory": list(nodes)})
+
+    def node(label, *children):
+        return {"LabelName": label, "Subcategory": list(children)}
+
+    return [
+        # c1 is under c2. BOTH lies in either group-of box of c2 and goes to the
+        # first, the copy of c1's, so FIRST finds that one taken.
+        {
+            **_case(
+                "expanded_group_of_boxes_keep_their_order",
+                [_a(1, G1, cat=1, group_of=True), _a(2, G2, cat=2, group_of=True)],
+                [_d(1, BOTH, 0.9, cat=2), _d(2, FIRST, 0.8, cat=2)],
+                n_cat=2,
+            ),
+            "tree": tree(node("c2", node("c1"))),
+        },
+        # c1 is under both c2 and c3, so its box is one either can miss.
+        {
+            **_case(
+                "class_under_two_parents",
+                [_a(1, OBJ, cat=1), _a(2, G1, cat=2), _a(3, G2, cat=3)],
+                [_d(1, OBJ, 0.9, cat=1), _d(2, G1, 0.8, cat=2), _d(3, OBJ, 0.7, cat=3)],
+                n_cat=3,
+            ),
+            "tree": tree(node("c2", node("c1")), node("c3", node("c1"))),
+        },
+    ]
+
+
 def random_cases(n, seed=20260729):
     """Randomized cases whose detections are *derived from* the ground truth.
 
@@ -259,7 +310,7 @@ def random_cases(n, seed=20260729):
     return out
 
 
-def reference_ap(ode, case):
+def reference_ap(ode, expansion, case):
     """Run the TF evaluator on one case and return per-class AP plus mAP."""
     ev = ode.OpenImagesDetectionEvaluator(case["categories"], group_of_weight=1.0)
 
@@ -267,6 +318,13 @@ def reference_ap(ode, case):
     dfields = ode.standard_fields.DetectionResultFields
 
     anns, dets = case["annotations"], case["detections"]
+    if "tree" in case:
+        ids = {c["name"]: c["id"] for c in case["categories"]}
+        names = {i: name for name, i in ids.items()}
+        expand = expansion.OIDHierarchicalLabelsExpansion(json.loads(case["tree"])).expand_boxes_or_segments_from_csv
+        # A CSV row a box, its label second: the reference's own input and order.
+        rows = [row.split(",") for i, a in enumerate(anns) for row in expand(f"{i},{names[a['category_id']]}")]
+        anns = [{**anns[int(i)], "category_id": ids[label]} for i, label in rows]
     ev.add_single_ground_truth_image_info(
         1,
         {
@@ -294,13 +352,48 @@ def reference_ap(ode, case):
     return per_class, float(result[mean_key])
 
 
+def hierarchies(n, seed=20261222):
+    """Randomized class trees in the Open Images file format.
+
+    A file is a tree, so a class with several parents is listed under each of
+    them, with everything below it every time: 45 of the 601 classes in
+    `bbox_labels_600_hierarchy.json` are. Each case is a graph written that way,
+    under the one "entity" node the format puts every class in. `tree` is the
+    file's text, which keeps the fixture to one line per tree.
+    """
+    rng = random.Random(seed)
+    out = []
+    for c in range(n):
+        labels = [f"/m/{i}" for i in range(rng.randint(4, 12))]
+        # A class's parents come before it in the list, so there is no cycle.
+        parents = {
+            label: rng.sample(labels[:i], min(i, rng.choice([0, 1, 1, 1, 2, 3]))) for i, label in enumerate(labels)
+        }
+
+        def node(label, parents=parents):
+            children = [child for child in parents if label in parents[child]]
+            return {"LabelName": label, **({"Subcategory": [node(c) for c in children]} if children else {})}
+
+        tops = [label for label in labels if not parents[label]]
+        tree = {"LabelName": "/m/entity", "Subcategory": [node(label) for label in tops]}
+        out.append({"name": f"hierarchy_{c:02d}", "tree": json.dumps(tree)})
+    return out
+
+
+def reference_expansion(expansion, tree):
+    """The classes a box of each class is copied to, by the reference: their
+    labels, separated by spaces."""
+    keyed_child = expansion.OIDHierarchicalLabelsExpansion(json.loads(tree))._hierarchy_keyed_child
+    return {label: " ".join(sorted(above)) for label, above in sorted(keyed_child.items())}
+
+
 def main() -> int:
-    cases = curated_cases() + random_cases(60)
+    cases = curated_cases() + expansion_cases() + random_cases(60)
 
     with tempfile.TemporaryDirectory() as tmp:
         print(f"downloading {len(MODULES)} reference modules from tensorflow/models ...")
         try:
-            ode = _install_reference(Path(tmp))
+            ode, expansion = _install_reference(Path(tmp))
         except Exception as exc:  # noqa: BLE001
             print(f"could not set up the reference: {exc}")
             print("This script needs network access. Fixtures are checked in; you only")
@@ -310,12 +403,14 @@ def main() -> int:
         out_cases = []
         for case in cases:
             try:
-                per_class, mean_ap = reference_ap(ode, case)
+                per_class, mean_ap = reference_ap(ode, expansion, case)
             except Exception as exc:  # noqa: BLE001
                 print(f"  {case['name']:38s} SKIPPED ({type(exc).__name__}: {exc})")
                 continue
             out_cases.append({**case, "expected": {"per_class": per_class, "mAP": mean_ap}})
             print(f"  {case['name']:38s} mAP={mean_ap:.6f}")
+
+        out_hierarchies = [{**h, "expected": reference_expansion(expansion, h["tree"])} for h in hierarchies(12)]
 
     if len(out_cases) < len(cases):
         print(f"\n{len(cases) - len(out_cases)} case(s) failed to evaluate.")
@@ -349,13 +444,15 @@ def main() -> int:
             # pins a SHA sends them to a tree the numbers never came from.
             "source": f"github.com/tensorflow/models @ {REF_COMMIT}, research/object_detection",
             "evaluator": "OpenImagesDetectionEvaluator(group_of_weight=1.0)",
+            "expansion": "OIDHierarchicalLabelsExpansion",
             "numpy": md.version("numpy"),
         },
         "cases": out_cases,
+        "hierarchies": out_hierarchies,
     }
     OUT.parent.mkdir(parents=True, exist_ok=True)
     OUT.write_text(json.dumps(payload, indent=2) + "\n")
-    print(f"\nwrote {OUT} ({len(out_cases)} cases)")
+    print(f"\nwrote {OUT} ({len(out_cases)} cases, {len(out_hierarchies)} hierarchies)")
     return 0
 
 

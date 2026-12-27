@@ -8,8 +8,8 @@ from hotcoco import Annotations, Class, Classes, Dataset, Image, Masks, Predicti
 ```
 
 !!! note "Preview"
-    New in 1.6. Names, arguments, and return shapes might change before 2.0;
-    see [Stability and versions](../getting-started/stability.md). [`COCO`](coco.md)
+    New in 1.6, and still free to change: see
+    [Stability and versions](../getting-started/stability.md). [`COCO`](coco.md)
     is unchanged and remains the stable dataset API.
 
 | Type | What it is |

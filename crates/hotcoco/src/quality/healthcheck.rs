@@ -8,7 +8,7 @@
 //! 3. **Distribution** — category imbalance, low/zero-instance categories (warnings)
 //! 4. **Compatibility** — GT/DT image/category mismatches (requires detections)
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use crate::primitives::sim::bbox_iou_pair;
 use crate::types::{Dataset, bbox_within_image};
@@ -361,7 +361,7 @@ fn build_summary(dataset: &Dataset, warnings: &mut Vec<Finding>) -> DatasetSumma
     // Per-category annotation counts
     let cat_name_map = crate::types::cat_id_to_name(dataset);
 
-    let mut cat_counts: HashMap<u64, usize> = HashMap::new();
+    let mut cat_counts: BTreeMap<u64, usize> = BTreeMap::new();
     for cat in &dataset.categories {
         cat_counts.insert(cat.id, 0);
     }

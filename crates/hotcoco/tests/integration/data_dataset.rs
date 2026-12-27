@@ -1899,20 +1899,6 @@ fn merge_keeps_image_ids_and_refuses_shared_ones() {
     assert!(invalid(data::Dataset::merge(&[&last, &whole])).contains("overflows u64"));
 }
 
-/// A health report as JSON, with each finding's ids in ascending order:
-/// `COCO::healthcheck` lists some of them in a hash map's order, which
-/// differs from one call to the next.
-fn health(report: &hotcoco::quality::HealthReport) -> Value {
-    let mut value = as_json(report);
-    for list in ["errors", "warnings"] {
-        for finding in value[list].as_array_mut().unwrap() {
-            let ids = finding["affected_ids"].as_array_mut().unwrap();
-            ids.sort_by_key(Value::as_u64);
-        }
-    }
-    value
-}
-
 #[test]
 fn stats_and_healthcheck_are_cocos() {
     let mut broken = ground_truth(6);
@@ -1927,7 +1913,10 @@ fn stats_and_healthcheck_are_cocos() {
             format!("{:?}", dataset.stats()),
             format!("{:?}", coco.stats())
         );
-        assert_eq!(health(&dataset.healthcheck()), health(&coco.healthcheck()));
+        assert_eq!(
+            as_json(&dataset.healthcheck()),
+            as_json(&coco.healthcheck())
+        );
     }
     let report = data::Dataset::from_records(mixed_dataset())
         .unwrap()

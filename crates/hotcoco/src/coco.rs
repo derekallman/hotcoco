@@ -1798,6 +1798,13 @@ impl COCO {
                     .id
                     .checked_add(img_offset)
                     .ok_or_else(|| id_overflow("image", img.id, img_offset))?;
+                let lists = [
+                    &mut new_img.neg_category_ids,
+                    &mut new_img.not_exhaustive_category_ids,
+                ];
+                for id in lists.into_iter().flatten() {
+                    *id = *cat_remap.get(id).unwrap_or(id);
+                }
                 all_images.push(new_img);
                 max_img_id = max_img_id.max(img.id);
             }
