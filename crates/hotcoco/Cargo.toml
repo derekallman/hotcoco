@@ -18,7 +18,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["float_roundtrip", "raw_value"] }
 quick-xml = "0.41"
 rayon = "1"
-rand = "0.9"
+rand = "0.10"
 thiserror = "2"
 memchr = "2.8.3"
 rustc-hash = "2"
