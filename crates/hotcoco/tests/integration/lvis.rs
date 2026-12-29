@@ -484,3 +484,259 @@ fn lvis_shared_cap_copies_only_when_it_changes_something() {
         );
     }
 }
+
+/// LVIS drops annotations with `area <= 0` or non-finite area, matching
+/// `lvis-api`'s `LVISEval._prepare()` -> `LVIS.get_ann_ids()` (`0 < area < inf`).
+/// A sole zero-area GT also removes its category from `img_pl`, so positive-area
+/// detections on a non-negative category are dropped too.
+#[test]
+fn lvis_drops_zero_area_gt_and_dt() {
+    let images = vec![lvis_image(1, vec![2]), lvis_image(2, vec![])];
+    let categories = vec![
+        Category {
+            id: 1,
+            name: "cat1".into(),
+            frequency: Some("f".into()),
+            ..Default::default()
+        },
+        Category {
+            id: 2,
+            name: "cat2".into(),
+            frequency: Some("c".into()),
+            ..Default::default()
+        },
+    ];
+    let gt_anns = vec![
+        ann(1, [10.0, 10.0, 40.0, 40.0]),
+        ann(2, [60.0, 60.0, 0.0, 20.0]),
+        ann(3, [20.0, 20.0, 20.0, 0.0]).in_img(2).in_cat(2),
+        ann(4, [5.0, 5.0, 30.0, 30.0]).in_img(2),
+    ];
+    let dt_anns = vec![
+        lvis_ann(1, 1, [10.0, 10.0, 0.0, 20.0], Some(0.99)),
+        lvis_ann(1, 2, [20.0, 20.0, 20.0, 0.0], Some(0.98)),
+        lvis_ann(1, 1, [10.0, 10.0, 40.0, 40.0], Some(0.90)),
+        lvis_ann(2, 1, [5.0, 5.0, 30.0, 30.0], Some(0.85)),
+        lvis_ann(2, 2, [20.0, 20.0, 20.0, 20.0], Some(0.95)),
+    ];
+    let gt = COCO::from_dataset(Dataset {
+        images: images.clone(),
+        annotations: gt_anns.clone(),
+        categories: categories.clone(),
+        ..Default::default()
+    });
+    let dt = gt.load_res_anns(dt_anns.clone()).unwrap();
+    let mut batch = COCOeval::new_lvis(gt, dt, IouType::Bbox);
+    batch.evaluate().expect("evaluable inputs");
+    batch.accumulate();
+    batch.summarize();
+
+    let res = lvis_results(&batch);
+    assert_close(res["AP"], 1.0);
+    assert_close(res["APf"], 1.0);
+    assert_eq!(res["APc"], -1.0, "cat2 has no positive-area GT");
+    assert_close(res["AR@300"], 1.0);
+
+    // StreamingEval in LVIS mode agrees with batch evaluation.
+    let params = EvalMode::Lvis.default_params(IouType::Bbox);
+    let mut se = StreamingEval::new(params, EvalMode::Lvis, categories).unwrap();
+    se.update(images, gt_anns, dt_anns).unwrap();
+    let mut streamed = se.finalize();
+    streamed.accumulate();
+    streamed.summarize();
+    assert_eq!(streamed.stats().unwrap(), batch.stats().unwrap());
+}
+
+/// An empty-mask segmentation detection (`area == 0`) is dropped in LVIS segm.
+#[test]
+fn lvis_segm_drops_empty_mask_detection() {
+    use hotcoco::types::Segmentation;
+    let images = vec![lvis_image(1, vec![])];
+    let categories = vec![Category {
+        id: 1,
+        name: "cat1".into(),
+        frequency: Some("f".into()),
+        ..Default::default()
+    }];
+    let poly = vec![vec![10.0, 10.0, 50.0, 10.0, 50.0, 50.0, 10.0, 50.0]];
+    let gt_anns = vec![Annotation {
+        id: 1,
+        image_id: 1,
+        category_id: 1,
+        segmentation: Some(Segmentation::Polygon(poly.clone())),
+        bbox: Some([10.0, 10.0, 40.0, 40.0]),
+        area: Some(1600.0),
+        ..Default::default()
+    }];
+    let empty_rle = hotcoco::mask::encode(&vec![0u8; 200 * 200], 200, 200).unwrap();
+    let dt_anns = vec![
+        Annotation {
+            image_id: 1,
+            category_id: 1,
+            segmentation: Some(Segmentation::CompressedRle {
+                size: [empty_rle.h, empty_rle.w],
+                counts: hotcoco::mask::rle_to_string(&empty_rle),
+            }),
+            score: Some(0.99),
+            ..Default::default()
+        },
+        Annotation {
+            image_id: 1,
+            category_id: 1,
+            segmentation: Some(Segmentation::Polygon(poly)),
+            score: Some(0.80),
+            ..Default::default()
+        },
+    ];
+    let gt = COCO::from_dataset(Dataset {
+        images,
+        annotations: gt_anns,
+        categories,
+        ..Default::default()
+    });
+    let dt = gt.load_res_anns(dt_anns).unwrap();
+    let mut ev = COCOeval::new_lvis(gt, dt, IouType::Segm);
+    ev.evaluate().expect("evaluable inputs");
+    ev.accumulate();
+    ev.summarize();
+    let res = lvis_results(&ev);
+    assert_close(res["AP"], 1.0);
+    assert_close(res["AR@300"], 1.0);
+}
+
+/// `LVISResults` caps each image at 300 detections *before* `LVISEval._prepare()`
+/// applies its `0 < area < inf` filter: a high-scoring zero-area detection
+/// still occupies one of the 300 slots and can push out a valid detection.
+#[test]
+fn lvis_per_image_cap_runs_before_zero_area_filter() {
+    let images = vec![lvis_image(1, vec![])];
+    let categories = vec![Category {
+        id: 1,
+        name: "cat1".into(),
+        frequency: Some("f".into()),
+        ..Default::default()
+    }];
+    let gt_anns = vec![ann(1, [10.0, 10.0, 40.0, 40.0])];
+    // 300 zero-area detections at score 0.99 consume all 300 slots, pushing
+    // out the single valid TP at score 0.50.
+    let mut dt_anns: Vec<Annotation> = (0..300)
+        .map(|_| lvis_ann(1, 1, [0.0, 0.0, 0.0, 10.0], Some(0.99)))
+        .collect();
+    dt_anns.push(lvis_ann(1, 1, [10.0, 10.0, 40.0, 40.0], Some(0.50)));
+
+    let gt = COCO::from_dataset(Dataset {
+        images,
+        annotations: gt_anns,
+        categories,
+        ..Default::default()
+    });
+    let dt = gt.load_res_anns(dt_anns).unwrap();
+    let mut ev = COCOeval::new_lvis(gt, dt, IouType::Bbox);
+    ev.evaluate().expect("evaluable inputs");
+    ev.accumulate();
+    ev.summarize();
+    let res = lvis_results(&ev);
+    assert_eq!(res["AP"], 0.0, "valid TP pushed out by zero-area dets");
+    assert_eq!(res["AR@300"], 0.0, "valid TP pushed out by zero-area dets");
+}
+
+/// `LVISeval::iou_matrices()` aligns with `eval_imgs()` when zero-area GTs and
+/// DTs are present (and returns `None` when either side has only zero-area
+/// annotations).
+#[test]
+fn lvis_iou_matrices_align_with_eval_imgs_on_zero_area() {
+    let images = vec![lvis_image(1, vec![]), lvis_image(2, vec![])];
+    let categories = vec![Category {
+        id: 1,
+        name: "cat1".into(),
+        frequency: Some("f".into()),
+        ..Default::default()
+    }];
+    let gt_anns = vec![
+        ann(1, [0.0, 0.0, 0.0, 20.0]), // zero-area GT first (tests index shift)
+        ann(2, [10.0, 10.0, 40.0, 40.0]), // valid GT
+        ann(3, [10.0, 10.0, 0.0, 10.0]).in_img(2), // only zero-area GT on img 2
+    ];
+    let dt_anns = vec![
+        lvis_ann(1, 1, [0.0, 0.0, 0.0, 20.0], Some(0.99)), // zero-area DT first
+        lvis_ann(1, 1, [10.0, 10.0, 40.0, 40.0], Some(0.85)), // exact match on valid GT
+        lvis_ann(2, 1, [10.0, 10.0, 20.0, 20.0], Some(0.90)), // valid DT, only zero-area GT
+    ];
+    let gt = COCO::from_dataset(Dataset {
+        images,
+        annotations: gt_anns,
+        categories,
+        ..Default::default()
+    });
+    let dt = gt.load_res_anns(dt_anns).unwrap();
+    let mut ev = COCOeval::new_lvis(gt, dt, IouType::Bbox);
+    ev.evaluate().expect("evaluable inputs");
+
+    let eval_imgs = ev.eval_imgs();
+    let ious = ev.iou_matrices();
+    let all_range = ev.params.area_ranges[0].range;
+    for ((img_id, cat_id), mat) in ious {
+        let cell = eval_imgs
+            .iter()
+            .flatten()
+            .find(|e| e.image_id == img_id && e.category_id == cat_id && e.area_rng == all_range);
+        match (cell, mat) {
+            (Some(e), Some(m)) => {
+                assert_eq!(m.rows(), e.dt_ids.len(), "img {img_id} cat {cat_id} rows");
+                assert_eq!(m.cols(), e.gt_ids.len(), "img {img_id} cat {cat_id} cols");
+                // Valid DT matched valid GT exactly (IoU 1.0).
+                assert_close(m.row(0).unwrap()[0], 1.0);
+            }
+            (Some(e), None) => {
+                assert!(e.dt_ids.is_empty() || e.gt_ids.is_empty());
+            }
+            (None, None) => {}
+            (None, Some(m)) => panic!(
+                "img {img_id} cat {cat_id} has IoU matrix {}x{} without evalImg",
+                m.rows(),
+                m.cols()
+            ),
+        }
+    }
+}
+
+/// With `max_dets = [0]`, DT-only images still produce an `EvalImg` record with
+/// empty `dt_ids` (matching pycocotools) in both COCO and LVIS modes without
+/// tripping any debug assert.
+#[test]
+fn max_dets_zero_keeps_dt_only_eval_img() {
+    let images = vec![lvis_image(1, vec![1])];
+    let categories = vec![Category {
+        id: 1,
+        name: "cat1".into(),
+        frequency: Some("f".into()),
+        ..Default::default()
+    }];
+    let gt = COCO::from_dataset(Dataset {
+        images,
+        annotations: vec![],
+        categories,
+        ..Default::default()
+    });
+    let dt = gt
+        .load_res_anns(vec![lvis_ann(1, 1, [10.0, 10.0, 20.0, 20.0], Some(0.9))])
+        .unwrap();
+
+    for mode in [EvalMode::Coco, EvalMode::Lvis] {
+        let mut ev = match mode {
+            EvalMode::Lvis => COCOeval::new_lvis(gt.clone(), dt.clone(), IouType::Bbox),
+            _ => COCOeval::new(gt.clone(), dt.clone(), IouType::Bbox),
+        };
+        ev.params.max_dets = vec![0];
+        ev.evaluate().expect("evaluable inputs");
+        ev.accumulate();
+        let all_range = ev.params.area_ranges[0].range;
+        let cell = ev
+            .eval_imgs()
+            .iter()
+            .flatten()
+            .find(|e| e.image_id == 1 && e.category_id == 1 && e.area_rng == all_range);
+        let cell = cell.unwrap_or_else(|| panic!("{mode:?}: expected EvalImg for DT-only image"));
+        assert!(cell.dt_ids.is_empty(), "{mode:?}: max_dets=0 keeps no dts");
+    }
+}

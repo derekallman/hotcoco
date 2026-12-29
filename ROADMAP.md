@@ -18,11 +18,8 @@ for surface guarantees.
 - **Framework and packaging updates** — broaden the RF-DETR version range (`<2`),
   check with `torchmetrics` maintainers before rebasing a backend integration, and add
   an optional `conda-forge` recipe.
-- **Faster PyTorch `CocoEvaluator`** — update `hotcoco.integrations.CocoEvaluator` to
-  use columnar ingest and batch mask encoding instead of per-mask Fortran copies and
-  Python dict loops.
-- **Real-dataset parity** — close remaining parity gaps on real LVIS v1 val (zero-area
-  detection handling against `lvis-api`) and real MOT17 sequences against TrackEval.
+- **Real-dataset parity** — verify parity on real LVIS v1 val against `lvis-api` and
+  on real MOT17 sequences against TrackEval.
 
 ### Step 4 — Detection HTML diff and external validation gate
 

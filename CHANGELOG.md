@@ -17,9 +17,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 - **`coco compare` exits `2` on usage, file, input, or evaluation errors**, reserving
   exit code `1` for future CI gating.
+- **`hotcoco.integrations.CocoEvaluator` keeps `"bbox"` and `"segm"` batches columnar**
+  and batch-encodes masks via `mask.encode`, avoiding per-mask Fortran copies and eager
+  Python dict allocation. Reading `evaluator.results[iou_type]` still materializes COCO
+  dicts lazily.
 
 ### Fixed
 
+- **LVIS evaluation drops annotations with `area <= 0` or non-finite area**, matching
+  `lvis-api`'s `LVISEval._prepare()` → `LVIS.get_ann_ids()` (`0 < area < inf`) filter
+  (after the per-image 300-detection cap).
 - **`compare()` bootstrap confidence intervals preserve draw multiplicities.** Replacing
   the deduplicated `HashSet` subsample with weighted Efron resampling fixes interval
   under-coverage where nominal 95% CIs previously excluded zero ~15–18% of the time on

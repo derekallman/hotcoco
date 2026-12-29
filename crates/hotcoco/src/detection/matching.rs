@@ -871,7 +871,8 @@ struct MatchOutcome {
 /// pycocotools' `evaluateImg` skips a cell only when `len(gt) == 0 and
 /// len(dt) == 0` on the *raw* per-(image, category) lists — before any area
 /// range ignores anything and before the `max_det` cut — and that is the only
-/// skip here too. Anything narrower is wrong in a way AP never shows: a cell
+/// skip here too (outside LVIS; see [`gather_pair`] for LVIS's `0 < area < inf`
+/// pre-filter). Anything narrower is wrong in a way AP never shows: a cell
 /// with detections but no ground truth, every one of them outside the area
 /// range, has nothing to match and moves no counter, yet its detections still
 /// occupy ranks in `accumulate()`'s score order, and the score sampled at a
@@ -891,8 +892,10 @@ fn pair_ids<'a>(
 /// Resolve one (image, category) pair's annotations into `pair`, once for all
 /// area ranges, reusing its vectors.
 ///
-/// `false` for a pair with no ids on either side, leaving `pair` stale: the
-/// skip that holds for every range.
+/// Returns `false` when no ids exist on either side — or, in LVIS mode, when
+/// no ground truth or detection passes [`lvis_area_admitted`] (`0 < area < inf`,
+/// mirroring `lvis-api`'s `LVISEval._prepare()`). In COCO mode a pair with
+/// raw detections stays alive even if `max_det == 0`.
 ///
 /// The detection cap is applied *after* sorting, so it keeps the highest-scoring
 /// detections rather than the first-loaded ones.
@@ -916,28 +919,50 @@ fn gather_pair<'a>(
     pair.cat_id = cat_id;
     pair.max_det = max_det;
 
+    let lvis = ctx.gt_rule.mode == EvalMode::Lvis;
     pair.gt_iou_indices.clear();
     pair.gt_anns.clear();
-    for (iou_idx, &id) in gt_ids.iter().enumerate() {
+    for (raw_idx, &id) in gt_ids.iter().enumerate() {
         if let Some(ann) = ctx.gts.get(id) {
+            if lvis && !lvis_area_admitted(ann.area) {
+                continue;
+            }
+            let iou_idx = if lvis { pair.gt_anns.len() } else { raw_idx };
             pair.gt_iou_indices.push(iou_idx);
             pair.gt_anns.push(ann);
         }
     }
 
     pair.dt_sort.clear();
-    pair.dt_sort.extend(
-        dt_ids
-            .iter()
-            .enumerate()
-            .filter_map(|(iou_idx, &id)| Some((iou_idx, ctx.dets.get(id)?))),
-    );
+    if lvis {
+        pair.dt_sort.extend(
+            dt_ids
+                .iter()
+                .filter_map(|&id| {
+                    let dt = ctx.dets.get(id)?;
+                    lvis_area_admitted(dt.area).then_some(dt)
+                })
+                .enumerate(),
+        );
+    } else {
+        pair.dt_sort
+            .extend(dt_ids.iter().enumerate().filter_map(|(raw_idx, &id)| {
+                let dt = ctx.dets.get(id)?;
+                Some((raw_idx, dt))
+            }));
+    }
+    // Check emptiness before truncating to `max_det`: only LVIS drops pairs
+    // whose admitted annotations are both empty; COCO keeps DT-only pairs even
+    // when `max_det == 0` (matching pycocotools).
+    if lvis && pair.gt_anns.is_empty() && pair.dt_sort.is_empty() {
+        return false;
+    }
     // Stable, so tied scores keep load order; `accumulate()` ranks on the same key.
     pair.dt_sort
         .sort_by_key(|&(_, dt)| descending_score_key(dt.score));
     pair.dt_sort.truncate(max_det);
-    // The index holds every annotation, so nothing above drops an id:
-    // `lean_scores_len` sizes the cell arenas on that.
+    // `lean_scores_len` mirrors the LVIS area admission check above so it
+    // sizes the cell arenas identically.
     debug_assert_eq!(
         Some(pair.dt_sort.len()),
         lean_scores_len(ctx, img_id, cat_id, max_det)
@@ -1255,6 +1280,18 @@ fn match_area(
     match_cell(ctx, pair, s);
 }
 
+/// Whether LVIS admits an annotation of this area (`0 < area < inf`).
+///
+/// `lvis-api`'s `LVISEval._prepare()` fetches GTs and DTs through
+/// `LVIS.get_ann_ids(img_ids=..., cat_ids=cat_ids)`, which defaults
+/// `area_rng = [0, float("inf")]` with strict bounds (`area > 0` and
+/// `area < inf`), silently dropping zero-area (and negative/non-finite)
+/// ground truths and detections before `img_pl` and matching.
+#[inline]
+pub(super) fn lvis_area_admitted(area: f64) -> bool {
+    area > 0.0 && area < f64::INFINITY
+}
+
 /// How many scores [`push_pair_lean`] will push for a pair, or `None` when
 /// [`gather_pair`] would find nothing: the layout pass of [`Cells::build`].
 pub(super) fn lean_scores_len(
@@ -1266,6 +1303,28 @@ pub(super) fn lean_scores_len(
     // `pair_ids`, the ground truth read only when it decides: a pair with
     // detections is gathered whatever its ground truth.
     let dt_ids = super::COCOeval::get_anns_static(ctx.dets.index(), ctx.params, img_id, cat_id);
+    if ctx.gt_rule.mode == EvalMode::Lvis {
+        let n_dt = dt_ids
+            .iter()
+            .filter(|&&id| {
+                ctx.dets
+                    .get(id)
+                    .is_some_and(|dt| lvis_area_admitted(dt.area))
+            })
+            .count();
+        if n_dt > 0 {
+            return Some(n_dt.min(max_det));
+        }
+        let gt_ids = super::COCOeval::get_anns_static(ctx.gts.index(), ctx.params, img_id, cat_id);
+        return gt_ids
+            .iter()
+            .any(|&id| {
+                ctx.gts
+                    .get(id)
+                    .is_some_and(|gt| lvis_area_admitted(gt.area))
+            })
+            .then_some(0);
+    }
     if !dt_ids.is_empty() {
         return Some(dt_ids.len().min(max_det));
     }

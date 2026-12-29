@@ -670,3 +670,60 @@ class TestLVISResultsCapsPerImage:
         assert kept(-1.0) == 5
         with pytest.raises(ValueError, match="max_dets"):
             LVISResults(gt, dets, max_dets=2.5)
+
+
+def test_zero_area_annotations_match_lvis_api():
+    """lvis-api's ``LVISEval._prepare()`` fetches annotations through
+    ``LVIS.get_ann_ids()``, whose default ``area_rng = [0, inf]`` uses strict
+    inequalities (``0 < area < inf``) and silently drops zero-area GTs and DTs.
+
+    Exercises all three consequences:
+      1. Zero-area DTs on positive and negative categories do not count as FP.
+      2. A zero-area GT alongside a positive-area GT is dropped.
+      3. An image whose only GT for category ``c`` has zero area drops ``c``
+         from ``img_pl``, so a positive-area DT for ``c`` (not in
+         ``neg_category_ids``) is dropped too.
+    """
+    images = [
+        {
+            "id": 1,
+            "file_name": "img1.jpg",
+            "width": 100,
+            "height": 100,
+            "neg_category_ids": [2],
+            "not_exhaustive_category_ids": [],
+        },
+        {
+            "id": 2,
+            "file_name": "img2.jpg",
+            "width": 100,
+            "height": 100,
+            "neg_category_ids": [],
+            "not_exhaustive_category_ids": [],
+        },
+    ]
+    categories = [{"id": 1, "name": "cat1", "frequency": "f"}, {"id": 2, "name": "cat2", "frequency": "c"}]
+    annotations = [
+        # img 1: one valid GT + one zero-area GT for cat 1.
+        {"id": 1, "image_id": 1, "category_id": 1, "bbox": bbox(10, 10, 40, 40), "area": 1600.0, "ignore": 0},
+        {"id": 2, "image_id": 1, "category_id": 1, "bbox": bbox(60, 60, 0, 20), "area": 0.0, "ignore": 0},
+        # img 2: sole GT for cat 2 has zero area, so cat 2 drops out of img_pl.
+        {"id": 3, "image_id": 2, "category_id": 2, "bbox": bbox(20, 20, 20, 0), "area": 0.0, "ignore": 0},
+        # img 2: also has a valid GT for cat 1 so cat 1 stays active.
+        {"id": 4, "image_id": 2, "category_id": 1, "bbox": bbox(5, 5, 30, 30), "area": 900.0, "ignore": 0},
+    ]
+    dts = [
+        # High-scoring zero-area DT on cat 1 (positive) — must be dropped, not FP.
+        {"image_id": 1, "category_id": 1, "bbox": bbox(10, 10, 0, 20), "score": 0.99},
+        # High-scoring zero-area DT on cat 2 (neg_category_id) — must be dropped, not FP.
+        {"image_id": 1, "category_id": 2, "bbox": bbox(20, 20, 20, 0), "score": 0.98},
+        # Valid TPs for cat 1 on both images.
+        {"image_id": 1, "category_id": 1, "bbox": bbox(10, 10, 40, 40), "score": 0.90},
+        {"image_id": 2, "category_id": 1, "bbox": bbox(5, 5, 30, 30), "score": 0.85},
+        # Positive-area DT on img 2 cat 2 (sole GT was zero-area, not in neg_category_ids).
+        {"image_id": 2, "category_id": 2, "bbox": bbox(20, 20, 20, 20), "score": 0.95},
+    ]
+    with written_json(make_lvis_gt(images, annotations, categories)) as (gt_path,):
+        ref = run_lvis_ref(gt_path, [dict(d) for d in dts])
+        got = run_hotcoco(gt_path, [dict(d) for d in dts])
+    assert_matches_lvis_api("zero_area", ref, got)

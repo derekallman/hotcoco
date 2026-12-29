@@ -447,3 +447,361 @@ class TestCocoEvaluatorSynchronize:
         ev = CocoEvaluator(None, ["bbox", "segm"])
         ev.synchronize_between_processes()
         assert fake_dist["all_gather_object"] == 2
+
+
+# ---------------------------------------------------------------------------
+# CocoEvaluator columnar fast path & lazy results compatibility (no data/)
+# ---------------------------------------------------------------------------
+
+
+class _FakeTorchTensor:
+    """Duck-typed autograd/bfloat16 tensor without requiring torch."""
+
+    def __init__(self, data, *, dtype="torch.float32", requires_grad=False):
+        self._data = np.asarray(data)
+        self.dtype = dtype
+        self._requires_grad = requires_grad
+        self.detached = False
+
+    def detach(self):
+        out = _FakeTorchTensor(self._data, dtype=self.dtype, requires_grad=False)
+        out.detached = True
+        return out
+
+    def cpu(self):
+        return self
+
+    def float(self):
+        if self._requires_grad:
+            raise RuntimeError("must detach before float()")
+        return _FakeTorchTensor(self._data.astype(np.float32), dtype="torch.float32")
+
+    def numpy(self):
+        if self._requires_grad:
+            raise RuntimeError("must detach before numpy()")
+        if self.dtype == "torch.bfloat16":
+            raise TypeError("Got unsupported ScalarType BFloat16")
+        return self._data
+
+    def __len__(self):
+        return len(self._data)
+
+
+def _synthetic_gt():
+    import hotcoco
+
+    m1 = np.zeros((32, 32), dtype=np.uint8, order="F")
+    m1[4:16, 4:16] = 1
+    m2 = np.zeros((32, 32), dtype=np.uint8, order="F")
+    m2[10:26, 8:24] = 1
+    rle1 = hotcoco.mask.encode(m1)
+    rle2 = hotcoco.mask.encode(m2)
+    return COCO(
+        {
+            "images": [
+                {"id": 1, "width": 32, "height": 32, "file_name": "a.jpg"},
+                {"id": 2, "width": 32, "height": 32, "file_name": "b.jpg"},
+            ],
+            "categories": [{"id": 1, "name": "cat"}, {"id": 2, "name": "dog"}],
+            "annotations": [
+                {
+                    "id": 1,
+                    "image_id": 1,
+                    "category_id": 1,
+                    "bbox": [4, 4, 12, 12],
+                    "area": float(hotcoco.mask.area(rle1)),
+                    "iscrowd": 0,
+                    "segmentation": rle1,
+                },
+                {
+                    "id": 2,
+                    "image_id": 2,
+                    "category_id": 2,
+                    "bbox": [8, 10, 16, 16],
+                    "area": float(hotcoco.mask.area(rle2)),
+                    "iscrowd": 0,
+                    "segmentation": rle2,
+                },
+            ],
+        }
+    )
+
+
+class TestCocoEvaluatorColumnarFastPath:
+    def test_bbox_fast_path_matches_dicts_without_materializing(self):
+        from hotcoco import COCOeval
+
+        gt = _synthetic_gt()
+        ev = CocoEvaluator(gt, ["bbox"])
+        ev.update(
+            {
+                1: {
+                    "boxes": FakeTensor([[4.0, 4.0, 16.0, 16.0], [0.0, 0.0, 5.0, 5.0]]),
+                    "scores": FakeTensor([0.95, 0.2]),
+                    "labels": FakeTensor([1, 2]),
+                },
+                2: {
+                    "boxes": FakeTensor([[8.0, 10.0, 24.0, 26.0]]),
+                    "scores": FakeTensor([0.85]),
+                    "labels": FakeTensor([2]),
+                },
+            }
+        )
+        ev.accumulate()
+        ev.summarize()
+        assert "bbox" not in ev._dict_results
+
+        ref_dt = gt.load_res(
+            [
+                {"image_id": 1, "category_id": 1, "bbox": [4.0, 4.0, 12.0, 12.0], "score": 0.95},
+                {"image_id": 1, "category_id": 2, "bbox": [0.0, 0.0, 5.0, 5.0], "score": 0.2},
+                {"image_id": 2, "category_id": 2, "bbox": [8.0, 10.0, 16.0, 16.0], "score": 0.85},
+            ]
+        )
+        ref = COCOeval(gt, ref_dt, "bbox")
+        ref.evaluate()
+        ref.accumulate()
+        ref.summarize()
+        assert ev.get_results()["bbox"] == ref.get_results()
+
+    def test_segm_fast_path_matches_dicts_without_materializing(self):
+        import hotcoco
+        from hotcoco import COCOeval
+
+        gt = _synthetic_gt()
+        m1 = np.zeros((1, 1, 32, 32), dtype=np.float32)
+        m1[0, 0, 4:16, 4:16] = 0.9
+        m2 = np.zeros((1, 1, 32, 32), dtype=np.float32)
+        m2[0, 0, 10:26, 8:24] = 0.8
+
+        ev = CocoEvaluator(gt, ["segm"])
+        ev.update(
+            {
+                1: {"masks": FakeTensor(m1), "scores": FakeTensor([0.9]), "labels": FakeTensor([1])},
+                2: {"masks": FakeTensor(m2), "scores": FakeTensor([0.8]), "labels": FakeTensor([2])},
+            }
+        )
+        ev.accumulate()
+        ev.summarize()
+        assert "segm" not in ev._dict_results
+
+        rle1 = hotcoco.mask.encode(np.asfortranarray((m1[0, 0] > 0.5).astype(np.uint8)))
+        rle2 = hotcoco.mask.encode(np.asfortranarray((m2[0, 0] > 0.5).astype(np.uint8)))
+        ref_dt = gt.load_res(
+            [
+                {"image_id": 1, "category_id": 1, "segmentation": rle1, "score": 0.9},
+                {"image_id": 2, "category_id": 2, "segmentation": rle2, "score": 0.8},
+            ]
+        )
+        ref = COCOeval(gt, ref_dt, "segm")
+        ref.evaluate()
+        ref.accumulate()
+        ref.summarize()
+        assert ev.get_results()["segm"] == ref.get_results()
+
+    def test_lazy_results_read_assign_and_subsequent_update(self):
+        gt = _synthetic_gt()
+        ev = CocoEvaluator(gt, ["bbox"])
+        ev.update(
+            {1: {"boxes": FakeTensor([[4.0, 4.0, 16.0, 16.0]]), "scores": FakeTensor([0.9]), "labels": FakeTensor([1])}}
+        )
+        # Reading materializes pending chunks into dicts.
+        materialized = ev.results["bbox"]
+        assert len(materialized) == 1
+        assert materialized[0]["bbox"] == pytest.approx([4.0, 4.0, 12.0, 12.0])
+
+        # Updating again after materialization stays consistent on read & accumulate.
+        ev.update(
+            {
+                2: {
+                    "boxes": FakeTensor([[8.0, 10.0, 24.0, 26.0]]),
+                    "scores": FakeTensor([0.8]),
+                    "labels": FakeTensor([2]),
+                }
+            }
+        )
+        assert [r["image_id"] for r in ev.results["bbox"]] == [1, 2]
+        ev.accumulate()
+        ev.summarize()
+        assert ev.get_results()["bbox"]["AP"] == pytest.approx(1.0)
+
+        # Assigning replaces both pending chunks and materialized dicts.
+        ev.results["bbox"] = [{"image_id": 1, "category_id": 1, "bbox": [4.0, 4.0, 12.0, 12.0], "score": 0.9}]
+        assert len(ev.results["bbox"]) == 1
+
+    def test_first_seen_chunks_keeps_first_rank(self):
+        from hotcoco.integrations import _first_seen_chunks
+
+        seen = set()
+        r0 = [(1, np.zeros((2, 7)), None), (2, np.zeros((1, 7)), None)]
+        r1 = [(2, np.ones((3, 7)), None), (3, np.ones((1, 7)), None)]
+        out = _first_seen_chunks(r0, seen) + _first_seen_chunks(r1, seen)
+        assert [(img_id, len(rows)) for img_id, rows, _ in out] == [(1, 2), (2, 1), (3, 1)]
+
+    def test_autograd_bfloat16_3d_bool_and_empty_masks(self):
+        gt = _synthetic_gt()
+        # 3D bool mask (N=2, H=32, W=32) with one valid mask and one all-zero mask.
+        bool_masks = np.zeros((2, 32, 32), dtype=bool)
+        bool_masks[0, 4:16, 4:16] = True
+
+        ev = CocoEvaluator(gt, ["bbox", "segm"])
+        ev.update(
+            {
+                1: {
+                    "boxes": _FakeTorchTensor(
+                        [[4.0, 4.0, 16.0, 16.0], [0.0, 0.0, 1.0, 1.0]], dtype="torch.bfloat16", requires_grad=True
+                    ),
+                    "masks": _FakeTorchTensor(bool_masks, dtype="bool", requires_grad=True),
+                    "scores": _FakeTorchTensor([0.9, 0.1], dtype="torch.bfloat16", requires_grad=True),
+                    "labels": _FakeTorchTensor([1, 2], dtype="torch.int64"),
+                }
+            }
+        )
+        ev.accumulate()
+        ev.summarize()
+        assert ev.get_results()["bbox"]["AP"] > 0.0
+        assert ev.get_results()["segm"]["AP"] > 0.0
+        # Materializing segm decodes RLE counts to str.
+        segm_dicts = ev.results["segm"]
+        assert len(segm_dicts) == 2
+        assert isinstance(segm_dicts[0]["segmentation"]["counts"], str)
+
+    def test_results_is_real_dict_for_json_copy_deepcopy_pickle(self):
+        import copy
+        import pickle
+
+        gt = _synthetic_gt()
+        ev = CocoEvaluator(gt, ["bbox"])
+        ev.update(
+            {1: {"boxes": FakeTensor([[4.0, 4.0, 16.0, 16.0]]), "scores": FakeTensor([0.9]), "labels": FakeTensor([1])}}
+        )
+        # json.dumps and .copy() work directly on ev.results.
+        payload = json.loads(json.dumps(ev.results))
+        assert payload["bbox"][0]["image_id"] == 1
+        copied = ev.results.copy()
+        assert len(copied["bbox"]) == 1
+
+        # Fresh evaluator without touching .results still deepcopies and pickles cleanly.
+        ev2 = CocoEvaluator(gt, ["bbox"])
+        ev2.update(
+            {1: {"boxes": FakeTensor([[4.0, 4.0, 16.0, 16.0]]), "scores": FakeTensor([0.9]), "labels": FakeTensor([1])}}
+        )
+        dc = copy.deepcopy(ev2)
+        assert dc.results["bbox"][0]["image_id"] == 1
+        ev2_rt = pickle.loads(pickle.dumps(ev2.results))
+        assert ev2_rt["bbox"][0]["image_id"] == 1
+
+    def test_reading_empty_results_before_update_preserves_fast_path(self):
+        gt = _synthetic_gt()
+        ev = CocoEvaluator(gt, ["bbox"])
+        assert ev.results["bbox"] == []
+        ev.update(
+            {1: {"boxes": FakeTensor([[4.0, 4.0, 16.0, 16.0]]), "scores": FakeTensor([0.9]), "labels": FakeTensor([1])}}
+        )
+        ev.accumulate()
+        ev.summarize()
+        assert ev._dict_results["bbox"] == []
+        assert ev.get_results()["bbox"]["AP"] > 0.0
+
+    @pytest.mark.parametrize("iou_type", ["bbox", "segm"])
+    def test_large_ids_above_2_to_53_stay_exact(self, iou_type):
+        import hotcoco
+
+        big_id = (1 << 53) + 1
+        mask = np.zeros((16, 16), dtype=np.uint8, order="F")
+        mask[2:10, 2:10] = 1
+        rle = hotcoco.mask.encode(mask)
+        gt = COCO(
+            {
+                "images": [{"id": big_id, "width": 16, "height": 16, "file_name": "big.jpg"}],
+                "categories": [{"id": big_id, "name": "big"}],
+                "annotations": [
+                    {
+                        "id": 1,
+                        "image_id": big_id,
+                        "category_id": big_id,
+                        "bbox": [2, 2, 8, 8],
+                        "area": float(hotcoco.mask.area(rle)),
+                        "iscrowd": 0,
+                        "segmentation": rle,
+                    }
+                ],
+            }
+        )
+        ev = CocoEvaluator(gt, [iou_type])
+        pred = {"scores": FakeTensor([0.95]), "labels": FakeTensor(np.array([big_id], dtype=np.int64))}
+        if iou_type == "bbox":
+            pred["boxes"] = FakeTensor([[2.0, 2.0, 10.0, 10.0]])
+        else:
+            m = np.zeros((1, 1, 16, 16), dtype=np.float32)
+            m[0, 0, 2:10, 2:10] = 0.9
+            pred["masks"] = FakeTensor(m)
+        ev.update({big_id: pred})
+        ev.accumulate()
+        ev.summarize()
+        assert ev.get_results()[iou_type]["AP"] == pytest.approx(1.0)
+
+    def test_mismatched_lengths_and_shapes_raise_value_error(self):
+        gt = _synthetic_gt()
+        ev_box = CocoEvaluator(gt, ["bbox"])
+        with pytest.raises(ValueError, match="labels length"):
+            ev_box.update(
+                {
+                    1: {
+                        "boxes": FakeTensor([[1, 1, 5, 5], [2, 2, 6, 6], [3, 3, 7, 7]]),
+                        "scores": FakeTensor([0.9, 0.8, 0.7]),
+                        "labels": FakeTensor([1]),
+                    }
+                }
+            )
+        with pytest.raises(ValueError, match="boxes must have shape"):
+            ev_box.update(
+                {1: {"boxes": FakeTensor([[1, 1, 5]]), "scores": FakeTensor([0.9]), "labels": FakeTensor([1])}}
+            )
+        ev_segm = CocoEvaluator(gt, ["segm"])
+        with pytest.raises(ValueError, match="masks length"):
+            ev_segm.update(
+                {
+                    1: {
+                        "masks": FakeTensor(np.zeros((1, 1, 16, 16), dtype=np.float32)),
+                        "scores": FakeTensor([0.9, 0.8, 0.7]),
+                        "labels": FakeTensor([1, 1, 1]),
+                    }
+                }
+            )
+
+    @pytest.mark.parametrize("rank0_materialized", [False, True])
+    def test_synchronize_mixed_ranks_chunks_and_dicts(self, monkeypatch, rank0_materialized):
+        torch = pytest.importorskip("torch")
+        dist = torch.distributed
+
+        chunk_r = (2, np.array([[2, 8, 10, 16, 16, 0.8, 2]], dtype=np.float64), None)
+        dict_r = {"image_id": 1, "category_id": 1, "bbox": [4.0, 4.0, 12.0, 12.0], "score": 0.9}
+
+        def all_gather_object(out, obj, group=None):
+            if rank0_materialized:
+                out[0] = obj
+                out[1] = [chunk_r]
+            else:
+                out[0] = obj
+                out[1] = [dict_r]
+
+        monkeypatch.setattr(dist, "is_available", lambda: True, raising=False)
+        monkeypatch.setattr(dist, "is_initialized", lambda: True)
+        monkeypatch.setattr(dist, "get_world_size", lambda group=None: 2)
+        monkeypatch.setattr(dist, "all_gather_object", all_gather_object)
+
+        ev = CocoEvaluator(_synthetic_gt(), ["bbox"])
+        ev.update(
+            {
+                (1 if rank0_materialized else 2): {
+                    "boxes": FakeTensor([[4.0, 4.0, 16.0, 16.0]] if rank0_materialized else [[8.0, 10.0, 24.0, 26.0]]),
+                    "scores": FakeTensor([0.9] if rank0_materialized else [0.8]),
+                    "labels": FakeTensor([1] if rank0_materialized else [2]),
+                }
+            }
+        )
+        if rank0_materialized:
+            _ = ev.results["bbox"]
+        ev.synchronize_between_processes()
+        assert sorted(r["image_id"] for r in ev.results["bbox"]) == [1, 2]

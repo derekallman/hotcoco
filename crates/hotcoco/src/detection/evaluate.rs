@@ -57,15 +57,25 @@ impl COCOeval {
         }
         let allowed_cats: rustc_hash::FxHashSet<u64> = cat_ids.iter().copied().collect();
         let lvis = self.eval_mode == EvalMode::Lvis;
+        let gts = self.gts();
         // At most every pair of both indexes, so the list never regrows.
         let mut pairs = Vec::with_capacity(gt_index.pair_count() + dt_index.pair_count());
         for img_id in img_ids {
             // LVIS keeps a category only the detections have where the image
-            // lists it as confirmed absent.
+            // lists it as confirmed absent. A GT category counts as present in
+            // `img_pl` only when at least one GT passes lvis-api's `0 < area < inf`
+            // admission rule.
             let neg = neg_cats.get(&img_id);
             let mut gt = gt_index
                 .cats_of(img_id)
-                .filter(|cat| allowed_cats.contains(cat))
+                .filter(|cat| {
+                    allowed_cats.contains(cat)
+                        && (!lvis
+                            || gt_index.for_img_cat(img_id, *cat).iter().any(|&id| {
+                                gts.get(id)
+                                    .is_some_and(|a| super::matching::lvis_area_admitted(a.area))
+                            }))
+                })
                 .peekable();
             let mut dt = dt_index
                 .cats_of(img_id)

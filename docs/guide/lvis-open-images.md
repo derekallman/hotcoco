@@ -78,6 +78,12 @@ So `iscrowd` does nothing under `LVISeval`, as lvis-api never reads it, and
 COCO-format ground truth with crowd regions under the LVIS protocol, decide
 what a crowd should mean there and set `ignore` yourself.
 
+`lvis-api`'s `LVISEval._prepare()` also loads annotations through
+`LVIS.get_ann_ids()`, whose default `area_rng = [0, inf]` uses strict
+inequalities (`0 < area < inf`). `LVISeval` matches this after applying the
+per-image 300-detection cap, dropping zero-area (and negative or non-finite)
+ground truths and detections before matching.
+
 ## Open Images evaluation
 
 [Open Images](https://storage.googleapis.com/openimages/web/index.html) uses a different evaluation protocol from COCO: a single AP@IoU=0.5, a category hierarchy for annotation expansion, and `is_group_of` annotations in place of `iscrowd`. hotcoco supports all three.

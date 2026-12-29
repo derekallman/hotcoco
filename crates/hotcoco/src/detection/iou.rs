@@ -122,10 +122,12 @@ impl COCOeval {
     /// exactly `dt_ids.len() × gt_ids.len()`, with row `i` / column `j`
     /// corresponding to the `i`-th detection id / `j`-th ground-truth id —
     /// including annotations whose geometry is missing, which occupy all-zero
-    /// rows/columns via [`scatter_full`]. `matching::gather_pair` indexes this
-    /// matrix by position in the same id slices, so a builder that dropped a
-    /// geometry-less annotation would silently shift every later annotation
-    /// onto its neighbor's IoU row.
+    /// rows/columns via [`scatter_full`]. In LVIS mode, both sides are first
+    /// filtered to `matching::lvis_area_admitted` (`0 < area < inf`), matching
+    /// `matching::gather_pair` and `iou_matrices`. `matching::gather_pair`
+    /// indexes this matrix by position in the same id slices, so a builder that
+    /// dropped a geometry-less annotation would silently shift every later
+    /// annotation onto its neighbor's IoU row.
     pub(super) fn compute_iou_static(
         gts: Gts<'_>,
         dets: Dets<'_>,
@@ -134,8 +136,29 @@ impl COCOeval {
         cat_id: u64,
         eval_mode: EvalMode,
     ) -> Option<IouMatrix> {
-        let gt_anns = Self::get_anns_static(gts.index(), params, img_id, cat_id);
-        let dt_anns = Self::get_anns_static(dets.index(), params, img_id, cat_id);
+        let gt_raw = Self::get_anns_static(gts.index(), params, img_id, cat_id);
+        let dt_raw = Self::get_anns_static(dets.index(), params, img_id, cat_id);
+        let (gt_anns, dt_anns): (Cow<'_, [u64]>, Cow<'_, [u64]>) = if eval_mode == EvalMode::Lvis {
+            let gt_filtered: Vec<u64> = gt_raw
+                .iter()
+                .copied()
+                .filter(|&id| {
+                    gts.get(id)
+                        .is_some_and(|a| super::matching::lvis_area_admitted(a.area))
+                })
+                .collect();
+            let dt_filtered: Vec<u64> = dt_raw
+                .iter()
+                .copied()
+                .filter(|&id| {
+                    dets.get(id)
+                        .is_some_and(|a| super::matching::lvis_area_admitted(a.area))
+                })
+                .collect();
+            (Cow::Owned(gt_filtered), Cow::Owned(dt_filtered))
+        } else {
+            (gt_raw, dt_raw)
+        };
         let (gt_anns, dt_anns) = (&*gt_anns, &*dt_anns);
 
         if gt_anns.is_empty() || dt_anns.is_empty() {

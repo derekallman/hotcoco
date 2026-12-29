@@ -908,13 +908,24 @@ impl COCOeval {
             vec![POOLED_CAT]
         };
         let cap = params.max_det();
+        let lvis = self.eval_mode == EvalMode::Lvis;
         let in_rank_order = |img_id: u64, cat_id: u64, matrix: &IouMatrix| {
             let dets = self.dets();
             let dt_ids = Self::get_anns_static(dets.index(), params, img_id, cat_id);
-            let scores: Vec<f64> = dt_ids
-                .iter()
-                .map(|&id| dets.get(id).map_or(0.0, |dt| dt.score))
-                .collect();
+            let scores: Vec<f64> = if lvis {
+                dt_ids
+                    .iter()
+                    .filter_map(|&id| {
+                        let dt = dets.get(id)?;
+                        matching::lvis_area_admitted(dt.area).then_some(dt.score)
+                    })
+                    .collect()
+            } else {
+                dt_ids
+                    .iter()
+                    .map(|&id| dets.get(id).map_or(0.0, |dt| dt.score))
+                    .collect()
+            };
             let mut order = score_order(&scores);
             order.truncate(cap);
             if order.is_empty() {
