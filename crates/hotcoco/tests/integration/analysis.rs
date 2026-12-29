@@ -886,14 +886,128 @@ fn test_compare_bootstrap_coverage() {
     }
 
     // With 95% nominal coverage and 50 trials, expect ~47.5 covers.
-    // Allow a wide margin (80-100%) since 50 trials has high variance
-    // and our dedup-bootstrap is slightly conservative (wider CIs).
+    // Allow a margin (80-100%) since 50 trials has noticeable binomial variance.
     let coverage = covers as f64 / n_trials as f64;
     assert!(
         coverage >= 0.80,
         "Bootstrap coverage {:.1}% ({covers}/{n_trials}) is too low — expected ≥80% for 95% CI",
         coverage * 100.0
     );
+}
+
+/// Under the null (Model A and Model B drawn i.i.d. from the same distribution,
+/// true AP delta = 0.0), a 95% bootstrap CI must exclude zero ~5% of the time.
+/// The old `HashSet`-deduplicated bootstrap shrunk SE by ~0.76x, producing ~15%
+/// false positives.
+#[test]
+fn test_compare_bootstrap_null_false_positive_rate() {
+    // Simple deterministic xorshift64 so the test needs no extra dependency.
+    struct Rng(u64);
+    impl Rng {
+        fn next_u64(&mut self) -> u64 {
+            let mut x = self.0;
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            self.0 = x;
+            x
+        }
+        fn f64(&mut self) -> f64 {
+            (self.next_u64() >> 11) as f64 / (1u64 << 53) as f64
+        }
+    }
+
+    const N_PAIRS: usize = 400;
+    const N_IMGS: usize = 40;
+    const GTS_PER_IMG: usize = 3;
+
+    let sample_model = |rng: &mut Rng| -> Dataset {
+        let mut anns = Vec::new();
+        let mut next_id = 1u64;
+        for i in 1..=N_IMGS {
+            for j in 0..GTS_PER_IMG {
+                let x = 20.0 + (j as f64) * 60.0;
+                // True-ish detection with probability 0.8, random IoU offset & score.
+                if rng.f64() < 0.8 {
+                    let shift = rng.f64() * 20.0;
+                    let score = 0.2 + rng.f64() * 0.8;
+                    anns.push(det_box(
+                        next_id,
+                        i as u64,
+                        1,
+                        [x + shift, 20.0, 40.0, 40.0],
+                        score,
+                    ));
+                    next_id += 1;
+                }
+                // Spurious false positive with probability 0.4.
+                if rng.f64() < 0.4 {
+                    let score = 0.1 + rng.f64() * 0.85;
+                    anns.push(det_box(next_id, i as u64, 1, [x, 120.0, 40.0, 40.0], score));
+                    next_id += 1;
+                }
+            }
+        }
+        Dataset {
+            annotations: anns,
+            ..Default::default()
+        }
+    };
+
+    let images: Vec<Image> = (1..=N_IMGS).map(|i| img(i as u64)).collect();
+    let mut gt_anns = Vec::new();
+    let mut next_gt = 1u64;
+    for i in 1..=N_IMGS {
+        for j in 0..GTS_PER_IMG {
+            let x = 20.0 + (j as f64) * 60.0;
+            gt_anns.push(gt_box(next_gt, i as u64, 1, [x, 20.0, 40.0, 40.0]));
+            next_gt += 1;
+        }
+    }
+    let gt_ds = Dataset {
+        images,
+        annotations: gt_anns,
+        categories: vec![cat(1, "thing")],
+        ..Default::default()
+    };
+    let gt = COCO::from_dataset(gt_ds);
+
+    let mut ap_false_positives = 0usize;
+    let mut ap50_false_positives = 0usize;
+    let mut rng = Rng(0xC0C0_B007_574A_F001);
+    for pair in 0..N_PAIRS {
+        let dt_a = COCO::from_dataset(sample_model(&mut rng));
+        let dt_b = COCO::from_dataset(sample_model(&mut rng));
+        let mut ev_a = COCOeval::new(gt.clone(), dt_a, IouType::Bbox);
+        let mut ev_b = COCOeval::new(gt.clone(), dt_b, IouType::Bbox);
+        ev_a.evaluate().expect("evaluate A");
+        ev_b.evaluate().expect("evaluate B");
+
+        let opts = CompareOpts {
+            n_bootstrap: 200,
+            seed: 1000 + pair as u64,
+            confidence: 0.95,
+        };
+        let res = compare(&ev_a, &ev_b, &opts).unwrap();
+        let ci = res.ci.expect("bootstrap CI");
+        let ap_ci = &ci["AP"];
+        if ap_ci.lower > 0.0 || ap_ci.upper < 0.0 {
+            ap_false_positives += 1;
+        }
+        let ap50_ci = &ci["AP50"];
+        if ap50_ci.lower > 0.0 || ap50_ci.upper < 0.0 {
+            ap50_false_positives += 1;
+        }
+    }
+
+    for (metric, false_positives) in [("AP", ap_false_positives), ("AP50", ap50_false_positives)] {
+        let false_positive_rate = false_positives as f64 / N_PAIRS as f64;
+        assert!(
+            (0.01..=0.10).contains(&false_positive_rate),
+            "null 95% {metric} CI excluded zero in {:.1}% ({false_positives}/{N_PAIRS}) of equal-model pairs — expected ~5% (in [1%, 10%])",
+            false_positive_rate * 100.0
+        );
+    }
 }
 
 /// The per-threshold analyses read the same evaluate-time rows `accumulate()`

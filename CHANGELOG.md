@@ -7,6 +7,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- **Rust: `metrics::bootstrap::bootstrap_ci_weighted`** runs standard Efron bootstrap
+  resampling with replacement, passing `(unit, weight)` multiplicities to the statistic
+  closure. Prefer it over `bootstrap_ci` for new code.
+
+### Changed
+
+- **`coco compare` exits `2` on usage, file, input, or evaluation errors**, reserving
+  exit code `1` for future CI gating.
+
+### Fixed
+
+- **`compare()` bootstrap confidence intervals preserve draw multiplicities.** Replacing
+  the deduplicated `HashSet` subsample with weighted Efron resampling fixes interval
+  under-coverage where nominal 95% CIs previously excluded zero ~15–18% of the time on
+  equal models.
+- **`coco compare --confidence` heads the interval column with the level it computed.**
+  `--confidence 0.975` printed `97% CI`; it now prints `97.5% CI`.
+
 ## [1.8.0] - 2026-12-27
 
 ### Added

@@ -1,18 +1,20 @@
 //! Bootstrap confidence intervals over any resampled statistic.
 //!
 //! "Model B scores 1.2 AP higher" is not a result until you know whether it
-//! survives resampling the evaluation set. [`bootstrap_ci`] answers that for any
-//! statistic you can recompute on a subset of units — images for detection,
-//! sequences for tracking — by taking the statistic itself as a closure.
+//! survives resampling the evaluation set. [`bootstrap_ci_weighted`] implements
+//! the standard Efron bootstrap — resampling `n_units` units with replacement
+//! and passing each drawn unit's multiplicity `(unit, weight)` to the statistic,
+//! so `sum(weight) == units.len()`.
 //!
 //! ```
-//! use hotcoco::metrics::bootstrap::bootstrap_ci;
+//! use hotcoco::metrics::bootstrap::bootstrap_ci_weighted;
 //!
 //! let units: Vec<u32> = (0..100).collect();
-//! // A toy statistic: the fraction of sampled units below 50.
-//! let cis = bootstrap_ci(&units, 200, 0xC0C0, 0.95, |sample| {
-//!     let hits = sample.iter().filter(|&&u| u < 50).count();
-//!     vec![hits as f64 / sample.len() as f64]
+//! // A toy statistic: the weighted fraction of sampled units below 50.
+//! let cis = bootstrap_ci_weighted(&units, 200, 0xC0C0, 0.95, |sample| {
+//!     let total: u32 = sample.iter().map(|&(_, w)| w).sum();
+//!     let hits: u32 = sample.iter().filter(|&&(u, _)| u < 50).map(|&(_, w)| w).sum();
+//!     vec![hits as f64 / total as f64]
 //! });
 //!
 //! assert_eq!(cis.len(), 1);
@@ -21,28 +23,21 @@
 //!
 //! Nothing here knows what a detection is. Detection's adapter is
 //! [`compare`](crate::detection::compare), whose closure re-accumulates two
-//! evaluators on the sampled images and returns their metric deltas.
+//! evaluators on the weighted images and returns their metric deltas.
 //!
-//! # Sampling convention
+//! # Sampling conventions
 //!
-//! Each sample draws `n_units` indices **with replacement**, then deduplicates
-//! them into a set — so a sample holds roughly 63.2% of the units, not all of them.
-//! That is deliberate and standard for detection: the accumulators treat a unit as
-//! present or absent rather than weighted, so a repeated draw can't count twice.
+//! - [`bootstrap_ci_weighted`] (recommended): standard Efron bootstrap with
+//!   replacement, preserving draw multiplicities. Every sample has effective
+//!   size `n_units`.
+//! - [`bootstrap_ci`] (legacy): draws `n_units` indices with replacement and
+//!   deduplicates them into a `HashSet`, leaving an m-of-n subsample of roughly
+//!   63.2% of the units. Finite-population shrinkage reduces its standard error
+//!   by roughly `sqrt((1 - 0.632) / 0.632) ≈ 0.763×`, causing nominal 95% CIs
+//!   to under-cover. Prefer [`bootstrap_ci_weighted`] for new code.
+//!
 //! Sampling is seeded per-sample (`seed + i`), which makes results reproducible and
 //! order-independent under parallel execution.
-//!
-//! **This is therefore an m-of-n subsample, not the textbook bootstrap**, and the
-//! intervals are not directly comparable to `scipy.stats.bootstrap` — which
-//! resamples to full size with multiplicity. Two consequences worth stating:
-//!
-//! - Interval width is not the classical bootstrap's. Treat these as a spread
-//!   estimate over which *images* were included, which is the question detection
-//!   evaluation actually asks.
-//! - "The CI contains the point estimate" is **not** guaranteed, and is not
-//!   asserted as an invariant anywhere. Each sample sees ~63% of the data while the
-//!   point estimate uses 100%, so a skewed statistic can legitimately fall outside.
-//!   `lower <= upper` and `std_err >= 0` are the properties that do always hold.
 //!
 //! # Seed portability
 //!
@@ -81,22 +76,86 @@ pub struct BootstrapCI {
     pub std_err: f64,
 }
 
-/// Percentile confidence intervals for a vector-valued statistic.
+/// Standard Efron bootstrap percentile confidence intervals for a vector-valued
+/// statistic, preserving draw multiplicities.
+///
+/// Draws `n_samples` bootstrap samples of `units.len()` items **with
+/// replacement**, passing the non-zero `(unit, weight)` pairs to `statistic`
+/// (with `sum(weight) == units.len()`). Every call must return a vector of the
+/// same length — one entry per quantity being measured — and the result holds
+/// one [`BootstrapCI`] per entry, in the same order.
+///
+/// Bounds are the `α/2` and `1 - α/2` quantiles computed identically to
+/// `numpy.quantile(..., method="linear")`. `statistic` is called from multiple
+/// threads, hence the `Sync` bound. Returns an empty vector when `n_samples` is
+/// 0 or `units` is empty.
+///
+/// # Panics
+///
+/// If `confidence` is not strictly inside `(0, 1)`. Pass a fraction such as
+/// `0.95`, not a percentage.
+pub fn bootstrap_ci_weighted<T, F>(
+    units: &[T],
+    n_samples: usize,
+    seed: u64,
+    confidence: f64,
+    statistic: F,
+) -> Vec<BootstrapCI>
+where
+    T: Copy + Sync,
+    F: Fn(&[(T, u32)]) -> Vec<f64> + Sync,
+{
+    assert!(
+        confidence > 0.0 && confidence < 1.0,
+        "bootstrap_ci_weighted: confidence must be in (0, 1), got {confidence} — \
+         pass a fraction such as 0.95, not a percentage"
+    );
+
+    let n_units = units.len();
+    if n_samples == 0 || n_units == 0 {
+        return Vec::new();
+    }
+
+    let all_samples: Vec<Vec<f64>> = (0..n_samples)
+        .into_par_iter()
+        .fork_safe()
+        .map(|i| {
+            // Seeded per sample, so the draw does not depend on thread scheduling.
+            let mut rng = SmallRng::seed_from_u64(seed.wrapping_add(i as u64));
+            let mut counts = vec![0u32; n_units];
+            for _ in 0..n_units {
+                counts[rng.random_range(0..n_units)] += 1;
+            }
+            let sample: Vec<(T, u32)> = units
+                .iter()
+                .zip(counts)
+                .filter_map(|(&u, w)| (w > 0).then_some((u, w)))
+                .collect();
+            statistic(&sample)
+        })
+        .collect();
+
+    summarize_samples(&all_samples, confidence)
+}
+
+/// Percentile confidence intervals for a vector-valued statistic (deduplicated
+/// m-of-n subsample).
+///
+/// **Prefer [`bootstrap_ci_weighted`] for new code.** This function draws
+/// `n_units` indices with replacement and deduplicates them into a `HashSet`,
+/// leaving roughly 63.2% of the units without replacement; finite-population
+/// shrinkage reduces its standard error by ~`0.763×` and causes nominal 95%
+/// intervals to under-cover.
 ///
 /// Draws `n_samples` bootstrap samples from `units` and calls `statistic` on each.
 /// Every call must return a vector of the same length — one entry per quantity
 /// being measured — and the result holds one [`BootstrapCI`] per entry, in the
 /// same order.
 ///
-/// `statistic` receives the sampled units themselves, deduplicated. Generic over
-/// the unit type rather than handing back indices, which would make every caller
-/// build a second set to map indices onto its own units.
-///
 /// Bounds are the `α/2` and `1 - α/2` quantiles of the samples, computed as
 /// `numpy.quantile` computes them by default (`method="linear"`), so they match
 /// it bit for bit on the same samples and sit symmetrically in the
-/// distribution. No BCa correction — the intervals are readable as "the middle
-/// 95% of what resampling produced", not as a bias-corrected estimator.
+/// distribution.
 ///
 /// `statistic` is called from multiple threads, hence the `Sync` bound. Returns an
 /// empty vector when `n_samples` is 0 or `units` is empty.
@@ -141,9 +200,14 @@ where
         })
         .collect();
 
+    summarize_samples(&all_samples, confidence)
+}
+
+/// Turn per-sample statistic vectors into one [`BootstrapCI`] per metric slot.
+fn summarize_samples(all_samples: &[Vec<f64>], confidence: f64) -> Vec<BootstrapCI> {
     let num_stats = all_samples.first().map_or(0, Vec::len);
     let alpha = 1.0 - confidence;
-    let nb = n_samples;
+    let nb = all_samples.len();
 
     (0..num_stats)
         .map(|m| {
@@ -374,5 +438,85 @@ mod tests {
     fn percentile_of_one_sample() {
         assert_eq!(quantile_linear(&[3.0], 0.025), 3.0);
         assert_eq!(quantile_linear(&[3.0], 0.975), 3.0);
+    }
+
+    /// Weighted Efron draws always sum to `n_units` and preserve multiplicities > 1.
+    #[test]
+    fn weighted_draws_sum_to_n_with_multiplicities() {
+        let u = units(100);
+        let cis = bootstrap_ci_weighted(&u, 50, 42, 0.95, |sample| {
+            let total: u32 = sample.iter().map(|&(_, w)| w).sum();
+            assert_eq!(total, u.len() as u32);
+            let max_w = sample.iter().map(|&(_, w)| w).max().unwrap_or(0);
+            assert!(max_w >= 2, "expected repeated draws, got max_w={max_w}");
+            vec![sample.len() as f64 / u.len() as f64]
+        });
+        assert_eq!(cis.len(), 1);
+        assert!(
+            cis[0].lower > 0.50 && cis[0].upper < 0.76,
+            "expected ~0.632 distinct fraction, got [{}, {}]",
+            cis[0].lower,
+            cis[0].upper
+        );
+    }
+
+    /// For a known population of size N with variance σ², the weighted Efron
+    /// bootstrap SE of the sample mean must match σ / √N (no ~0.76× shrinkage).
+    #[test]
+    fn weighted_se_matches_analytical_standard_error() {
+        let values: Vec<f64> = (0..200).map(|i| i as f64).collect();
+        let n = values.len() as f64;
+        let mean = values.iter().sum::<f64>() / n;
+        let var = values.iter().map(|v| (v - mean).powi(2)).sum::<f64>() / n;
+        let analytical_se = (var / n).sqrt();
+
+        let weighted = bootstrap_ci_weighted(&units(values.len()), 2000, 42, 0.95, |sample| {
+            let sum: f64 = sample.iter().map(|&(i, w)| values[i] * w as f64).sum();
+            vec![sum / n]
+        });
+        let ratio = weighted[0].std_err / analytical_se;
+        assert!(
+            (0.90..=1.10).contains(&ratio),
+            "weighted SE ratio {ratio:.3} ({:.4} vs analytical {:.4}) outside [0.90, 1.10]",
+            weighted[0].std_err,
+            analytical_se
+        );
+        assert!(weighted[0].lower <= mean && mean <= weighted[0].upper);
+    }
+
+    #[test]
+    fn weighted_reproducibility_and_seed_divergence() {
+        let stat = |sample: &[(usize, u32)]| {
+            let weighted_sum: f64 = sample.iter().map(|&(i, w)| i as f64 * w as f64).sum();
+            vec![weighted_sum, -weighted_sum]
+        };
+        let a = bootstrap_ci_weighted(&units(100), 50, 7, 0.9, stat);
+        let b = bootstrap_ci_weighted(&units(100), 50, 7, 0.9, stat);
+        let c = bootstrap_ci_weighted(&units(100), 50, 8, 0.9, stat);
+        assert_eq!(a.len(), 2);
+        assert_eq!(a[0].lower, b[0].lower);
+        assert_eq!(a[0].upper, b[0].upper);
+        assert_eq!(a[0].std_err, b[0].std_err);
+        assert_ne!(a[0].std_err, c[0].std_err);
+    }
+
+    #[test]
+    fn weighted_degenerate_and_nan_inputs() {
+        assert!(bootstrap_ci_weighted(&units(0), 10, 1, 0.95, |_| vec![1.0]).is_empty());
+        assert!(bootstrap_ci_weighted(&units(10), 0, 1, 0.95, |_| vec![1.0]).is_empty());
+        let cis = bootstrap_ci_weighted(&units(50), 40, 9, 0.95, |sample| {
+            vec![if sample.len() % 3 == 0 {
+                f64::NAN
+            } else {
+                sample.len() as f64
+            }]
+        });
+        assert!(cis[0].lower.is_finite());
+    }
+
+    #[test]
+    #[should_panic(expected = "confidence must be in (0, 1)")]
+    fn weighted_percentage_confidence_panics() {
+        bootstrap_ci_weighted(&units(10), 10, 1, 95.0, |_| vec![1.0]);
     }
 }

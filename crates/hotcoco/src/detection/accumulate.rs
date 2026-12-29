@@ -13,6 +13,17 @@ use super::matching::{Block, CellRef, arena_index};
 use crate::params::Params;
 use crate::primitives::greedy::descending_score_key;
 
+/// Which images an accumulation includes, and with what multiplicity.
+pub(super) enum ImageScope<'a> {
+    /// Every evaluated image once.
+    All,
+    /// Only the images in the set, each once.
+    Subset(&'a HashSet<u64>),
+    /// Weighted images (Efron bootstrap draws with replacement); an image's
+    /// multiplicity is summed if it appears more than once.
+    Weighted(&'a [(u64, u32)]),
+}
+
 /// The key two area ranges are compared on: bit equality of both bounds.
 /// `[0, 1e5**2]` and `[0, 1e10]` are the same range only if they are the same
 /// `f64`s — no tolerance, because `params.area_ranges` is copied, not computed.
@@ -38,7 +49,7 @@ pub(super) struct EvalGrouping<'a> {
     /// Every in-scope pair as `(pair index, image slot)`, grouped by K slot
     /// and in pair order within each: slot `k_idx` holds
     /// `pairs[k_starts[k_idx]..k_starts[k_idx + 1]]`. The image slot is
-    /// what [`image_mask`](Self::image_mask) indexes.
+    /// what [`image_weights`](Self::image_weights) indexes.
     pairs: Vec<(u32, u32)>,
     k_starts: Vec<usize>,
     /// For each slot of `params.area_ranges`, the evaluate-time area index
@@ -198,39 +209,48 @@ impl<'a> EvalGrouping<'a> {
         self.ev
     }
 
-    /// A dense "is this image in scope" bitmap, indexed by the slot each pair carries.
+    /// Dense per-slot image multiplicities for `scope`.
     ///
     /// Built once per accumulation instead of probing a `HashSet<u64>` once per
-    /// cell per work item. The membership test runs `K × A × M × cells` times —
-    /// on COCO val that is ~1.2M hash lookups per `accumulate`, and `compare()`
-    /// pays it again for every one of its bootstrap resamples.
-    ///
-    /// `None` means the whole dataset, which is an all-true mask rather than a
-    /// branch at every cell.
-    pub(super) fn image_mask(&self, img_filter: Option<&HashSet<u64>>) -> Vec<bool> {
+    /// cell per work item. `All` gives weight `1` to every slot, `Subset` gives
+    /// `1` or `0`, and `Weighted` accumulates each `(image_id, w)` draw so a
+    /// weighted bootstrap resample is bit-identical to repeating each drawn
+    /// image `w` times in the dataset.
+    pub(super) fn image_weights(&self, scope: ImageScope<'_>) -> Vec<u32> {
         let n = self.img_slots.len();
-        let Some(filter) = img_filter else {
-            return vec![true; n];
-        };
-        let mut mask = vec![false; n];
-        for (img_id, &slot) in &self.img_slots {
-            if filter.contains(img_id) {
-                mask[slot as usize] = true;
+        match scope {
+            ImageScope::All => vec![1u32; n],
+            ImageScope::Subset(filter) => {
+                let mut weights = vec![0u32; n];
+                for (img_id, &slot) in &self.img_slots {
+                    if filter.contains(img_id) {
+                        weights[slot as usize] = 1;
+                    }
+                }
+                weights
+            }
+            ImageScope::Weighted(draws) => {
+                let mut weights = vec![0u32; n];
+                for &(img_id, w) in draws {
+                    if let Some(&slot) = self.img_slots.get(&img_id) {
+                        weights[slot as usize] += w;
+                    }
+                }
+                weights
             }
         }
-        mask
     }
 
-    /// The pairs of K slot `k_idx` whose image slot `in_scope` admits, in
-    /// pair order, into `out`.
-    fn pairs_into(&self, k_idx: usize, in_scope: impl Fn(u32) -> bool, out: &mut Vec<u32>) {
+    /// The pairs of K slot `k_idx` repeated according to their image slot's
+    /// weight in `weights`, in pair order, into `out`.
+    fn pairs_into(&self, k_idx: usize, weights: &[u32], out: &mut Vec<u32>) {
         out.clear();
-        out.extend(
-            self.pairs[self.k_starts[k_idx]..self.k_starts[k_idx + 1]]
-                .iter()
-                .filter(|&&(_, slot)| in_scope(slot))
-                .map(|&(pair, _)| pair),
-        );
+        for &(pair, slot) in &self.pairs[self.k_starts[k_idx]..self.k_starts[k_idx + 1]] {
+            let w = weights[slot as usize];
+            if w > 0 {
+                out.extend(std::iter::repeat_n(pair, w as usize));
+            }
+        }
     }
 }
 
@@ -243,18 +263,18 @@ fn clear_with_capacity<T>(v: &mut Vec<T>, n: usize) {
 
 /// Accumulate per-image eval results into precision/recall arrays.
 ///
-/// When `img_filter` is `Some`, only eval_imgs whose `image_id` is in the set
-/// are included. Pass `None` to include all images (standard behavior).
+/// `scope` selects which images enter the accumulation and with what
+/// multiplicity (see [`ImageScope`]).
 ///
 /// `eval_mode` decides only whether [`AccumulatedEval::ap_all_points`] is filled.
 /// Open Images is the one mode that reads it, and computing it costs about as much
 /// again as the gridded curve beside it — measured at +32% on `accumulate` for COCO
 /// val2017 bbox — so every other mode gets the `-1.0` "not computed" sentinel
-/// rather than paying for a value it discards. `compare::bootstrap_ci` calls this
-/// once per resample, which multiplies the saving.
+/// rather than paying for a value it discards. `compare::bootstrap_compare` calls
+/// this once per resample, which multiplies the saving.
 pub(super) fn accumulate_impl(
     grouping: &EvalGrouping<'_>,
-    img_filter: Option<&HashSet<u64>>,
+    scope: ImageScope<'_>,
 ) -> AccumulatedEval {
     let params = &grouping.eval().params;
     let cells = &grouping.eval().cells;
@@ -271,9 +291,8 @@ pub(super) fn accumulate_impl(
     let a = params.area_ranges.len();
     let m = params.max_dets.len();
 
-    // One dense in-scope bitmap for the whole accumulation, replacing a
-    // `HashSet<u64>` probe per cell per work item.
-    let img_mask = grouping.image_mask(img_filter);
+    // Dense per-slot image multiplicities for the whole accumulation.
+    let img_weights = grouping.image_weights(scope);
 
     // Work items are K slots, each with its area slots inside, in parallel,
     // and the M axis inside those. What an area range cannot change is done
@@ -554,8 +573,11 @@ pub(super) fn accumulate_impl(
         out: &mut Ranked,
     ) {
         let n: usize = pairs.clone().map(|p| cells.scores(p).len().min(cap)).sum();
-        // The gather is a subset of the scores arena, so its positions, and
-        // each cell's ranks below them, fit `u32`.
+        // Positions, and each cell's ranks below them, are `u32`. Without
+        // weights the gather is a subset of the scores arena, which fits. An
+        // `ImageScope::Weighted` draw repeats pairs, so it can outgrow the
+        // arena; only a bucket on the order of 2^32 detections can pass
+        // `u32`, and `arena_index` then panics rather than wrap.
         let n_u32 = arena_index(n);
         clear_with_capacity(&mut out.scores, n);
         clear_with_capacity(&mut out.rank_in_cell, n);
@@ -684,7 +706,7 @@ pub(super) fn accumulate_impl(
     type Scratch = (Vec<u32>, Ranked, Vec<usize>, Vec<Swept>, Fused);
     let pool: Mutex<Vec<Scratch>> = Mutex::new(Vec::new());
     let work = |(pairs, shared, num_gts, swepts, fused): &mut Scratch, k_idx: usize| {
-        grouping.pairs_into(k_idx, |slot| img_mask[slot as usize], pairs);
+        grouping.pairs_into(k_idx, &img_weights, pairs);
         // Independent of `max_det` — the cap truncates detections, never
         // ground truth — so it is summed once for the whole M axis.
         num_gts.clear();
@@ -1083,7 +1105,10 @@ impl COCOeval {
             let changed = !(now.is_empty() || same);
             changed.then_some(now)
         });
-        let eval = accumulate_impl(&EvalGrouping::build(self), narrowed.as_ref());
+        let scope = narrowed
+            .as_ref()
+            .map_or(ImageScope::All, ImageScope::Subset);
+        let eval = accumulate_impl(&EvalGrouping::build(self), scope);
         self.eval = Some(eval);
         self.advance_to(super::Stage::Accumulated);
     }
@@ -1342,7 +1367,8 @@ mod tests {
     /// `pairs_into` and `area_cells`, with the image slot each carries.
     fn bucket(g: &EvalGrouping<'_>, k_idx: usize, a_idx: usize) -> Vec<(CellRef, u32)> {
         let mut pairs = Vec::new();
-        g.pairs_into(k_idx, |_| true, &mut pairs);
+        let all = g.image_weights(ImageScope::All);
+        g.pairs_into(k_idx, &all, &mut pairs);
         let slots = g.pairs[g.k_starts[k_idx]..g.k_starts[k_idx + 1]]
             .iter()
             .map(|&(_, slot)| slot);
@@ -1391,7 +1417,8 @@ mod tests {
     }
 
     /// Every cell of one image carries one slot, distinct images carry distinct
-    /// slots, and `image_mask` selects exactly the cells of the requested images.
+    /// slots, and `image_weights` gives a subset's images weight 1 and every
+    /// other image weight 0.
     fn assert_slots_consistent(g: &EvalGrouping<'_>, label: &str) {
         let mut slot_of: HashMap<u64, u32> = HashMap::new();
         let mut img_of: HashMap<u32, u64> = HashMap::new();
@@ -1410,13 +1437,13 @@ mod tests {
             );
         }
         let keep: HashSet<u64> = [2u64, 5].into_iter().collect();
-        let mask = g.image_mask(Some(&keep));
+        let weights = g.image_weights(ImageScope::Subset(&keep));
         for &(cell, slot) in all.iter().flatten() {
             let image_id = g.eval().cells.ids(cell.pair()).0;
             assert_eq!(
-                mask[slot as usize],
-                keep.contains(&image_id),
-                "{label}: image_mask disagrees with the filter for image {image_id}"
+                weights[slot as usize],
+                u32::from(keep.contains(&image_id)),
+                "{label}: image_weights disagrees with the filter for image {image_id}"
             );
         }
     }
@@ -1475,5 +1502,128 @@ mod tests {
             bucket(&g, 0, 0).len() >= 6,
             "every image lands in the 'all' bucket"
         );
+    }
+
+    /// Weighted accumulation (`ImageScope::Weighted`) must be bit-identical to
+    /// accumulating a dataset where each drawn image appears `w` times as
+    /// separate image records — covering all three accumulate paths: COCO bbox
+    /// fused lanes (`t * active <= 64`), COCO bbox swept (`!want_all_points`,
+    /// `t * active > 64`), and Open Images swept (`want_all_points`).
+    #[test]
+    fn weighted_accumulation_matches_explicitly_duplicated_images() {
+        let base_eval = make_eval(true);
+        let base_gt = base_eval.coco_gt().dataset.clone();
+        let base_dt = base_eval.coco_dt().dataset.clone();
+
+        // Build an explicit dataset containing two adjacent copies of image 1
+        // and one copy of image 2 (plus image 3 absent).
+        let copy_spec: &[(u64, u32)] = &[(1, 2), (2, 1)];
+        let mut images = Vec::new();
+        let mut gt_anns = Vec::new();
+        let mut dt_anns = Vec::new();
+        let mut next_img = 100u64;
+        let mut next_gt = 1000u64;
+        let mut next_dt = 2000u64;
+        for &(src_img, mult) in copy_spec {
+            let template = base_gt
+                .images
+                .iter()
+                .find(|im| im.id == src_img)
+                .expect("template image exists");
+            for _ in 0..mult {
+                let mut im = template.clone();
+                im.id = next_img;
+                im.file_name = format!("{next_img}.jpg");
+                images.push(im);
+                for a in base_gt.annotations.iter().filter(|a| a.image_id == src_img) {
+                    let mut c = a.clone();
+                    c.id = next_gt;
+                    c.image_id = next_img;
+                    gt_anns.push(c);
+                    next_gt += 1;
+                }
+                for a in base_dt.annotations.iter().filter(|a| a.image_id == src_img) {
+                    let mut c = a.clone();
+                    c.id = next_dt;
+                    c.image_id = next_img;
+                    dt_anns.push(c);
+                    next_dt += 1;
+                }
+                next_img += 1;
+            }
+        }
+        let dup_gt = COCO::from_dataset(Dataset {
+            images: images.clone(),
+            annotations: gt_anns,
+            categories: base_gt.categories.clone(),
+            ..Default::default()
+        });
+        let dup_dt = COCO::from_dataset(Dataset {
+            images,
+            annotations: dt_anns,
+            categories: base_gt.categories.clone(),
+            ..Default::default()
+        });
+
+        let base_gt_coco = COCO::from_dataset(base_gt);
+        let base_dt_coco = COCO::from_dataset(base_dt);
+        // 17 IoU thresholds × 4 area ranges = 68 > 64, forcing the non-fused
+        // swept path when `want_all_points` is false.
+        let swept_thrs: Vec<f64> = (0..17).map(|i| 0.5 + 0.025 * i as f64).collect();
+        for case in ["coco_fused", "coco_swept", "open_images"] {
+            let make_pair = |gt: COCO, dt: COCO| {
+                let mut ev = match case {
+                    "open_images" => COCOeval::new_oid(gt, dt, None),
+                    _ => COCOeval::new(gt, dt, IouType::Bbox),
+                };
+                if case == "coco_swept" {
+                    ev.params.iou_thrs = swept_thrs.clone();
+                }
+                ev
+            };
+            let mut ev_base = make_pair(base_gt_coco.clone(), base_dt_coco.clone());
+            ev_base.evaluate().expect("evaluate base");
+            let got = accumulate_impl(
+                &EvalGrouping::build(&ev_base),
+                ImageScope::Weighted(copy_spec),
+            );
+
+            let mut ev_dup = make_pair(dup_gt.clone(), dup_dt.clone());
+            ev_dup.evaluate().expect("evaluate dup");
+            let want = accumulate_impl(&EvalGrouping::build(&ev_dup), ImageScope::All);
+
+            assert_eq!(
+                got.precision
+                    .iter()
+                    .map(|v| v.to_bits())
+                    .collect::<Vec<_>>(),
+                want.precision
+                    .iter()
+                    .map(|v| v.to_bits())
+                    .collect::<Vec<_>>(),
+                "{case}: precision bits differ"
+            );
+            assert_eq!(
+                got.recall.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                want.recall.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                "{case}: recall bits differ"
+            );
+            assert_eq!(
+                got.scores.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                want.scores.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                "{case}: scores bits differ"
+            );
+            assert_eq!(
+                got.ap_all_points
+                    .iter()
+                    .map(|v| v.to_bits())
+                    .collect::<Vec<_>>(),
+                want.ap_all_points
+                    .iter()
+                    .map(|v| v.to_bits())
+                    .collect::<Vec<_>>(),
+                "{case}: ap_all_points bits differ"
+            );
+        }
     }
 }

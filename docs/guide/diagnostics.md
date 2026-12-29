@@ -244,7 +244,7 @@ result = hotcoco.compare(ev_a, ev_b)
 
 ### Bootstrap confidence intervals
 
-Add `n_bootstrap` to get confidence intervals on the metric deltas. This resamples images with replacement and re-accumulates metrics for each sample — parallelized with rayon. The bounds are the resampled deltas' percentiles, computed as `numpy.quantile`'s default linear interpolation.
+Add `n_bootstrap` to get confidence intervals on the metric deltas. This performs a standard paired Efron bootstrap — resampling images with replacement while preserving draw multiplicities — and re-accumulates metrics for each sample, parallelized with rayon. The bounds are the resampled deltas' percentiles, computed as `numpy.quantile`'s default linear interpolation.
 
 ```python
 result = hotcoco.compare(ev_a, ev_b, n_bootstrap=1000, confidence=0.95)
@@ -255,7 +255,7 @@ print(f"95% CI:   [{ci['lower']:+.3f}, {ci['upper']:+.3f}]")
 print(f"P(B > A): {ci['prob_positive']:.1%}")
 ```
 
-A CI that excludes zero indicates a statistically significant difference.
+A CI that excludes zero indicates a statistically significant difference. A very small evaluation set, such as a handful of images, gives wide intervals and weak statistical power.
 
 ### Per-category breakdown
 

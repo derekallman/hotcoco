@@ -130,7 +130,7 @@ def _maybe_spinner(message: str, quiet: bool):
     return contextlib.nullcontext() if quiet else Spinner(message)
 
 
-def _extension_import_failed(e: ImportError) -> NoReturn:
+def _extension_import_failed(e: ImportError, *, exit_code: int = 1) -> NoReturn:
     """Report a failed ``from hotcoco import ...`` and exit.
 
     This CLI ships inside the hotcoco package, so the import cannot fail
@@ -143,10 +143,10 @@ def _extension_import_failed(e: ImportError) -> NoReturn:
         " Python/platform; reinstall hotcoco",
         file=sys.stderr,
     )
-    sys.exit(1)
+    sys.exit(exit_code)
 
 
-def _load_coco(path, *, quiet: bool = False, reraise: bool = False):
+def _load_coco(path, *, quiet: bool = False, reraise: bool = False, exit_code: int = 1):
     """Load a COCO annotation file, printing errors and exiting on failure.
 
     ``quiet`` drops the spinner and the status line. ``reraise`` propagates the
@@ -157,7 +157,7 @@ def _load_coco(path, *, quiet: bool = False, reraise: bool = False):
     except ImportError as e:
         if reraise:
             raise
-        _extension_import_failed(e)
+        _extension_import_failed(e, exit_code=exit_code)
     try:
         with _maybe_spinner(f"Loading {dim(os.path.basename(path))}...", quiet), Timer() as t:
             coco = COCO(path)
@@ -173,10 +173,10 @@ def _load_coco(path, *, quiet: bool = False, reraise: bool = False):
         if reraise:
             raise
         error(f"loading {path}: {e}")
-        sys.exit(1)
+        sys.exit(exit_code)
 
 
-def _load_res(coco, path, *, quiet: bool = False, reraise: bool = False):
+def _load_res(coco, path, *, quiet: bool = False, reraise: bool = False, exit_code: int = 1):
     """Load detection results, printing errors and exiting on failure.
 
     ``quiet`` and ``reraise`` mean what they do in :func:`_load_coco`.
@@ -192,7 +192,7 @@ def _load_res(coco, path, *, quiet: bool = False, reraise: bool = False):
         if reraise:
             raise
         error(f"loading detections: {e}")
-        sys.exit(1)
+        sys.exit(exit_code)
 
 
 def _counts(coco) -> dict:
@@ -874,11 +874,11 @@ def cmd_compare(args):
     except ImportError as e:
         if args.json:
             raise
-        _extension_import_failed(e)
+        _extension_import_failed(e, exit_code=2)
 
-    gt = _load_coco(args.gt, quiet=args.json, reraise=args.json)
-    dt_a = _load_res(gt, args.dt_a, quiet=args.json, reraise=args.json)
-    dt_b = _load_res(gt, args.dt_b, quiet=args.json, reraise=args.json)
+    gt = _load_coco(args.gt, quiet=args.json, reraise=args.json, exit_code=2)
+    dt_a = _load_res(gt, args.dt_a, quiet=args.json, reraise=args.json, exit_code=2)
+    dt_b = _load_res(gt, args.dt_b, quiet=args.json, reraise=args.json, exit_code=2)
 
     with _maybe_spinner(f"Evaluating {args.iou_type}...", args.json), Timer() as t:
         ev_a = COCOeval(gt, dt_a, args.iou_type, lvis_style=args.lvis)
@@ -907,7 +907,7 @@ def cmd_compare(args):
     section("Model Comparison", f"{n_images:,} images, {iou_type}")
 
     has_ci = result["ci"] is not None
-    ci_pct = f"{int(args.confidence * 100)}% CI"
+    ci_pct = f"{args.confidence * 100:g}% CI"
     cols = [("Metric", "<"), (name_a, ">"), (name_b, ">"), ("Delta", ">")]
     if has_ci:
         cols.append((ci_pct, ">"))
@@ -1467,12 +1467,14 @@ def main():
     except SystemExit:
         raise
     except Exception as e:
+        # Reserve exit code 1 on `compare` for future CI gating.
+        err_code = 2 if args.command == "compare" else 1
         if getattr(args, "json", False):
             print(json_mod.dumps({"error": str(e)}))
-            sys.exit(1)
+            sys.exit(err_code)
         else:
             error(str(e))
-            sys.exit(1)
+            sys.exit(err_code)
 
 
 if __name__ == "__main__":

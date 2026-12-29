@@ -3,11 +3,11 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use serde::Serialize;
 
 use crate::error::Error;
-use crate::metrics::bootstrap::bootstrap_ci;
+use crate::metrics::bootstrap::bootstrap_ci_weighted;
 use crate::metrics::or_missing;
 
 use super::COCOeval;
-use super::accumulate::EvalGrouping;
+use super::accumulate::{EvalGrouping, ImageScope};
 use super::catalog::{MetricDef, build_metric_defs};
 use super::summarize::{accumulate_and_summarize, metric_delta, per_cat_ap_static, stats_to_map};
 
@@ -224,8 +224,10 @@ pub fn compare(
     let grouping_a = EvalGrouping::build(eval_a);
     let grouping_b = EvalGrouping::build(eval_b);
 
-    let (acc_a, stats_a) = accumulate_and_summarize(&grouping_a, Some(&shared_set), &metrics);
-    let (acc_b, stats_b) = accumulate_and_summarize(&grouping_b, Some(&shared_set), &metrics);
+    let (acc_a, stats_a) =
+        accumulate_and_summarize(&grouping_a, ImageScope::Subset(&shared_set), &metrics);
+    let (acc_b, stats_b) =
+        accumulate_and_summarize(&grouping_b, ImageScope::Subset(&shared_set), &metrics);
 
     // --- Metric maps ---
     let metrics_a = stats_to_map(&metric_keys, &stats_a);
@@ -323,12 +325,14 @@ pub fn compare(
     })
 }
 
-/// Run bootstrap resampling to compute confidence intervals on metric deltas.
+/// Run weighted Efron bootstrap resampling to compute confidence intervals on
+/// metric deltas.
 ///
-/// The resampling, the percentile bounds, and `prob_positive` all belong to
-/// [`metrics::bootstrap::bootstrap_ci`](crate::metrics::bootstrap::bootstrap_ci).
+/// The resampling (preserving draw multiplicities), the percentile bounds, and
+/// `prob_positive` all belong to
+/// [`metrics::bootstrap::bootstrap_ci_weighted`](crate::metrics::bootstrap::bootstrap_ci_weighted).
 /// What is detection-specific — and all this function supplies — is the statistic:
-/// re-accumulate both evaluators over the sampled images and take the metric
+/// re-accumulate both evaluators over the weighted images and take the metric
 /// deltas. Missing metrics (`-1.0`) contribute a zero delta rather than a spurious
 /// swing, since a metric undefined for a subset is not evidence either way.
 fn bootstrap_compare(
@@ -339,14 +343,16 @@ fn bootstrap_compare(
     metrics: &[MetricDef],
     metric_keys: &[&str],
 ) -> BTreeMap<String, BootstrapCI> {
-    let cis = bootstrap_ci(
+    let cis = bootstrap_ci_weighted(
         shared_img_ids,
         opts.n_bootstrap,
         opts.seed,
         opts.confidence,
         |sample| {
-            let (_, stats_a) = accumulate_and_summarize(grouping_a, Some(sample), metrics);
-            let (_, stats_b) = accumulate_and_summarize(grouping_b, Some(sample), metrics);
+            let (_, stats_a) =
+                accumulate_and_summarize(grouping_a, ImageScope::Weighted(sample), metrics);
+            let (_, stats_b) =
+                accumulate_and_summarize(grouping_b, ImageScope::Weighted(sample), metrics);
 
             stats_a
                 .iter()

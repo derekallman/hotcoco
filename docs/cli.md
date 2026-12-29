@@ -47,8 +47,8 @@ coco eval --gt ann.json --dt det.json --json \
   || { echo "not benchmark-standard"; exit 1; }
 ```
 
-When `--json` is set and an error occurs, the exit code is still 1 and the error
-is also JSON:
+When `--json` is set and an error occurs, the exit code is still 1 (2 for
+[`coco compare`](#coco-compare)) and the error is also JSON:
 
 ```json
 {"error": "No such file or directory (os error 2)"}
@@ -355,6 +355,8 @@ coco compare --gt ann.json --dt-a a.json --dt-b b.json --bootstrap 1000
 # JSON output for CI/CD
 coco compare --gt ann.json --dt-a a.json --dt-b b.json --bootstrap 1000 --json
 ```
+
+Exit codes: `0` on success, `2` on usage, file, input, or evaluation error.
 
 ---
 

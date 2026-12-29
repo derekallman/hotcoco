@@ -394,8 +394,7 @@ them when averaging per-class values so a sentinel does not drag the mean down;
 
 ## Rust-only
 
-**Bootstrap confidence intervals** (`metrics::bootstrap::bootstrap_ci`) take the
-statistic as a closure. `compare()` uses them internally and returns the intervals.
+**Bootstrap confidence intervals** (`metrics::bootstrap::bootstrap_ci_weighted`) perform standard Efron resampling with replacement, passing `(unit, weight)` multiplicities to the statistic closure; `compare()` uses this internally. The legacy `metrics::bootstrap::bootstrap_ci` deduplicates draws into a `HashSet` (shrinking standard error by ~`0.763×`) and is kept for backwards compatibility.
 
 **Greedy matching** lives one layer down, and is callable from Python there —
 see [`primitives.greedy_match`](primitives.md#greedy_match).

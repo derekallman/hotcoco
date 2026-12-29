@@ -4,11 +4,11 @@
 //! is [`super::catalog`]; turning the resulting numbers into printed lines,
 //! result maps, or DTOs is [`super::report`].
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::BTreeMap;
 use std::ops::Range;
 
 use super::EvalMode;
-use super::accumulate::{AccumulatedEval, EvalGrouping, accumulate_impl};
+use super::accumulate::{AccumulatedEval, EvalGrouping, ImageScope, accumulate_impl};
 use super::catalog::MetricDef;
 use super::mode::FreqGroups;
 
@@ -58,21 +58,22 @@ pub(super) fn stats_to_map(metric_keys: &[&str], stats: &[f64]) -> BTreeMap<Stri
 /// Re-accumulate an evaluated `COCOeval` over an image subset and summarize it.
 ///
 /// The single entry point for re-summarization — `compare`, its bootstrap
-/// statistic, and both halves of `slice_by`. `img_filter` of `None` means the
-/// full dataset. Both halves of the result are returned because callers need
-/// different parts: comparison reads the accumulated eval for per-category AP,
-/// slicing and bootstrapping only the stats.
+/// statistic, and both halves of `slice_by`. `scope` selects which images enter
+/// the accumulation and with what multiplicity. Both halves of the result are
+/// returned because callers need different parts: comparison reads the
+/// accumulated eval for per-category AP, slicing and bootstrapping only the
+/// stats.
 ///
 /// The evaluator arrives inside the [`EvalGrouping`] rather than beside it, so a
 /// grouping bucketed under one evaluator's categories cannot be accumulated under
 /// another's params.
 pub(super) fn accumulate_and_summarize(
     grouping: &EvalGrouping<'_>,
-    img_filter: Option<&HashSet<u64>>,
+    scope: ImageScope<'_>,
     metrics: &[MetricDef],
 ) -> (AccumulatedEval, Vec<f64>) {
     let ev = grouping.eval();
-    let acc = accumulate_impl(grouping, img_filter);
+    let acc = accumulate_impl(grouping, scope);
     let stats = summarize_impl(
         &acc,
         ev.eval_mode,

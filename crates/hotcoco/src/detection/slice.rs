@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use crate::error::Error;
 
 use super::COCOeval;
-use super::accumulate::EvalGrouping;
+use super::accumulate::{EvalGrouping, ImageScope};
 use super::catalog::build_metric_defs;
 use super::summarize::{accumulate_and_summarize, metric_delta, stats_to_map};
 
@@ -62,7 +62,7 @@ impl COCOeval {
         let grouping = EvalGrouping::build(self);
 
         // Compute overall (no filter)
-        let (_, overall_stats) = accumulate_and_summarize(&grouping, None, &metrics);
+        let (_, overall_stats) = accumulate_and_summarize(&grouping, ImageScope::All, &metrics);
         let overall_metrics = stats_to_map(&metric_keys, &overall_stats);
 
         let overall = SliceResult {
@@ -78,7 +78,8 @@ impl COCOeval {
             let filter: HashSet<u64> = img_ids.iter().copied().collect();
             let num_images = filter.len();
 
-            let (_, stats) = accumulate_and_summarize(&grouping, Some(&filter), &metrics);
+            let (_, stats) =
+                accumulate_and_summarize(&grouping, ImageScope::Subset(&filter), &metrics);
             let slice_metrics = stats_to_map(&metric_keys, &stats);
 
             // Zipped against the two stat vectors, which are what `metric_keys`

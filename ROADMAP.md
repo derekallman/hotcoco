@@ -13,18 +13,6 @@ for surface guarantees.
 
 ## Next steps
 
-### Step 2 — Bootstrap intervals and CLI exit codes
-
-- **Weighted Efron resampling** — replace `HashSet` deduplication in `bootstrap_ci`
-  and `detection/compare.rs` with weighted unit multiplicities (`&[(UnitId, u32)]`) so
-  95% confidence intervals achieve nominal coverage instead of over-rejecting true
-  nulls, verified by a 400-pair null regression gate. Promote to a shared
-  `UnitEvaluator` trait only once at least two families share it.
-- **`coco compare` exit codes** — separate exit codes cleanly (`0` pass, `1` gate
-  failed, `2` input or load error) before adding gate flags.
-- **Statistical power notes** — document bootstrap power limits on small-sequence
-  tracking benchmarks such as MOT17 (7 sequences).
-
 ### Step 3 — Distribution and parity polish
 
 - **Framework and packaging updates** — broaden the RF-DETR version range (`<2`),
@@ -67,6 +55,9 @@ for surface guarantees.
 - **Tracking diagnostics (following minor)** — add TIDE-for-tracking failure
   attribution (missed detections, localization errors, crowd ID swaps, and track
   fragmentation) and sequence-level HTML diffs.
+- **Statistical power notes** — document bootstrap power limits on small-sequence
+  tracking benchmarks such as MOT17 (7 sequences), once model comparison covers
+  tracking.
 
 ## Ecosystem bridges
 
@@ -93,7 +84,7 @@ Lower priority, following Steps 4 and 5:
 
 ### Step 7 — 3D robotics perception
 
-Pull-gated on adoption across Steps 2–6:
+Pull-gated on adoption across Steps 3–6:
 
 - **Seam 3 on the column store** — add a `LowerIsBetter` distance matcher, a `Box3D`
   column, and per-match error payloads.
