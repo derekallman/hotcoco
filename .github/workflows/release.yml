@@ -60,12 +60,8 @@ jobs:
         include:
           - os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
-          - os: ubuntu-latest
+          - os: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
-          - os: macos-latest
-            target: x86_64-apple-darwin
-          - os: macos-latest
-            target: aarch64-apple-darwin
           - os: windows-latest
             target: x86_64-pc-windows-msvc
     steps:
@@ -74,6 +70,9 @@ jobs:
       - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
+
+      - uses: Swatinem/rust-cache@v2
+        if: matrix.os == 'windows-latest'
 
       - name: Build wheels
         uses: PyO3/maturin-action@v1
@@ -85,6 +84,46 @@ jobs:
       - uses: actions/upload-artifact@v7
         with:
           name: wheels-${{ matrix.target }}
+          path: dist/*.whl
+
+  build-wheels-macos:
+    name: Build wheels (macOS arm64 + x86_64)
+    needs: verify
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      # Pin the toolchain from rust-toolchain.toml and add both Darwin targets
+      # on one runner so releases queue for a single macOS machine and share
+      # the Cargo cache across both architectures.
+      - uses: actions-rust-lang/setup-rust-toolchain@v1
+        with:
+          target: aarch64-apple-darwin,x86_64-apple-darwin
+          cache: false
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: macos-wheels
+
+      - name: Build arm64 wheel
+        uses: PyO3/maturin-action@v1
+        with:
+          target: aarch64-apple-darwin
+          args: --release --out dist --interpreter python3.12
+
+      - name: Build x86_64 wheel
+        uses: PyO3/maturin-action@v1
+        with:
+          target: x86_64-apple-darwin
+          args: --release --out dist --interpreter python3.12
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: wheels-macos
           path: dist/*.whl
 
   build-sdist:
@@ -108,7 +147,7 @@ jobs:
   # ── PyPI publish ───────────────────────────────────────────────────────
   publish-pypi:
     name: Publish to PyPI
-    needs: [build-wheels, build-sdist]
+    needs: [build-wheels, build-wheels-macos, build-sdist]
     runs-on: ubuntu-latest
     environment: release
     permissions:

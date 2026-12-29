@@ -10,6 +10,10 @@ on:
 
 env:
   CARGO_TERM_COLOR: always
+  # `[profile.test]` enables `split-debuginfo = "packed"` for local macOS builds,
+  # which invokes `dsymutil` on every test binary. Turning debuginfo off in CI
+  # skips `dsymutil` and shrinks the Rust cache.
+  CARGO_PROFILE_TEST_DEBUG: "false"
 
 jobs:
   rust:
@@ -18,7 +22,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        # `ubuntu-24.04-arm` verifies real aarch64 (including ARM64 FMA polygon
+        # rasterization) on PRs without waiting on the macOS runner pool.
+        # `rust-macos` below gates releases (`workflow_call`).
+        os: [ubuntu-latest, ubuntu-24.04-arm, windows-latest]
     steps:
       - uses: actions/checkout@v7
 
@@ -38,6 +45,7 @@ jobs:
         run: cargo fmt --all -- --check
 
       - name: Clippy
+        if: matrix.os != 'ubuntu-24.04-arm'
         run: cargo clippy --workspace --all-targets -- -D warnings
 
       # Installed as a prebuilt binary rather than via EmbarkStudios/cargo-deny-action,
@@ -90,6 +98,25 @@ jobs:
       - name: Public API check
         if: matrix.os == 'ubuntu-latest' && github.ref_type != 'tag'
         run: cargo semver-checks check-release -p hotcoco
+
+  rust-macos:
+    name: Rust (macos-latest)
+    # Only gate releases (called via release.yml's workflow_call); PRs test
+    # aarch64 on ubuntu-24.04-arm to avoid macOS runner queue contention.
+    if: github.event_name == 'workflow_call'
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions-rust-lang/setup-rust-toolchain@v1
+        with:
+          cache: false
+          rustflags: ""
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Tests
+        run: cargo test -p hotcoco -p hotcoco-cli --no-fail-fast
 
   python-lint:
     name: Python lint
