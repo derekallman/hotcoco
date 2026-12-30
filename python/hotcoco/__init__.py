@@ -123,6 +123,7 @@ from . import detection, metrics, panoptic, primitives, semantic, tracking  # no
 # sys.modules, and PyO3's add_submodule does not register there. Anyone migrating
 # from `import pycocotools.mask` writes the second form, so register it.
 _sys.modules.setdefault("hotcoco.mask", mask)
+from .diff_html import compare_html  # noqa: E402, F401
 from .integrations import CocoDetection, CocoEvaluator  # noqa: E402, F401
 
 __all__ = [
@@ -153,6 +154,7 @@ __all__ = [
     "StreamingEval",
     "__version__",
     "compare",
+    "compare_html",
     "detection",
     "init_as_lvis",
     "init_as_pycocotools",

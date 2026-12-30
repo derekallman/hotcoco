@@ -37,11 +37,14 @@ mod tide;
 pub use accumulate::{AccumulatedEval, EvalShape};
 pub use calibration::CalibrationResult;
 pub use catalog::MetricDef;
-pub use compare::{CategoryDelta, CompareOpts, ComparisonResult, compare};
+pub use compare::{
+    CategoryDelta, CompareHtmlExtras, CompareOpts, ComparePrCurve, ComparisonResult, compare,
+    compare_html_extras,
+};
 pub use confusion::ConfusionMatrix;
 pub use diagnostics::{
-    AnnotationIndex, DtStatus, ErrorProfile, GtStatus, ImageDiagnostics, ImageSummary, LabelError,
-    LabelErrorType,
+    AnnotationIndex, CropAnnotationStatuses, DtStatus, ErrorProfile, FilteredCropSummaries,
+    GtStatus, ImageDiagnostics, ImageSummary, LabelError, LabelErrorType,
 };
 pub use eval::{DetectionEval, ImageUpdate};
 pub use matching::{EvalImg, IouMatrix};

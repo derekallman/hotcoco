@@ -310,6 +310,15 @@ impl COCOeval {
     /// before it — in particular, Miss can only be narrowed once *every* category
     /// has been classified, since a dog detection can cover a cat ground truth.
     pub fn tide_errors(&self, pos_thr: f64, bg_thr: f64) -> crate::error::Result<TideErrors> {
+        self.tide_errors_scoped(pos_thr, bg_thr, None)
+    }
+
+    pub(in crate::detection) fn tide_errors_scoped(
+        &self,
+        pos_thr: f64,
+        bg_thr: f64,
+        shared_imgs: Option<&HashSet<u64>>,
+    ) -> crate::error::Result<TideErrors> {
         self.needs_datasets("tide_errors()")?;
         let Some(inputs) = self.eval_inputs.as_ref() else {
             return Err(crate::error::Error::InvalidState(
@@ -341,9 +350,12 @@ impl COCOeval {
 
         // Filtered once; the classification and Miss passes walk the same cells.
         // `default_cells` owns the (area = "all", default max_det) predicate.
-        let cells: Vec<&EvalImg> = self.default_cells().collect();
+        let cells: Vec<&EvalImg> = self
+            .default_cells()
+            .filter(|c| shared_imgs.is_none_or(|s| s.contains(&c.image_id)))
+            .collect();
 
-        let cross_iou_map = self.cross_category_ious(evaluated);
+        let cross_iou_map = self.cross_category_ious(evaluated, shared_imgs);
         let mut classified =
             self.classify_detections(&cells, &cross_iou_map, t_idx, pos_thr, bg_thr);
         let covered_gts = resolve_fixes(&mut classified.cat_data);
@@ -364,7 +376,11 @@ impl COCOeval {
     ///
     /// Whole-run work, not per-image: `cat_slots` is built once here rather than
     /// inside the fan-out, per `cross_category_pairs`'s ordering note.
-    fn cross_category_ious(&self, evaluated: &crate::Params) -> CrossIouMap {
+    fn cross_category_ious(
+        &self,
+        evaluated: &crate::Params,
+        shared_imgs: Option<&HashSet<u64>>,
+    ) -> CrossIouMap {
         let cat_slots = Self::cat_slots(&evaluated.cat_ids);
         let iou_type = evaluated.iou_type;
         let coco_gt = self.coco_gt();
@@ -373,6 +389,7 @@ impl COCOeval {
             .img_ids
             .par_iter()
             .fork_safe()
+            .filter(|id| shared_imgs.is_none_or(|s| s.contains(id)))
             .map(|&img_id| {
                 let mut dt_max_cross: HashMap<u64, (f64, Option<u64>)> = HashMap::new();
 

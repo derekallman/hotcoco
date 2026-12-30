@@ -9,6 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- **`hotcoco.compare_html` and `coco compare --html`** write a self-contained Cyanotype
+  HTML diff comparing two detection evaluations using inline SVG, minimal vanilla JS,
+  system fonts, and print-to-PDF CSS with zero optional dependencies by default. Pass
+  `images_dir` (or `--images-dir`, requires Pillow) to embed resized failure crops with
+  toggleable GT/TP/FP/FN overlays.
 - **Rust: `metrics::bootstrap::bootstrap_ci_weighted`** runs standard Efron bootstrap
   resampling with replacement, passing `(unit, weight)` multiplicities to the statistic
   closure. Prefer it over `bootstrap_ci` for new code.

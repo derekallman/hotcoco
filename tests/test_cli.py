@@ -183,3 +183,98 @@ def test_compare_heads_the_interval_column_with_its_level(tmp_path, capsys, monk
     monkeypatch.setattr(sys, "argv", [*argv, "--confidence", confidence])
     cli.main()
     assert f" {heading}" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("as_json", [False, True])
+def test_compare_html_flag_writes_report(tmp_path, capsys, monkeypatch, as_json):
+    gt, dt_a, dt_b = _write_compare_files(tmp_path)
+    html_out = tmp_path / "diff.html"
+    argv = [
+        "coco",
+        "compare",
+        "--gt",
+        str(gt),
+        "--dt-a",
+        str(dt_a),
+        "--dt-b",
+        str(dt_b),
+        "--bootstrap",
+        "20",
+        "--html",
+        str(html_out),
+        "--theme",
+        "light",
+    ]
+    if as_json:
+        argv.append("--json")
+    monkeypatch.setattr(sys, "argv", argv)
+    cli.main()
+    captured = capsys.readouterr()
+    assert html_out.is_file()
+    doc = html_out.read_text(encoding="utf-8")
+    assert doc.startswith("<!DOCTYPE html>")
+    assert 'data-theme="light"' in doc
+    if as_json:
+        payload = json.loads(captured.out)
+        assert payload["num_images"] == 2
+    else:
+        assert "Saved" in captured.err
+
+
+@pytest.mark.parametrize("as_json", [False, True])
+def test_compare_images_dir_without_html_exits_two(tmp_path, capsys, monkeypatch, as_json):
+    gt, dt_a, dt_b = _write_compare_files(tmp_path)
+    argv = ["coco", "compare", "--gt", str(gt), "--dt-a", str(dt_a), "--dt-b", str(dt_b), "--images-dir", str(tmp_path)]
+    if as_json:
+        argv.append("--json")
+    monkeypatch.setattr(sys, "argv", argv)
+    with pytest.raises(SystemExit) as exc:
+        cli.main()
+    assert exc.value.code == 2
+    captured = capsys.readouterr()
+    if as_json:
+        assert "--images-dir requires --html" in json.loads(captured.out)["error"]
+    else:
+        assert "--images-dir requires --html" in captured.err
+
+
+@pytest.mark.parametrize(
+    ("extra_args", "expected"),
+    [
+        (["--html", ""], "--html path must not be empty"),
+        (["--html", "out.html", "--images-dir", ""], "--images-dir path must not be empty"),
+        (["--html", "out.html", "--max-crops", "-1"], "--max-crops must be non-negative"),
+    ],
+)
+def test_compare_early_html_validation_exits_two(tmp_path, capsys, monkeypatch, extra_args, expected):
+    missing = tmp_path / "does_not_exist.json"
+    argv = ["coco", "compare", "--gt", str(missing), "--dt-a", str(missing), "--dt-b", str(missing), *extra_args]
+    monkeypatch.setattr(sys, "argv", argv)
+    with pytest.raises(SystemExit) as exc:
+        cli.main()
+    assert exc.value.code == 2
+    assert expected in capsys.readouterr().err
+
+
+def test_compare_missing_images_dir_fails_before_loading(tmp_path, capsys, monkeypatch):
+    missing = tmp_path / "does_not_exist.json"
+    missing_dir = tmp_path / "no_such_dir"
+    argv = [
+        "coco",
+        "compare",
+        "--gt",
+        str(missing),
+        "--dt-a",
+        str(missing),
+        "--dt-b",
+        str(missing),
+        "--html",
+        str(tmp_path / "out.html"),
+        "--images-dir",
+        str(missing_dir),
+    ]
+    monkeypatch.setattr(sys, "argv", argv)
+    with pytest.raises(SystemExit) as exc:
+        cli.main()
+    assert exc.value.code == 2
+    assert "images_dir does not exist" in capsys.readouterr().err

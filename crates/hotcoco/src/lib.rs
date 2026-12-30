@@ -104,6 +104,11 @@ pub use detection::{
     IouMatrix, LabelError, LabelErrorType, MetricDef, POOLED_CAT, Replay, SliceResult,
     SlicedResults, StreamingEval, TideErrors, compare,
 };
+#[doc(hidden)]
+pub use detection::{
+    CompareHtmlExtras, ComparePrCurve, CropAnnotationStatuses, FilteredCropSummaries,
+    compare_html_extras,
+};
 pub use error::Error;
 // Re-exported at the root because it is the shape of `EvalImg`'s per-threshold
 // fields — a consumer holding an `EvalImg` needs the type nameable.

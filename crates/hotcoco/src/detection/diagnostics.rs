@@ -1,9 +1,10 @@
-use std::collections::HashMap;
 use std::collections::hash_map::Entry;
+use std::collections::{HashMap, HashSet};
 
 use serde::Serialize;
 
 use super::COCOeval;
+use super::matching::EvalImg;
 
 /// Status of a detection annotation at a specific IoU threshold.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -87,6 +88,35 @@ pub struct LabelError {
     /// Bbox IoU between the detection and the GT (0.0 for MissingAnnotation).
     pub iou: f64,
     pub error_type: LabelErrorType,
+}
+
+/// Lightweight per-image summaries filtered to a score threshold and image subset.
+#[doc(hidden)]
+#[derive(Debug, Clone)]
+pub struct FilteredCropSummaries {
+    /// The IoU threshold used (snapped to nearest in params).
+    pub iou_thr: f64,
+    /// Per-image summary with score-filtered TP/FP/FN counts, F1, and AP.
+    pub images: HashMap<u64, ImageSummary>,
+}
+
+/// Annotation TP/FP/FN statuses for a selected subset of images at a score threshold.
+#[doc(hidden)]
+#[derive(Debug, Clone)]
+pub struct CropAnnotationStatuses {
+    /// The IoU threshold used (snapped to nearest in params).
+    pub iou_thr: f64,
+    /// Detection annotation ID → TP or FP (only detections with `score >= score_thr`).
+    pub dt_status: HashMap<u64, DtStatus>,
+    /// Ground truth annotation ID → Matched or FN (consistent with filtered detections).
+    pub gt_status: HashMap<u64, GtStatus>,
+}
+
+/// Result of classifying filtered cells for crop summaries or overlay statuses.
+struct FilteredClassification {
+    tallies: HashMap<u64, ImageTally>,
+    dt_status: HashMap<u64, DtStatus>,
+    gt_status: HashMap<u64, GtStatus>,
 }
 
 /// Per-image diagnostic results: annotation index, image scores, and label error candidates.
@@ -251,6 +281,147 @@ impl COCOeval {
             label_errors,
             iou_thr: snapped,
         })
+    }
+
+    /// Compute score-filtered per-image summaries for `img_ids` without building
+    /// annotation status maps or running label-error detection.
+    #[doc(hidden)]
+    pub fn crop_image_summaries(
+        &self,
+        iou_thr: f64,
+        score_thr: f64,
+        img_ids: &HashSet<u64>,
+    ) -> crate::error::Result<FilteredCropSummaries> {
+        self.needs_datasets("crop_image_summaries()")?;
+        if !self.evaluated() {
+            return Err(crate::error::Error::InvalidState(
+                "crop_image_summaries() requires evaluate() to be called first".into(),
+            ));
+        }
+        let (snapped, t_idx) = self.snapped_iou_row(iou_thr)?;
+        let filtered = self.classify_filtered_cells(t_idx, score_thr, img_ids, false);
+        let images = summarize_images(filtered.tallies, &self.params.rec_thrs);
+        Ok(FilteredCropSummaries {
+            iou_thr: snapped,
+            images,
+        })
+    }
+
+    /// Compute score-filtered TP/FP/FN annotation statuses for the selected `img_ids`.
+    #[doc(hidden)]
+    pub fn crop_annotation_statuses(
+        &self,
+        iou_thr: f64,
+        score_thr: f64,
+        img_ids: &HashSet<u64>,
+    ) -> crate::error::Result<CropAnnotationStatuses> {
+        self.needs_datasets("crop_annotation_statuses()")?;
+        if !self.evaluated() {
+            return Err(crate::error::Error::InvalidState(
+                "crop_annotation_statuses() requires evaluate() to be called first".into(),
+            ));
+        }
+        let (snapped, t_idx) = self.snapped_iou_row(iou_thr)?;
+        let filtered = self.classify_filtered_cells(t_idx, score_thr, img_ids, true);
+        Ok(CropAnnotationStatuses {
+            iou_thr: snapped,
+            dt_status: filtered.dt_status,
+            gt_status: filtered.gt_status,
+        })
+    }
+
+    /// Walk `default_cells()` restricted to `img_ids` (and active `cat_ids` when
+    /// `use_cats` is enabled), counting only detections with `score >= score_thr`
+    /// so pane summaries and overlay boxes always agree.
+    fn classify_filtered_cells(
+        &self,
+        t_idx: usize,
+        score_thr: f64,
+        img_ids: &HashSet<u64>,
+        collect_statuses: bool,
+    ) -> FilteredClassification {
+        let cat_filter: Option<HashSet<u64>> = self
+            .params
+            .use_cats
+            .then(|| self.params.cat_ids.iter().copied().collect());
+        let mut seen_dt: HashSet<u64> = HashSet::new();
+        let mut seen_gt: HashSet<u64> = HashSet::new();
+        let mut matched_gts: HashSet<u64> = HashSet::new();
+        let mut dt_status: HashMap<u64, DtStatus> = HashMap::new();
+        let mut gt_status: HashMap<u64, GtStatus> = HashMap::new();
+        let mut tallies: HashMap<u64, ImageTally> = HashMap::new();
+
+        // Collect in-scope cells once so GTs can be marked matched/FN only after
+        // every score-filtered detection in the subset has been seen.
+        let cells: Vec<&EvalImg> = self
+            .default_cells()
+            .filter(|e| {
+                img_ids.contains(&e.image_id)
+                    && cat_filter
+                        .as_ref()
+                        .is_none_or(|cats| cats.contains(&e.category_id))
+            })
+            .collect();
+
+        for eval_img in &cells {
+            debug_assert!(t_idx < eval_img.dt_matched.num_rows());
+            let matched = eval_img.dt_matched.row(t_idx);
+            let ignored = eval_img.dt_ignore.row(t_idx);
+            let matches = eval_img.dt_matches.row(t_idx);
+            let tally = tallies.entry(eval_img.image_id).or_default();
+
+            for (d, &did) in eval_img.dt_ids.iter().enumerate() {
+                if ignored[d] || eval_img.dt_scores[d] < score_thr {
+                    continue;
+                }
+                if !seen_dt.insert(did) {
+                    continue;
+                }
+                let is_tp = matched[d];
+                if is_tp {
+                    matched_gts.insert(matches[d]);
+                    if collect_statuses {
+                        dt_status.insert(did, DtStatus::Tp);
+                    }
+                    tally.tp += 1;
+                } else {
+                    if collect_statuses {
+                        dt_status.insert(did, DtStatus::Fp);
+                    }
+                    tally.fp += 1;
+                }
+                tally.scores.push(eval_img.dt_scores[d]);
+                tally.matched.push(is_tp);
+            }
+        }
+
+        for eval_img in &cells {
+            let tally = tallies.entry(eval_img.image_id).or_default();
+            for (g, &gid) in eval_img.gt_ids.iter().enumerate() {
+                if !eval_img.counts_as_miss(g) {
+                    continue;
+                }
+                if !seen_gt.insert(gid) {
+                    continue;
+                }
+                if matched_gts.contains(&gid) {
+                    if collect_statuses {
+                        gt_status.insert(gid, GtStatus::Matched);
+                    }
+                } else {
+                    if collect_statuses {
+                        gt_status.insert(gid, GtStatus::Fn);
+                    }
+                    tally.fn_count += 1;
+                }
+            }
+        }
+
+        FilteredClassification {
+            tallies,
+            dt_status,
+            gt_status,
+        }
     }
 
     /// Pass 1 — walk every in-scope cell, sorting detections into TP/FP and

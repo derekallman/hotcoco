@@ -870,11 +870,24 @@ def cmd_sample(args):
 
 def cmd_compare(args):
     try:
-        from hotcoco import COCOeval, compare
+        from hotcoco import COCOeval, compare, compare_html
     except ImportError as e:
         if args.json:
             raise
         _extension_import_failed(e, exit_code=2)
+
+    if args.html is not None and not str(args.html).strip():
+        raise ValueError("--html path must not be empty")
+    if args.images_dir is not None and not str(args.images_dir).strip():
+        raise ValueError("--images-dir path must not be empty")
+    if args.images_dir is not None and args.html is None:
+        raise ValueError("--images-dir requires --html")
+    if args.max_crops < 0:
+        raise ValueError(f"--max-crops must be non-negative, got {args.max_crops}")
+    if args.html is not None and args.images_dir is not None:
+        from hotcoco.diff_html import _validate_crop_dir_and_pillow
+
+        _validate_crop_dir_and_pillow(args.images_dir, args.max_crops)
 
     gt = _load_coco(args.gt, quiet=args.json, reraise=args.json, exit_code=2)
     dt_a = _load_res(gt, args.dt_a, quiet=args.json, reraise=args.json, exit_code=2)
@@ -893,6 +906,22 @@ def cmd_compare(args):
     if not args.json:
         bootstrap_note = f", {args.bootstrap:,} bootstrap samples" if args.bootstrap else ""
         status("Compared", f"{args.name_a} vs {args.name_b}{bootstrap_note}", elapsed=t.elapsed)
+
+    if args.html is not None:
+        with _maybe_spinner("Writing HTML diff...", args.json), Timer() as t:
+            compare_html(
+                ev_a,
+                ev_b,
+                args.html,
+                name_a=args.name_a,
+                name_b=args.name_b,
+                comparison=result,
+                images_dir=args.images_dir,
+                max_crops=args.max_crops,
+                theme=args.theme,
+            )
+        if not args.json:
+            status("Saved", args.html, elapsed=t.elapsed)
 
     if args.json:
         result["name_a"] = args.name_a
@@ -1425,6 +1454,30 @@ def main():
         default="Model B",
         metavar="NAME",
         help="display name for model B (default: 'Model B')",
+    )
+    compare_parser.add_argument(
+        "--html", default=None, metavar="PATH", help="write a self-contained Cyanotype HTML diff report to PATH"
+    )
+    compare_parser.add_argument(
+        "--images-dir",
+        dest="images_dir",
+        default=None,
+        metavar="DIR",
+        help="image directory for embedded failure crop overlays in --html (requires Pillow)",
+    )
+    compare_parser.add_argument(
+        "--max-crops",
+        dest="max_crops",
+        type=int,
+        default=12,
+        metavar="N",
+        help="maximum failure crops to embed in --html (default: 12)",
+    )
+    compare_parser.add_argument(
+        "--theme",
+        default="auto",
+        choices=["auto", "light", "dark"],
+        help="initial color theme for --html (default: auto)",
     )
     try:
         import argcomplete

@@ -343,14 +343,18 @@ coco compare --gt <annotations.json> --dt-a <model_a.json> --dt-b <model_b.json>
 | `--confidence` | Confidence level for CIs | `0.95` |
 | `--name-a` | Display name for model A | `Model A` |
 | `--name-b` | Display name for model B | `Model B` |
+| `--html PATH` | Write a self-contained Cyanotype HTML diff report to `PATH` | off |
+| `--images-dir DIR` | Image directory for failure crop overlays in `--html` (requires Pillow) | off |
+| `--max-crops N` | Maximum failure crops to embed in `--html` | `12` |
+| `--theme` | Initial theme for `--html` (`auto`, `light`, or `dark`) | `auto` |
 | `--json` | Comparison as JSON | off |
 
 ```bash
 # Basic comparison
 coco compare --gt ann.json --dt-a baseline.json --dt-b improved.json
 
-# With bootstrap CIs
-coco compare --gt ann.json --dt-a a.json --dt-b b.json --bootstrap 1000
+# With bootstrap CIs and an offline HTML diff
+coco compare --gt ann.json --dt-a a.json --dt-b b.json --bootstrap 1000 --html diff.html
 
 # JSON output for CI/CD
 coco compare --gt ann.json --dt-a a.json --dt-b b.json --bootstrap 1000 --json

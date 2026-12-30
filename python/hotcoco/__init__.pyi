@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import os
 from collections.abc import Callable, Iterable, Iterator, Sequence
-from typing import Any, ClassVar, overload
+from typing import Any, ClassVar, Literal, overload
 
 import numpy as np
 import numpy.typing as npt
@@ -419,6 +419,26 @@ class Hierarchy:
 def compare(
     eval_a: COCOeval, eval_b: COCOeval, n_bootstrap: int = 0, seed: int = 42, confidence: float = 0.95
 ) -> dict[str, Any]: ...
+def compare_html(
+    eval_a: COCOeval,
+    eval_b: COCOeval,
+    path: str | os.PathLike[str] | None = None,
+    *,
+    name_a: str = "Model A",
+    name_b: str = "Model B",
+    n_bootstrap: int = 0,
+    seed: int = 42,
+    confidence: float = 0.95,
+    comparison: dict[str, Any] | None = None,
+    images_dir: str | os.PathLike[str] | None = None,
+    max_crops: int = 12,
+    crop_score_thr: float = 0.5,
+    crop_iou_thr: float = 0.5,
+    theme: Literal["auto", "light", "dark"] = "auto",
+) -> str:
+    """Render a self-contained Cyanotype HTML diff comparing two evaluations."""
+    ...
+
 def init_as_pycocotools() -> None: ...
 def init_as_lvis() -> None: ...
 
