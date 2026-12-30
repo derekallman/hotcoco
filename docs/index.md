@@ -209,10 +209,10 @@ See the [semantic guide](guide/semantic.md).
 
 ## Multi-object tracking
 
-The fourth family: HOTA, CLEAR (MOTA, MOTP), and Identity (IDF1) on
-MOTChallenge 2D boxes, matching TrackEval field for field, under TrackEval's
-names. One sequence at a time from arrays in MOTChallenge column order, or a
-whole benchmark from its folders:
+The fourth family: HOTA, CLEAR (MOTA, MOTP, `sMOTA`), and Identity (IDF1) on
+MOTChallenge 2D boxes and MOTS pixel masks, matching TrackEval field for field,
+under TrackEval's names. Feed arrays, benchmark folders, or sequence-backed
+datasets from `hotcoco.io`:
 
 ```python
 from hotcoco.tracking import TrackingEval
@@ -223,4 +223,4 @@ ev.compute().metrics["HOTA"]
 ```
 
 See the [tracking guide](guide/tracking.md), which also lists what is not
-covered yet: masks, COCO-video, and the other TrackEval datasets.
+covered yet: TAO, COCO-video, and YouTube-VIS.

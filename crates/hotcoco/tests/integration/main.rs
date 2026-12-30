@@ -15,6 +15,7 @@ mod data_classes;
 mod data_dataset;
 mod data_masks;
 mod data_objects;
+mod data_seam;
 mod dataset_ops;
 mod detection_columns;
 mod detection_eval;

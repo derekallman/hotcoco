@@ -315,11 +315,25 @@ pub fn mask_iou(dt: &[Rle], gt: &[Rle], iscrowd: &[bool]) -> Vec<Vec<f64>> {
 /// [`mask_iou`] as one row-major `D×G` buffer, empty when either side is:
 /// the shape a dense array wants, with no vector per detection.
 pub fn mask_iou_flat(dt: &[Rle], gt: &[Rle], iscrowd: &[bool]) -> Vec<f64> {
+    mask_iou_with_batch(&mut MaskBatch::default(), dt, gt, iscrowd)
+}
+
+/// [`mask_iou_flat`] reusing caller-owned `batch` buffers across frames, and
+/// accepting either `&[Rle]` or `&[&Rle]` without cloning masks.
+pub(crate) fn mask_iou_with_batch<T: std::borrow::Borrow<Rle> + Sync>(
+    batch: &mut MaskBatch,
+    dt: &[T],
+    gt: &[T],
+    iscrowd: &[bool],
+) -> Vec<f64> {
     if dt.is_empty() || gt.is_empty() {
         return Vec::new();
     }
-    let mut batch = MaskBatch::default();
-    let alike = (dt.iter().chain(gt)).all(|rle| batch.push(rle.into()) == Pushed::Added);
+    batch.clear();
+    let alike = dt
+        .iter()
+        .chain(gt.iter())
+        .all(|rle| batch.push(rle.borrow().into()) == Pushed::Added);
     if alike {
         batch.iou(dt.len(), iscrowd)
     } else {
@@ -341,15 +355,21 @@ fn size_mismatch_iou(dt: &Rle, gt: &Rle) -> f64 {
 /// [`mask_iou_flat`] for masks a [`MaskBatch`] does not take: of different
 /// sizes, too large, or with runs past their own `h * w`. Each pair is walked
 /// run by run.
-fn mask_iou_unlike(dt: &[Rle], gt: &[Rle], iscrowd: &[bool]) -> Vec<f64> {
-    let dt_areas: Vec<u64> = dt.iter().map(area).collect();
-    let gt_areas: Vec<u64> = gt.iter().map(area).collect();
+fn mask_iou_unlike<T: std::borrow::Borrow<Rle> + Sync>(
+    dt: &[T],
+    gt: &[T],
+    iscrowd: &[bool],
+) -> Vec<f64> {
+    let dt_areas: Vec<u64> = dt.iter().map(|r| area(r.borrow())).collect();
+    let gt_areas: Vec<u64> = gt.iter().map(|r| area(r.borrow())).collect();
     rows(dt.len(), gt.len(), |i, row| {
+        let dt_i = dt[i].borrow();
         for (j, out) in row.iter_mut().enumerate() {
-            *out = if (dt[i].h, dt[i].w) != (gt[j].h, gt[j].w) {
-                size_mismatch_iou(&dt[i], &gt[j])
+            let gt_j = gt[j].borrow();
+            *out = if (dt_i.h, dt_i.w) != (gt_j.h, gt_j.w) {
+                size_mismatch_iou(dt_i, gt_j)
             } else {
-                let inter = intersection_area(&dt[i], &gt[j]) as f64;
+                let inter = intersection_area(dt_i, gt_j) as f64;
                 iou_from_areas(inter, dt_areas[i] as f64, gt_areas[j] as f64, iscrowd[j])
             };
         }

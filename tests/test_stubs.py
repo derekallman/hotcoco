@@ -124,6 +124,7 @@ FALLBACK_ATTRIBUTES = {"COCO": {"imgToAnns", "catToImgs", "img_ann_map", "cat_im
         "Predictions",
         "Image",
         "Dataset",
+        "Sequence",
     ],
 )
 def test_members_covered(name):
@@ -330,6 +331,27 @@ def test_primitives_stub_matches_runtime():
 
     missing = set(primitives.__all__) - _stub_function_names("primitives.pyi")
     assert not missing, f"Names missing from primitives.pyi: {sorted(missing)}"
+
+
+def test_io_namespace_importable_both_ways_and_stub_matches_runtime():
+    """`hotcoco.io` must be importable both ways, match `io.pyi` in both
+    directions, and re-export every extension function."""
+    import hotcoco.io
+    from hotcoco import io
+    from hotcoco.hotcoco import io as _ext
+
+    assert "hotcoco.io" in sys.modules
+    assert io is hotcoco.io
+
+    stub_names = _parse_stub_file("io.pyi")["__top__"]
+    missing_from_stub = set(io.__all__) - stub_names
+    assert not missing_from_stub, f"Names missing from io.pyi: {sorted(missing_from_stub)}"
+    phantom_in_stub = {n for n in stub_names if not n.startswith("_")} - set(io.__all__)
+    assert not phantom_in_stub, f"Names stubbed in io.pyi but not exported: {sorted(phantom_in_stub)}"
+
+    exported = {n for n in dir(_ext) if not n.startswith("_")}
+    missing_from_facade = exported - set(io.__all__)
+    assert not missing_from_facade, f"In the extension but not re-exported by io.py: {sorted(missing_from_facade)}"
 
 
 FAMILIES = [("panoptic", "PanopticEval"), ("semantic", "SemanticEval"), ("tracking", "TrackingEval")]
@@ -630,6 +652,7 @@ SIGNATURE_STUBS = {
     "panoptic.pyi": "hotcoco.panoptic",
     "semantic.pyi": "hotcoco.semantic",
     "tracking.pyi": "hotcoco.tracking",
+    "io.pyi": "hotcoco.io",
 }
 
 # Callables whose stub signature differs from the runtime one on purpose.
@@ -754,7 +777,9 @@ def test_the_top_level_namespace_is_its_all():
     holds nothing else: `hotcoco.annotations` was the `__future__` feature
     object, and `panoptic`, `semantic`, and `tracking` were left out."""
     assert set(hotcoco.__all__) <= vars(hotcoco).keys()
-    assert {"detection", "mask", "metrics", "panoptic", "primitives", "semantic", "tracking"} <= set(hotcoco.__all__)
+    assert {"detection", "io", "mask", "metrics", "panoptic", "primitives", "semantic", "tracking"} <= set(
+        hotcoco.__all__
+    )
     # A submodule binds on its first import (`hotcoco.plot`, the extension
     # `hotcoco.hotcoco`), so any of those may be present, and nothing else.
     stray = {
@@ -768,7 +793,7 @@ def test_the_top_level_namespace_is_its_all():
     assert not stray, sorted(stray)
 
 
-@pytest.mark.parametrize("family", ["detection", "metrics", "panoptic", "primitives", "semantic", "tracking"])
+@pytest.mark.parametrize("family", ["detection", "io", "metrics", "panoptic", "primitives", "semantic", "tracking"])
 def test_a_family_namespace_is_its_all(family):
     import importlib
 

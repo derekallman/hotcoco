@@ -26,7 +26,7 @@ import warnings
 import hotcoco
 import numpy as np
 import pytest
-from hotcoco import Annotations, Class, Classes, Dataset, Image, Masks, Predictions, mask
+from hotcoco import Annotations, Class, Classes, Dataset, DatasetWarning, Image, Masks, Predictions, Sequence, mask
 
 H, W = 48, 64
 
@@ -1910,3 +1910,233 @@ def test_a_class_list_and_its_classes_are_equal_by_value():
     for value in (one, one[label]):
         with pytest.raises(TypeError, match="unhashable"):
             hash(value)
+
+
+# ---------------------------------------------------------------------------
+# Seam 1: Sequence, Dataset.from_sequences, tracking columns, RLE strings
+# ---------------------------------------------------------------------------
+
+
+def test_masks_from_rle_strings_and_to_bboxes():
+    a = np.zeros((3, 10, 12), dtype=bool)
+    a[0, 2:6, 3:8] = True  # [x=3, y=2, w=5, h=4]
+    a[1, 0:1, 11:12] = True  # [x=11, y=0, w=1, h=1]
+    # a[2] is empty -> [0, 0, 0, 0]
+    from_arr = Masks.from_arrays(a)
+    rles = from_arr.to_rle()
+    counts = [r["counts"].decode("utf-8") if isinstance(r["counts"], bytes) else r["counts"] for r in rles]
+    sizes = [tuple(r["size"]) for r in rles]
+
+    from_str = Masks.from_rle_strings(counts, sizes)
+    assert from_str == from_arr
+    assert np.array_equal(from_str.to_arrays(), a)
+    assert np.array_equal(from_str.area, from_arr.area)
+    assert np.array_equal(from_str.sizes, np.array([[10, 12], [10, 12], [10, 12]]))
+
+    expected_bboxes = np.array([[3.0, 2.0, 5.0, 4.0], [11.0, 0.0, 1.0, 1.0], [0.0, 0.0, 0.0, 0.0]])
+    assert np.array_equal(from_str.to_bboxes(), expected_bboxes)
+
+
+def test_annotations_and_predictions_tracking_columns_round_trip():
+    boxes = [[1.0, 2.0, 10.0, 12.0], [20.0, 30.0, 5.0, 6.0], [0.0, 0.0, 4.0, 4.0]]
+    anns = Annotations(labels=[1, 2, 1], xywh=boxes, track_ids=[7, 8, 7], frame_ids=[1, 1, 2])
+    preds = Predictions(
+        labels=[1, 2, 1], xywh=boxes, scores=[0.9, 0.8, 0.7], track_ids=[70, 80, 70], frame_ids=[1, 1, 2]
+    )
+
+    for obj, expected_tracks in ((anns, [7, 8, 7]), (preds, [70, 80, 70])):
+        assert obj.track_ids is not None and obj.track_ids.dtype == np.int64
+        assert obj.track_ids.tolist() == expected_tracks
+        assert obj.frame_ids is not None and obj.frame_ids.dtype == np.int64
+        assert obj.frame_ids.tolist() == [1, 1, 2]
+        assert obj.sequence_names is None
+
+        sub = obj[1:]
+        assert sub.track_ids is not None and sub.track_ids.tolist() == expected_tracks[1:]
+        assert sub.frame_ids is not None and sub.frame_ids.tolist() == [1, 2]
+
+        filtered = obj.filter(labels=[1])
+        assert filtered.track_ids is not None
+        assert filtered.track_ids.tolist() == [expected_tracks[0], expected_tracks[2]]
+        assert filtered.frame_ids is not None and filtered.frame_ids.tolist() == [1, 2]
+
+        restored = pickle.loads(pickle.dumps(obj))
+        assert restored == obj
+        assert restored.track_ids.tolist() == expected_tracks
+        assert restored.frame_ids.tolist() == [1, 1, 2]
+
+    plain = Annotations(labels=[1], xywh=[[0, 0, 1, 1]])
+    assert plain.track_ids is None and plain.frame_ids is None and plain.sequence_names is None
+
+
+def test_sequence_properties_frames_and_pickling():
+    anns = Annotations(
+        labels=[2, 10, 2],
+        xywh=[[1, 1, 4, 4], [5, 5, 3, 3], [2, 2, 4, 4]],
+        crowd=[False, True, False],
+        track_ids=[10, 0, 10],
+        frame_ids=[1, 1, 3],
+    )
+    seq = Sequence(
+        anns,
+        name="walk-01",
+        num_frames=3,
+        width=64,
+        height=48,
+        frame_rate=25.0,
+        classes=[{"id": 2, "name": "pedestrian"}, {"id": 10, "name": "ignore"}],
+    )
+    assert seq.id == 1
+    assert seq.name == "walk-01"
+    assert seq.num_frames == 3 and len(seq) == 3
+    assert seq.width == 64 and seq.height == 48 and seq.frame_rate == 25.0
+    assert seq.annotations == anns
+    assert seq.classes[2].name == "pedestrian"
+    assert "walk-01" in repr(seq) and "3 frames" in repr(seq)
+
+    frames = seq.frames
+    assert len(frames) == 3
+    assert [f.id for f in frames] == [1, 2, 3]
+    assert len(frames[0].annotations) == 2
+    assert len(frames[1].annotations) == 0
+    assert len(frames[2].annotations) == 1
+    assert frames[0].width == 64 and frames[0].height == 48
+
+    empty_seq = Sequence(Annotations(labels=[]), name="empty", num_frames=4)
+    assert len(empty_seq.frames) == 4
+    assert all(len(f.annotations) == 0 for f in empty_seq.frames)
+
+    restored = pickle.loads(pickle.dumps(seq))
+    assert restored == seq
+    assert restored.name == seq.name and restored.num_frames == 3
+    assert len(restored.frames) == 3
+    assert seq != empty_seq and seq != "not a sequence"
+    with pytest.raises(TypeError, match="unhashable"):
+        hash(seq)
+
+
+def test_dataset_from_sequences_and_sequence_lookup():
+    img_only = _three_images()
+    assert img_only.sequences == []
+    with pytest.raises(KeyError, match="seq-a"):
+        img_only.sequence("seq-a")
+
+    seq_a = Sequence(
+        Annotations(labels=[2], xywh=[[0, 0, 5, 5]], track_ids=[1], frame_ids=[2]),
+        name="seq-a",
+        num_frames=2,
+        width=20,
+        height=20,
+        classes=[{"id": 2, "name": "pedestrian"}],
+    )
+    seq_b = Sequence(
+        Annotations(labels=[1], xywh=[[1, 1, 6, 6]], track_ids=[3], frame_ids=[1]),
+        name="seq-b",
+        num_frames=3,
+        width=30,
+        height=20,
+        classes=[{"id": 1, "name": "car"}],
+    )
+    ds = Dataset.from_sequences([seq_a, seq_b])
+    assert len(ds) == 5
+    assert [s.name for s in ds.sequences] == ["seq-a", "seq-b"]
+    assert [s.id for s in ds.sequences] == [1, 2]
+    assert ds.sequence("seq-b").num_frames == 3
+    assert [f.id for f in ds.sequence("seq-b").frames] == [3, 4, 5]
+    assert ds.annotations.sequence_names == ["seq-a", "seq-b"]
+    assert ds.classes.keys() == [2, 1]
+
+    with pytest.raises(KeyError, match="missing"):
+        ds.sequence("missing")
+
+    # Explicit classes override
+    ds_explicit = Dataset.from_sequences(
+        [seq_a, seq_b], classes=[{"id": 1, "name": "vehicle"}, {"id": 2, "name": "ped"}]
+    )
+    assert ds_explicit.classes[1].name == "vehicle"
+
+    restored = pickle.loads(pickle.dumps(ds))
+    assert restored == ds
+    assert [s.name for s in restored.sequences] == ["seq-a", "seq-b"]
+
+    # Class filter preserves sequences when all frames remain.
+    filtered = ds.filter(labels=[2])
+    assert [s.name for s in filtered.sequences] == ["seq-a", "seq-b"]
+    assert len(filtered.sequence("seq-a").annotations) == 1
+    assert len(filtered.sequence("seq-b").annotations) == 0
+
+    # map_labels preserves sequences.
+    remapped = ds.map_labels({1: 10, 2: 20})
+    assert [s.name for s in remapped.sequences] == ["seq-a", "seq-b"]
+    assert remapped.sequence("seq-a").annotations.labels.tolist() == [20]
+
+    # Overflowing num_frames / width raises ValueError (not OverflowError).
+    with pytest.raises(ValueError, match="num_frames"):
+        Sequence(Annotations(labels=[]), name="bad", num_frames=2**64)
+    with pytest.raises(ValueError, match="width"):
+        Sequence(Annotations(labels=[]), name="bad", num_frames=1, width=2**32)
+
+    # Masks.from_rle_strings rejects bytearray rows and handles non-contiguous sizes.
+    from hotcoco import mask as mask_mod
+
+    arr = np.zeros((4, 4), dtype=np.uint8, order="F")
+    arr[0:2, 0:2] = 1
+    rle = mask_mod.encode(arr)["counts"].decode("ascii")
+    with pytest.raises(TypeError):
+        Masks.from_rle_strings([rle], [bytearray(b"\x04\x04")])
+    strided_sizes = np.array([[4, 4], [9, 9]], dtype=np.int64)[::2]
+    m_strided = Masks.from_rle_strings([rle], strided_sizes)
+    assert m_strided.sizes.tolist() == [[4, 4]]
+
+
+def _two_sequences(**kwargs):
+    def seq(name):
+        return Sequence(
+            Annotations(labels=[1, 1], xywh=[[0, 0, 10, 10]] * 2, track_ids=[1, 1], frame_ids=[1, 2]),
+            name=name,
+            num_frames=2,
+            classes=[{"id": 1, "name": "car"}],
+        )
+
+    return Dataset.from_sequences([seq("a"), seq("b")], **kwargs)
+
+
+def test_a_sequence_finds_its_frames_by_id_in_a_reordered_dataset():
+    ds = _two_sequences()
+    images_only = Dataset.from_dict(
+        {"images": [{"id": 90}, {"id": 91}], "annotations": [], "categories": [{"id": 1, "name": "car"}]}
+    )
+    for other in (ds, ds[::-1], Dataset.concat([images_only, ds])):
+        assert {s.name: [f.id for f in s.frames] for s in other.sequences} == {"a": [1, 2], "b": [3, 4]}
+        assert [f.id for f in other.sequence("b").frames] == [3, 4]
+        restored = pickle.loads(pickle.dumps(other))
+        assert restored == other and [i.id for i in restored] == [i.id for i in other]
+        assert [s.name for s in restored.sequences] == ["a", "b"]
+
+
+def test_a_pickled_sequence_keeps_its_frames_and_their_ids():
+    ds = _two_sequences()
+    for seq in (ds.sequence("b"), ds[::-1].sequence("b"), copy.deepcopy(ds).sequence("b")):
+        restored = pickle.loads(pickle.dumps(seq))
+        assert restored == seq
+        assert [f.id for f in restored.frames] == [f.id for f in seq.frames] == [3, 4]
+
+
+def test_concat_of_two_sequence_datasets_names_the_way_to_do_it():
+    ds = _two_sequences()
+    with pytest.raises(ValueError, match=r"Dataset\.from_sequences\(\)"):
+        Dataset.concat([ds, ds])
+
+
+def test_saving_as_coco_json_warns_about_the_tracking_columns_it_leaves_out(tmp_path):
+    ds = _two_sequences()
+    with pytest.warns(DatasetWarning, match="sequences, track_ids, frame_ids, sequence_names"):
+        ds.save(tmp_path / "gt.json")
+    pred = Predictions(labels=[1], xywh=[[0, 0, 10, 10]], scores=[0.5], image_ids=[1], track_ids=[1])
+    with pytest.warns(DatasetWarning, match="leaves out track_ids"):
+        pred.save(tmp_path / "pred.json")
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        pred_plain = Predictions(labels=[1], xywh=[[0, 0, 10, 10]], scores=[0.5], image_ids=[1])
+        pred_plain.save(tmp_path / "plain.json")
+        Dataset.load(tmp_path / "gt.json").save(tmp_path / "again.json")

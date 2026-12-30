@@ -12,7 +12,7 @@ were silently wrong.
 |---|---|---|
 | Native | Each family's evaluator — `update()`, `merge()`, `compute()` — and [`Report`](../api/report.md) | Names and shapes change only in a major release |
 | Shims and existing extras | The pycocotools, lvis-api, and panopticapi surface — `COCO`, `COCOeval`, `Params`, `mask`, `LVIS`, `LVISeval`, `LVISEval`, `LVISResults`, `init_as_pycocotools()`, `init_as_lvis()`, `pq_compute`, `StreamingEval` — plus existing extras (`COCO.from_arrays`, `COCO.update_anns`, `tide_errors()`, `filter()`, `split()`, `sample()`, `stats()`, `healthcheck()`, `report()`, snake_case aliases, `browse()` as a method, and the `1.4` family-evaluator readers `results()`, `report()`, `summary_lines()`, `stats`) | Permanent on Python `1.x`. A shim matches its reference's answers, defaults, and output (raising hotcoco's error where the reference crashes or returns invalid output). Shims and existing extras do not grow new methods — each new capability lands on one surface only |
-| Preview | The `1.6` [data model](../api/data.md) (`Dataset`, `Annotations`, `Predictions`, `Image`, `Masks`, `Classes`, `Class`) and [`detection.DetectionEval`](../api/detection.md) | Not promoted by default. Names, arguments, and return shapes might change or be replaced in a minor release until MOTS and TAO tracking support or real user demand earns promotion |
+| Preview | The `1.6` [data model](../api/data.md) (`Dataset`, `Sequence`, `Annotations`, `Predictions`, `Image`, `Masks`, `Classes`, `Class`), [`hotcoco.io`](../api/io.md) tracking loaders, and [`detection.DetectionEval`](../api/detection.md) | Not promoted by default. Names, arguments, and return shapes might change or be replaced in a minor release until TAO tracking support or real user demand earns promotion |
 | Provisional | [`hotcoco.primitives`](../api/primitives.md) and [`hotcoco.metrics`](../api/metrics.md) | Public so you can build on them, and free to grow; signatures freeze only once the metric families have exercised them |
 
 `COCO` and `COCOeval` remain the stable way to evaluate detection while the `1.6`
@@ -41,11 +41,12 @@ the [changelog](https://github.com/derekallman/hotcoco/blob/main/CHANGELOG.md).
 - **New warnings, new methods, new keys.** Additions do not change what existing
   code gets back.
 - **The Rust crate's API (`pub mod data` decoupling policy).** `pyproject.toml` and
-  `crates/hotcoco/Cargo.toml` stay lockstepped on `1.x` until MOTS and TAO tracking
-  support, and minor Rust releases do not break public APIs — new Rust types use
-  private fields, `#[non_exhaustive]`, and `#[doc(hidden)]` PyO3 bridges. If that work
-  reshapes `pub mod data`, `Cargo.toml` decouples to Rust `2.0` while Python stays on
-  `1.x`.
+  `crates/hotcoco/Cargo.toml` stay lockstepped on `1.x`. Seam 1 — the open typed
+  column store (`ColumnStore`, `ColumnTable`, `ColumnData`), `GroupIndex`, and
+  `Sequence` — landed additively on `1.x` (new Rust types use private fields,
+  `#[non_exhaustive]`, and `#[doc(hidden)]` PyO3 bridges). If TAO or later tracking
+  verticals reshape `pub mod data`, `Cargo.toml` decouples to Rust `2.0` while Python
+  stays on `1.x`.
 
 A metric's value never changes in a minor release unless the old value was
 wrong against the reference, and then the changelog says so under **Fixed**.

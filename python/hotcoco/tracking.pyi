@@ -1,4 +1,4 @@
-"""Type stubs for hotcoco.tracking — HOTA, CLEAR, and Identity on MOTChallenge boxes."""
+"""Type stubs for hotcoco.tracking — HOTA, CLEAR, and Identity on MOTChallenge boxes and MOTS masks."""
 
 from __future__ import annotations
 
@@ -7,7 +7,7 @@ from typing import Any
 
 import numpy.typing as npt
 
-from . import Report
+from . import Dataset, Predictions, Report, Sequence
 
 METRIC_NAMES: list[str]
 
@@ -15,7 +15,12 @@ class TrackingEval:
     """Multi-object tracking evaluation against TrackEval's protocol."""
 
     def __init__(
-        self, benchmark: str | None = None, *, clear_threshold: float = 0.5, identity_threshold: float = 0.5
+        self,
+        benchmark: str | None = None,
+        *,
+        geometry: str | None = None,
+        clear_threshold: float = 0.5,
+        identity_threshold: float = 0.5,
     ) -> None: ...
     def update(self, name: str, gt: npt.ArrayLike, pred: npt.ArrayLike, *, num_frames: int) -> None: ...
     def update_folders(
@@ -25,9 +30,13 @@ class TrackingEval:
         *,
         seqmap: str | os.PathLike[str] | None = None,
     ) -> int: ...
+    def update_sequence(self, gt: Sequence, pred: Predictions) -> None: ...
+    def update_dataset(self, gt: Dataset, pred: Predictions) -> None: ...
     def merge(self, other: TrackingEval) -> None: ...
     @property
     def benchmark(self) -> str | None: ...
+    @property
+    def geometry(self) -> str: ...
     @property
     def clear_threshold(self) -> float: ...
     @property

@@ -9,6 +9,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- **MOTS mask tracking (`TrackingEval("MOTS")` and `geometry="mask"`).** Evaluates
+  MOTS RLE mask folders and in-memory sequences against TrackEval `MOTSChallenge`
+  (class-10 ignore merging, pre-filter disjointness and unique-id checks, strict
+  `IoA > 0.5` suppression, `sMOTA` = `sMOTSA`), deriving boxes via `Masks.to_bboxes()`
+  under `"extension"` provenance when `geometry="box"`.
+- **Sequence-backed data model and multi-class tracking.** Adds `hotcoco.Sequence`,
+  `Dataset.{sequences,sequence,from_sequences}`, `track_ids`/`frame_ids`/`sequence_names`,
+  `Masks.{from_rle_strings,to_bboxes}`, and `TrackingEval.{update_sequence,update_dataset}`
+  (parallel, atomic). Multi-class runs fill `report.per_class` and macro-average rates
+  under `"extension"`, with one result for any order of updates and for `merge()`.
+- **`Dataset.save()` and `Predictions.save()` warn (`DatasetWarning`) about tracking data**
+  the file leaves out: `sequences`, `track_ids`, `frame_ids`, and `sequence_names`.
+- **`hotcoco.io` tracking loaders.** `load_mot`, `load_mot_predictions`, `load_mots`,
+  and `load_mots_predictions` return static `Dataset` and `Predictions` types.
+- **Rust: Seam 1 column store and tracking additions.** Adds `hotcoco::io`,
+  `hotcoco::data::{ColumnStore, ColumnTable, ColumnData, ColumnEntry, ChildTable,
+  GroupIndex, GroupKey, Sequence}`, `Masks::{from_rle_strings,to_bboxes}`,
+  `TrackingGeometry`, `Benchmark::Mots`, and
+  `TrackingEval::{with_geometry,update_sequence,update_dataset,per_class_results,has_sequence}`.
 - **`hotcoco.compare_html` and `coco compare --html`** write a self-contained Cyanotype
   HTML diff comparing two detection evaluations using inline SVG, minimal vanilla JS,
   system fonts, and print-to-PDF CSS with zero optional dependencies by default. Pass
@@ -20,6 +39,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Changed
 
+- **`DetectionEval` and `TrackingEval` share Seam 1 columns and indices.**
+  `GroundTruthColumns` and `TrackTable` run on `ColumnTable` and `GroupIndex`, and
+  `TrackingEval` accepts keyword-only `geometry=` (`TrackingEval.geometry`).
 - **`coco compare` exits `2` on usage, file, input, or evaluation errors**, reserving
   exit code `1` for future CI gating.
 - **`hotcoco.integrations.CocoEvaluator` keeps `"bbox"` and `"segm"` batches columnar**

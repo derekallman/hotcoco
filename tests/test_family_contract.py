@@ -158,7 +158,17 @@ NOT_RESULT_READERS = {
         "num_classes",
         "class_names",
     },
-    "tracking": {"update", "update_folders", "merge", "benchmark", "clear_threshold", "identity_threshold"},
+    "tracking": {
+        "update",
+        "update_folders",
+        "update_sequence",
+        "update_dataset",
+        "merge",
+        "benchmark",
+        "geometry",
+        "clear_threshold",
+        "identity_threshold",
+    },
     # `classes` is the evaluator's own state: None until something fixes them.
     "detection-native": {"update", "merge", "geometry", "protocol", "classes"},
 }
@@ -308,6 +318,60 @@ def test_not_computed_is_none_in_a_report_and_minus_one_in_report():
     assert ev.report()["metrics"]["PQ_st"] == -1.0
     assert report.metrics["PQ_st"] is None
     assert report.metrics["PQ_th"] is not None
+
+
+@pytest.mark.parametrize("mode", ["mots-sequence", "mots-dataset", "mot17-sequence", "mot17-dataset"])
+def test_tracking_mots_and_typed_paths_follow_the_report_contract(mode):
+    """MOTS and typed `update_sequence`/`update_dataset` tracking runs raise
+    `RuntimeError` before update and emit a standard `Report` afterward."""
+    if mode.startswith("mots"):
+        ev = tracking.TrackingEval("MOTS")
+        mask = np.zeros((1, 8, 8), dtype=bool)
+        mask[0, 1:5, 1:5] = True
+        gt_seq = hotcoco.Sequence(
+            hotcoco.Annotations(labels=[2], masks=mask, track_ids=[1], frame_ids=[1]),
+            name="seq",
+            num_frames=1,
+            classes=[{"id": 2, "name": "pedestrian"}],
+        )
+        pred = Predictions(labels=[2], masks=mask, track_ids=[5], frame_ids=[1], scores=[0.9])
+    else:
+        ev = tracking.TrackingEval("MOT17")
+        gt_seq = hotcoco.Sequence(
+            hotcoco.Annotations(labels=[1], xywh=[[0, 0, 10, 10]], track_ids=[1], frame_ids=[1]),
+            name="seq",
+            num_frames=1,
+            classes=[{"id": 1, "name": "pedestrian"}],
+        )
+        pred = Predictions(labels=[1], xywh=[[0, 0, 10, 10]], track_ids=[5], frame_ids=[1], scores=[0.9])
+
+    for call in (ev.compute, lambda: ev.sequence_curves("seq")):
+        with pytest.raises(RuntimeError, match="before"):
+            call()
+
+    if mode.endswith("sequence"):
+        ev.update_sequence(gt_seq, pred)
+    else:
+        ds = hotcoco.Dataset.from_sequences([gt_seq])
+        if mode.startswith("mots"):
+            ds_pred = Predictions(
+                labels=[2], masks=mask, track_ids=[5], image_ids=[ds.sequences[0].frames[0].id], scores=[0.9]
+            )
+        else:
+            ds_pred = Predictions(
+                labels=[1], xywh=[[0, 0, 10, 10]], track_ids=[5], image_ids=[ds.sequences[0].frames[0].id], scores=[0.9]
+            )
+        ev.update_dataset(ds, ds_pred)
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        report = ev.compute()
+    assert type(report) is hotcoco.Report
+    assert report.task == "tracking"
+    assert report.hotcoco_version == __version__
+    assert report.provenance == "parity_verified"
+    assert report.deviations == []
+    assert len(ev.sequence_curves("seq")["HOTA"]) == 19
 
 
 def test_a_negative_mota_stays_a_number():

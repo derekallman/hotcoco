@@ -5,29 +5,33 @@ object was found in each frame, and whether it kept one identity from frame to
 frame. Three metric families divide that up — **HOTA**, **CLEAR** (MOTA,
 MOTP), and **Identity** (IDF1) — and the reference implementation published
 numbers come from is [TrackEval](https://github.com/JonathonLuiten/TrackEval).
-hotcoco computes all three from MOTChallenge rows, in memory or from a
-benchmark's folders, under TrackEval's field names, and reports them in the
-same [`EvalReport`](results.md#the-evaluation-report) shape as the other
-families.
+hotcoco computes all three from MOTChallenge rows, MOTS RLE mask files,
+in-memory folders, or [`Sequence`](../api/data.md#sequence) and
+[`Dataset`](../api/data.md#dataset) objects, under TrackEval's field names, and
+reports them in the same [`EvalReport`](results.md#the-evaluation-report) shape
+as the other families.
 
-This release covers MOTChallenge 2D boxes: MOT15, MOT16, MOT17, MOT20, and
-data of your own in the same row format. [What is not covered
-yet](#what-is-not-covered-yet) lists the rest.
+This release covers MOTChallenge 2D boxes (`MOT15`, `MOT16`, `MOT17`, `MOT20`),
+MOTS pixel masks (`MOTS`), and custom single-class or multi-class runs over
+boxes or masks. [What is not covered yet](#what-is-not-covered-yet) lists the
+rest.
 
 ## What the metrics measure
 
-Boxes are matched frame by frame by IoU, with an optimal assignment.
+Boxes or masks are matched frame by frame by IoU, with an optimal assignment.
 
 - **HOTA** is `√(DetA × AssA)`, computed at 19 localization thresholds from
   0.05 to 0.95 and averaged. **DetA** is detection accuracy,
-  `TP / (TP + FN + FP)`; **AssA** is how well matched boxes keep to one
+  `TP / (TP + FN + FP)`; **AssA** is how well matched detections keep to one
   track pair over the whole sequence, so a tracker that finds every person but
   swaps identities scores high DetA and low AssA. **LocA** is the mean IoU of
   the matches.
-- **MOTA** is `1 − (FN + FP + IDSW) / ground-truth boxes` at IoU 0.5, so it
+- **MOTA** is `1 − (FN + FP + IDSW) / ground-truth objects` at IoU 0.5, so it
   counts each identity switch once and is dominated by detection errors.
-  **MOTP** is the mean IoU of its matches.
-- **IDF1** is the F1 score of boxes matched under one track-to-track
+  **MOTP** is the mean IoU of its matches. **sMOTA** (TrackEval's key for MOTS
+  `sMOTSA`) replaces `TP` with the summed match IoU:
+  `(MOTP_sum − FP − IDSW) / (TP + FN)`.
+- **IDF1** is the F1 score of detections matched under one track-to-track
   assignment fixed for the whole sequence: a tracker gets credit only for the
   frames where it follows the ground-truth track it was assigned to.
 
@@ -147,31 +151,154 @@ TrackEval seqmap — a header line, then one sequence name per line — as
 whitespace-separated on a line with no comma. A missing folder or file raises
 `FileNotFoundError` naming it.
 
+## Evaluate MOTS masks
+
+MOTS uses TrackEval's `MOTSChallenge` layout — `{gt_folder}/{seq}/gt/gt.txt`
+beside `{gt_folder}/{seq}/seqinfo.ini`, and `{pred_folder}/{seq}.txt` — with
+space-delimited 6-column rows: `frame id class_id img_height img_width rle`.
+There is no `conf` or `visibility` column; `rle` is a COCO compressed LEB128
+RLE string.
+
+`TrackingEval("MOTS")` defaults to `geometry="mask"` and evaluates through
+either `update_folders` or [`hotcoco.io`](../api/io.md):
+
+```python
+from hotcoco import io
+from hotcoco.tracking import TrackingEval
+
+# Option 1: load into Dataset and Predictions first
+gt = io.load_mots("data/gt/mots/MOTS-train")
+pred = io.load_mots_predictions("data/trackers/mots/MyTracker/data", gt=gt)
+
+ev = TrackingEval("MOTS")
+ev.update_dataset(gt, pred)
+report = ev.compute()
+
+# Option 2: evaluate folders directly
+ev_folders = TrackingEval("MOTS")
+ev_folders.update_folders(
+    "data/gt/mots/MOTS-train",
+    "data/trackers/mots/MyTracker/data",
+)
+```
+
+Both paths run the same checks and produce identical numbers. Pass
+`geometry="box"` to `TrackingEval("MOTS", geometry="box")` to derive tight
+bounding boxes from the masks with [`Masks.to_bboxes`](../api/data.md#masks);
+that run marks `provenance` as `"extension"` because TrackEval's MOTS
+benchmark evaluates pixel masks.
+
+## Evaluate `Sequence` and `Dataset` objects
+
+For in-memory masks or boxes, build a [`Sequence`](../api/data.md#sequence)
+from [`Annotations`](../api/data.md#annotations) carrying `track_ids` and
+`frame_ids` (1-based `1..=num_frames`), and pass it to `update_sequence` or
+combine sequences with `Dataset.from_sequences` for parallel evaluation with
+`update_dataset`:
+
+```python
+import numpy as np
+from hotcoco import Annotations, Dataset, Masks, Predictions, Sequence
+from hotcoco.tracking import TrackingEval
+
+gt_anns = Annotations(
+    labels=[2, 2],
+    masks=Masks.from_rle_strings(["...", "..."], [(480, 640), (480, 640)]),
+    track_ids=[1, 1],
+    frame_ids=[1, 2],
+)
+seq = Sequence(
+    gt_anns,
+    name="seq-01",
+    num_frames=2,
+    classes=[{"id": 2, "name": "pedestrian"}],
+)
+gt = Dataset.from_sequences([seq])
+
+pred = Predictions(
+    labels=[2, 2],
+    masks=...,
+    track_ids=[7, 7],
+    frame_ids=[1, 2],
+    image_ids=[img.id for img in seq.frames],
+)
+
+ev = TrackingEval(geometry="mask")
+ev.update_dataset(gt, pred)
+report = ev.compute()
+report.per_class["pedestrian"]["HOTA"]
+```
+
+Predictions passed to `update_dataset` route to sequences by
+`(sequence_names, frame_ids)` when both columns are present (rows for
+sequences absent from `gt` are ignored, matching `update_folders`), or by
+`image_ids` mapped through each sequence's frames. `update_dataset` is
+atomic: if any sequence fails validation, nothing is kept.
+
+When `benchmark=None` and ground truth has multiple non-crowd classes,
+`TrackingEval` evaluates every class separately and fills `report.per_class`.
+Because TrackEval evaluates each class independently
+(`should_classes_combine=False`), multi-class runs macro-average rate and score
+metrics across classes in `report.metrics`, `report.per_group`, and
+`report.curves` (while summing object and ID counts) under `"extension"`
+provenance.
+
+The evaluated classes are the ones in the sequences' class lists. A sequence
+without a list adds the classes it has ordinary (non-crowd) ground truth for. A
+prediction of a class that is evaluated is a false positive in every sequence,
+including one with no ground truth of that class. The order in which you add
+sequences does not change the result.
+
+- **A listed class with no rows counts in the average**, with scores of 0, as
+  in TrackEval's class average over a whole run. `report.per_group` averages
+  each sequence the same way. List only the classes you want averaged.
+- **An ignore row (`crowd=True`) covers its own class** if the sequence's list
+  has that class, or, with no list, if the sequence has ordinary ground truth of
+  it. Otherwise it covers every class. To make a label such as MOTS class 10 an
+  ignore region for every class, leave it out of `classes`.
+
 ## What each benchmark setting cleans up
 
-MOTChallenge evaluates pedestrians only, and its ground truth carries rows that
-are not meant to be scored. A `benchmark` applies TrackEval's clean-up for that
-benchmark before matching:
+MOTChallenge and MOTS evaluate pedestrians only, and their ground truth carries
+rows that are not meant to be scored. A `benchmark` applies TrackEval's
+clean-up for that benchmark before matching:
 
 | `benchmark` | Ground truth evaluated | Predictions removed | Errors |
 |---|---|---|---|
-| `None` (the default) | every row | none | none from the class column, which is not read |
+| `None` (the default) | every non-crowd row per class | none | none from the class column; mask runs require non-overlapping, same-size masks per frame |
 | `"MOT15"` | rows whose `conf` is not 0 | none | a prediction class above 1 |
 | `"MOT16"`, `"MOT17"` | rows whose `conf` is not 0 and whose class is 1, pedestrian | a prediction matched to a distractor: a person on a vehicle (2), a static person (7), a distractor (8), or a reflection (12) | a prediction class above 1; a ground-truth class outside 1 to 13 in a frame with predictions |
 | `"MOT20"` | as MOT17 | as MOT17, and a prediction matched to a non-motorized vehicle (6) | as MOT17 |
+| `"MOTS"` | class 2 (`pedestrian`); class 10 (`ignore`) masks merge per frame into an ignore region | unmatched predictions with `IoA > 0.5` against the merged ignore region | overlapping masks in any frame (same class, cross-class, or ground truth overlapping ignore), duplicate `track_id` across non-ignore classes in one frame, mismatched mask sizes in one frame, invalid RLE counts, or frames outside `1..num_frames` |
 
 `conf` is truncated toward zero first, as TrackEval reads it, so `0.5` also
-means "do not evaluate". A prediction on a "do not evaluate" pedestrian stays,
+means "do not evaluate". In a [`Sequence`](../api/data.md#sequence), `crowd=True`
+says the same for `"MOT15"` to `"MOT20"`; the row still needs a `track_id`. A prediction on a "do not evaluate" pedestrian stays,
 as a false positive. The match to a distractor is an optimal assignment at IoU
 0.5 over every ground-truth row in the frame, whatever its class.
 
-Use `None` for a dataset of your own. It is TrackEval with its clean-up off,
-with two differences on input TrackEval refuses: ground truth may have 6
-columns, and a prediction class above 1 is not an error. TrackEval with its
-clean-up off still drops ground truth whose `conf` is 0; `None` evaluates
-those rows, so drop them first to compare with that setting. A run that kept
-one says so: the report's `deviations` has an entry, `compute()` warns, and
-its provenance is `"extension"`.
+Use `None` for a dataset of your own. On MOTChallenge array inputs, it is
+TrackEval with its clean-up off, with two differences on input TrackEval
+refuses: ground truth may have 6 columns, and a prediction class above 1 is
+not an error. TrackEval with its clean-up off still drops ground truth whose
+`conf` is 0; `None` evaluates those rows, so drop them first to compare with
+that setting. A run that kept one says so: the report's `deviations` has an
+entry, `compute()` warns, and its provenance is `"extension"`.
+
+Under `"MOTS"`, ignore-region merging, mask disjointness, and per-frame
+unique-id checks run across **all raw rows before filtering to class `2`**. Two
+overlapping ignore regions (`class_id == 10`, which can carry `-1` or shared ids)
+are valid and merge into one mask, while two overlapping detections of
+different classes or a detection overlapping the ignore region raise
+`ValueError`. Unmatched predictions are suppressed only when `IoA > 0.5`
+strictly: an unmatched prediction with `IoA == 0.5` stays as a false positive,
+a matched prediction touching an ignore region stays, and a tracker id whose
+only detections are suppressed no longer counts toward `IDs`.
+
+Unlike TrackEval (which decodes single-mask RLEs lazily and raises an
+`AssertionError` when masks in the same frame differ in size and overlap),
+hotcoco validates compressed LEB128 RLE counts upfront and raises `ValueError`
+for malformed RLEs or mismatched mask dimensions within a frame.
 
 Under every setting, predictions may have 6 columns, where TrackEval needs 7,
 and malformed rows raise `ValueError`, naming the sequence, where TrackEval
@@ -189,6 +316,7 @@ too, as they are errors in TrackEval.
 report = ev.compute()
 report.metrics                      # the combined run: {"HOTA": 0.5257, "MOTA": 0.5714, "IDF1": 0.6154, "IDSW": 2.0, ...}
 report.per_group["walk-01"]         # the same 44 fields for one sequence, plus "Frames"
+report.per_class                    # per-class 44 fields for MOTS and Sequence/Dataset runs
 report.curves                       # {"alphas": array([0.05, ..., 0.95]), "HOTA": array([...]), ...}
 ev.sequence_curves("walk-01")       # one sequence's curves
 report.provenance                   # "parity_verified"
@@ -212,27 +340,25 @@ not inherit those values.
 
 Each sequence is evaluated when it is added, and only its result is kept. An
 evaluator pickles, and two evaluators over different sequences merge into the
-result of one evaluator over all of them:
+result of one evaluator over all of them, multi-class runs included:
 
 ```python
 a, b = TrackingEval("MOT17"), TrackingEval("MOT17")
 a.update_folders(gt_root, pred_root, seqmap="half-a.txt")      # on one machine
 b.update_folders(gt_root, pred_root, seqmap="half-b.txt")      # on another, pickled back
-a.merge(b)                          # ValueError on a different benchmark or threshold, or a shared sequence
+a.merge(b)                          # ValueError on a different benchmark, geometry, or threshold, or a shared sequence
 a.compute()
 ```
 
 ## What is not covered yet
 
-The first release of the family is MOTChallenge 2D boxes. Not in it:
+The tracking family covers MOTChallenge 2D boxes and MOTS pixel masks. Not in
+it yet:
 
-- **MOTS** — mask tracking and its ignore regions.
-- **TAO and COCO-video JSON** — no `video_id`, `frame_index`, or `track_id` on
-  a COCO record yet; tracks are read from MOTChallenge rows only.
-- **Per-class evaluation** and class averaging. With a benchmark, only
-  pedestrians are scored; without one, every row is one class.
-- **KITTI, BDD100K, and the other TrackEval datasets**, each of which has its
-  own clean-up rules.
+- **TAO and YouTube-VIS JSON** — TrackMAP, federated video classes, and
+  COCO-video JSON loaders.
+- **KITTI (`KittiMOTS` 0-based frames), BDD100K, and the other TrackEval
+  datasets**, each of which has its own clean-up rules.
 - **TrackMAP, VACE, IDEucl, and J&F.**
 - **A CLI subcommand.** `coco` and `coco-eval` have none for tracking.
 
@@ -243,7 +369,7 @@ has what comes next.
 
 Every field TrackEval's HOTA, CLEAR, Identity, and Count metrics report — per
 threshold, per sequence, and combined — is compared with TrackEval's own
-output on synthetic MOTChallenge sequences built to exercise each rule on this
-page, and every number matches to the bit. There is no run on real MOT17 data
-yet. [Tracking parity](../benchmarks.md#tracking) has what is compared and
-how.
+output on synthetic MOTChallenge box sequences and synthetic MOTS mask
+sequences built to exercise each rule on this page, and every number matches
+to the bit. There is no run on real MOT17 or MOTSChallenge data yet.
+[Tracking parity](../benchmarks.md#tracking) has what is compared and how.

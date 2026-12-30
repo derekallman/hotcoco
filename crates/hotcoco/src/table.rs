@@ -16,10 +16,9 @@ use std::ops::Range;
 
 use rayon::prelude::*;
 
-use crate::primitives::sim::ForkSafe;
-
 use crate::coco::box_area;
-use crate::primitives::sim::worth_parallel;
+use crate::data::{ColumnData, ColumnTable, cols};
+use crate::primitives::sim::{ForkSafe, worth_parallel};
 use crate::types::Annotation;
 
 /// One `[x, y, w, h]` box per row, or none for a row whose annotation has no
@@ -65,15 +64,6 @@ impl BoxColumn {
             _ => Some(self.xywh[i]),
         }
     }
-
-    /// The boxes of a run of rows, of a column with a box on every row.
-    pub(crate) fn slice(&self, rows: Range<usize>) -> &[[f64; 4]] {
-        assert!(
-            self.missing.is_none(),
-            "a column with rows that lack a box has no slice of boxes"
-        );
-        &self.xywh[rows]
-    }
 }
 
 /// One row of a [`TrackTable`] as a loader reads it, before the rows are
@@ -89,9 +79,56 @@ pub(crate) struct TrackRow {
     pub(crate) conf: f64,
 }
 
+/// Column inputs for building a [`TrackTable`] directly from Seam 1 columns
+/// (box and/or mask geometry).
+pub(crate) struct TrackColumns {
+    /// 0-based frame index (`0..num_frames`) per row.
+    pub(crate) frame_ids: Vec<usize>,
+    /// Original track id per row.
+    pub(crate) track_ids: Vec<u64>,
+    /// Raw class id per row.
+    pub(crate) classes: Vec<i64>,
+    /// Confidence per row.
+    pub(crate) confs: Vec<f64>,
+    /// Optional `[x, y, w, h]` boxes.
+    pub(crate) boxes: Option<Vec<[f64; 4]>>,
+}
+
+/// Stable counting sort of `frame_ids` in `0..num_frames`, returning
+/// `(frame_start, order)` where `frame_start` has length `num_frames + 1`.
+fn counting_sort_frames(
+    num_frames: usize,
+    frame_ids: impl Iterator<Item = usize> + Clone,
+    n: usize,
+) -> Option<(Vec<usize>, Vec<usize>)> {
+    let alloc_usize = |len: usize| {
+        let mut v: Vec<usize> = Vec::new();
+        v.try_reserve_exact(len).ok().map(|()| v)
+    };
+    let mut frame_start = alloc_usize(num_frames.checked_add(1)?)?;
+    frame_start.resize(num_frames + 1, 0);
+    for f in frame_ids.clone() {
+        if f >= num_frames {
+            return None;
+        }
+        frame_start[f + 1] += 1;
+    }
+    for f in 0..num_frames {
+        frame_start[f + 1] += frame_start[f];
+    }
+    let mut next = alloc_usize(frame_start.len())?;
+    next.extend_from_slice(&frame_start);
+    let mut order = vec![0usize; n];
+    for (i, f) in frame_ids.enumerate() {
+        order[next[f]] = i;
+        next[f] += 1;
+    }
+    Some((frame_start, order))
+}
+
 /// One side of one tracking sequence — its ground truth or its predictions:
-/// a box per row, grouped by frame, with each frame's rows in one contiguous
-/// run in the order they were given.
+/// backed by Seam 1's [`ColumnTable`], grouped stably by frame with dense
+/// `O(1)` `frame_start` offsets.
 ///
 /// Track ids are renumbered `0..num_tracks` once, when the table is built,
 /// in ascending order of the ids given, as TrackEval renumbers them: HOTA and
@@ -99,17 +136,16 @@ pub(crate) struct TrackRow {
 /// predicted track, indexed by the new numbers. Clean-up is a smaller table
 /// ([`filter`](Self::filter)), renumbered again, so an evaluation reads a
 /// raw table and a cleaned one the same way.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(crate) struct TrackTable {
-    boxes: BoxColumn,
+    table: ColumnTable,
+    /// Frame `f`'s rows are `frame_start[f]..frame_start[f + 1]`.
+    frame_start: Vec<usize>,
     /// Each row's track, renumbered.
     track: Vec<usize>,
     /// The id each renumbered track was given: `ids[track[i]]` is row `i`'s.
     ids: Vec<u64>,
-    class: Vec<i64>,
-    conf: Vec<f64>,
-    /// Frame `f`'s rows are `frame_start[f]..frame_start[f + 1]`.
-    frame_start: Vec<usize>,
+    num_frames: usize,
 }
 
 impl TrackTable {
@@ -120,94 +156,115 @@ impl TrackTable {
     /// the frame count is a caller's, and `vec!` answers a size past `usize`
     /// by wrapping, and one the system refuses by aborting.
     pub(crate) fn new(num_frames: usize, rows: &[TrackRow]) -> Option<Self> {
-        let offsets = |len: usize| {
-            let mut v: Vec<usize> = Vec::new();
-            v.try_reserve_exact(len).ok().map(|()| v)
-        };
-        let mut frame_start = offsets(num_frames.checked_add(1)?)?;
-        frame_start.resize(num_frames + 1, 0);
-        for r in rows {
-            frame_start[r.frame + 1] += 1;
+        let (frame_start, order) =
+            counting_sort_frames(num_frames, rows.iter().map(|r| r.frame), rows.len())?;
+        let n = rows.len();
+        let mut frame_ids = Vec::with_capacity(n);
+        let mut track_ids = Vec::with_capacity(n);
+        let mut xywh = Vec::with_capacity(n);
+        let mut classes = Vec::with_capacity(n);
+        let mut confs = Vec::with_capacity(n);
+        for &idx in &order {
+            let r = rows[idx];
+            frame_ids.push(r.frame as u64);
+            track_ids.push(r.id);
+            xywh.push(r.xywh);
+            classes.push(r.class);
+            confs.push(r.conf);
         }
-        for f in 0..num_frames {
-            frame_start[f + 1] += frame_start[f];
+        let mut table = ColumnTable::new(n);
+        let _ = table.insert_full(cols::FRAME_ID, ColumnData::U64(frame_ids));
+        let _ = table.insert_full(cols::TRACK_ID, ColumnData::U64(track_ids));
+        let _ = table.insert_full(cols::BBOX, ColumnData::Boxes(xywh));
+        let _ = table.insert_full(cols::RAW_CLASS_ID, ColumnData::I64(classes));
+        let _ = table.insert_full(cols::CONF, ColumnData::F64(confs));
+        Some(Self::from_grouped_table(num_frames, frame_start, table))
+    }
+
+    /// Builds a [`TrackTable`] from Seam 1 columns and returns the stable
+    /// frame-grouping permutation `order` so callers holding separate `Vec<Rle>`
+    /// slices can reorder them once without duplicating a `Masks` column.
+    pub(crate) fn from_columns_with_order(
+        num_frames: usize,
+        cols_in: TrackColumns,
+    ) -> Option<(Self, Vec<usize>)> {
+        let n = cols_in.frame_ids.len();
+        if cols_in.track_ids.len() != n
+            || cols_in.classes.len() != n
+            || cols_in.confs.len() != n
+            || cols_in.boxes.as_ref().is_some_and(|b| b.len() != n)
+        {
+            return None;
         }
-        let mut next = offsets(frame_start.len())?;
-        next.extend_from_slice(&frame_start);
-        let mut order = vec![0usize; rows.len()];
-        for (i, r) in rows.iter().enumerate() {
-            order[next[r.frame]] = i;
-            next[r.frame] += 1;
+        let (frame_start, order) =
+            counting_sort_frames(num_frames, cols_in.frame_ids.iter().copied(), n)?;
+
+        let frame_ids: Vec<u64> = order.iter().map(|&i| cols_in.frame_ids[i] as u64).collect();
+        let track_ids: Vec<u64> = order.iter().map(|&i| cols_in.track_ids[i]).collect();
+        let classes: Vec<i64> = order.iter().map(|&i| cols_in.classes[i]).collect();
+        let confs: Vec<f64> = order.iter().map(|&i| cols_in.confs[i]).collect();
+
+        let mut table = ColumnTable::new(n);
+        let _ = table.insert_full(cols::FRAME_ID, ColumnData::U64(frame_ids));
+        let _ = table.insert_full(cols::TRACK_ID, ColumnData::U64(track_ids));
+        let _ = table.insert_full(cols::RAW_CLASS_ID, ColumnData::I64(classes));
+        let _ = table.insert_full(cols::CONF, ColumnData::F64(confs));
+        if let Some(boxes) = cols_in.boxes {
+            let gathered: Vec<[f64; 4]> = order.iter().map(|&i| boxes[i]).collect();
+            let _ = table.insert_full(cols::BBOX, ColumnData::Boxes(gathered));
         }
-        Some(Self::from_order(rows.len(), frame_start, |k| {
-            rows[order[k]]
-        }))
+        Some((
+            Self::from_grouped_table(num_frames, frame_start, table),
+            order,
+        ))
     }
 
     /// The rows where `keep` is true, still grouped by frame, renumbered
     /// over the tracks that keep a row.
     pub(crate) fn filter(&self, keep: &[bool]) -> Self {
         assert_eq!(keep.len(), self.len(), "one keep flag per row");
-        let mut frame_start = Vec::with_capacity(self.frame_start.len());
-        frame_start.push(0);
         let mut kept = Vec::with_capacity(keep.iter().filter(|&&k| k).count());
-        for f in 0..self.num_frames() {
+        let mut frame_start = Vec::with_capacity(self.num_frames + 1);
+        frame_start.push(0);
+        for f in 0..self.num_frames {
             kept.extend(self.frame(f).filter(|&i| keep[i]));
             frame_start.push(kept.len());
         }
-        let xywh = self.boxes.slice(0..self.len());
-        Self::from_order(kept.len(), frame_start, |k| {
-            let i = kept[k];
-            TrackRow {
-                frame: 0,
-                id: self.ids[self.track[i]],
-                xywh: xywh[i],
-                class: self.class[i],
-                conf: self.conf[i],
-            }
-        })
+        let table = self
+            .table
+            .select(&kept)
+            .expect("kept indices came from 0..self.len()");
+        Self::from_grouped_table(self.num_frames, frame_start, table)
     }
 
-    /// The columns of `n` rows already in frame order, `row(k)` the `k`-th,
-    /// with the ids renumbered. A row's `frame` is not read: `frame_start`
-    /// says where each frame's run is.
-    fn from_order(n: usize, frame_start: Vec<usize>, row: impl Fn(usize) -> TrackRow) -> Self {
-        let mut ids: Vec<u64> = (0..n).map(|k| row(k).id).collect();
+    fn from_grouped_table(num_frames: usize, frame_start: Vec<usize>, table: ColumnTable) -> Self {
+        let track_ids = table.u64_col(cols::TRACK_ID).unwrap_or(&[]);
+        let mut ids = track_ids.to_vec();
         ids.sort_unstable();
         ids.dedup();
-        let (mut track, mut xywh, mut class, mut conf) = (
-            Vec::with_capacity(n),
-            Vec::with_capacity(n),
-            Vec::with_capacity(n),
-            Vec::with_capacity(n),
-        );
-        for k in 0..n {
-            let r = row(k);
-            track.push(ids.binary_search(&r.id).expect("every id was collected"));
-            xywh.push(r.xywh);
-            class.push(r.class);
-            conf.push(r.conf);
-        }
+        let track = track_ids
+            .iter()
+            .map(|id| ids.binary_search(id).expect("every id was collected"))
+            .collect();
         TrackTable {
-            boxes: BoxColumn::full(xywh),
+            table,
+            frame_start,
             track,
             ids,
-            class,
-            conf,
-            frame_start,
+            num_frames,
         }
     }
 
     pub(crate) fn len(&self) -> usize {
-        self.track.len()
+        self.table.len()
     }
 
     pub(crate) fn is_empty(&self) -> bool {
-        self.track.is_empty()
+        self.table.is_empty()
     }
 
     pub(crate) fn num_frames(&self) -> usize {
-        self.frame_start.len() - 1
+        self.num_frames
     }
 
     pub(crate) fn num_tracks(&self) -> usize {
@@ -216,11 +273,21 @@ impl TrackTable {
 
     /// The rows of frame `f`, counted from 0.
     pub(crate) fn frame(&self, f: usize) -> Range<usize> {
-        self.frame_start[f]..self.frame_start[f + 1]
+        let start = self.frame_start[f];
+        let end = self.frame_start[f + 1];
+        if start == end { 0..0 } else { start..end }
     }
 
     pub(crate) fn boxes(&self, rows: Range<usize>) -> &[[f64; 4]] {
-        self.boxes.slice(rows)
+        let (boxes, missing) = self
+            .table
+            .boxes_col(cols::BBOX)
+            .expect("TrackTable has a box column");
+        assert!(
+            missing.is_none(),
+            "a column with rows that lack a box has no slice of boxes"
+        );
+        &boxes[rows]
     }
 
     /// The renumbered tracks of a run of rows.
@@ -234,11 +301,13 @@ impl TrackTable {
     }
 
     pub(crate) fn class(&self, i: usize) -> i64 {
-        self.class[i]
+        self.table
+            .i64_col(cols::RAW_CLASS_ID)
+            .expect("TrackTable has raw_class_id")[i]
     }
 
     pub(crate) fn conf(&self, i: usize) -> f64 {
-        self.conf[i]
+        self.table.f64_col(cols::CONF).expect("TrackTable has conf")[i]
     }
 
     /// How many rows each renumbered track has: the frames it is in, once
@@ -594,7 +663,7 @@ mod tests {
         let t = TrackTable::new(3, &[row(2, 40, 0.0), row(0, 7, 1.0), row(2, 7, 2.0)])
             .expect("four frame offsets");
         assert_eq!((t.len(), t.num_frames(), t.num_tracks()), (3, 3, 2));
-        assert_eq!((t.frame(0), t.frame(1), t.frame(2)), (0..1, 1..1, 1..3));
+        assert_eq!((t.frame(0), t.frame(1), t.frame(2)), (0..1, 0..0, 1..3));
         assert_eq!(t.tracks(0..3), &[0, 1, 0]);
         assert_eq!(t.boxes(1..3)[0][0], 0.0, "frame 2 keeps the order given");
         assert_eq!(t.track_lengths(), vec![2, 1]);
@@ -603,5 +672,37 @@ mod tests {
         assert_eq!((f.frame(0), f.frame(2)), (0..1, 1..2));
         assert_eq!((f.num_tracks(), f.id_of(0)), (1, 7));
         assert_eq!(f.boxes(1..2)[0][0], 2.0);
+    }
+
+    #[test]
+    fn from_columns_groups_stably_and_returns_permutation() {
+        let (t, order) = TrackTable::from_columns_with_order(
+            3,
+            TrackColumns {
+                frame_ids: vec![2, 0, 2],
+                track_ids: vec![10, 5, 11],
+                classes: vec![1, 10, 1],
+                confs: vec![0.9, 1.0, 0.8],
+                boxes: Some(vec![
+                    [1.0, 1.0, 2.0, 2.0],
+                    [0.0, 0.0, 1.0, 1.0],
+                    [3.0, 3.0, 1.0, 1.0],
+                ]),
+            },
+        )
+        .expect("valid columns");
+        assert_eq!(order, vec![1, 0, 2]);
+        assert_eq!(t.frame(0), 0..1);
+        assert_eq!(t.frame(1), 0..0);
+        assert_eq!(t.frame(2), 1..3);
+        assert_eq!(t.boxes(0..1)[0], [0.0, 0.0, 1.0, 1.0]);
+        assert_eq!(t.boxes(1..2)[0], [1.0, 1.0, 2.0, 2.0]);
+        assert_eq!(t.boxes(2..3)[0], [3.0, 3.0, 1.0, 1.0]);
+
+        let filtered = t.filter(&[false, true, false]);
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered.frame(0), 0..0);
+        assert_eq!(filtered.frame(2), 0..1);
+        assert_eq!(filtered.id_of(0), 10);
     }
 }

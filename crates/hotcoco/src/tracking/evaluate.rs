@@ -16,6 +16,8 @@
 //!
 //! Identity keeps the reference's `(G + T)²` assignment.
 
+use std::ops::Range;
+
 use rustc_hash::FxHashMap;
 
 use crate::metrics::sum::buffered_pairwise_sum;
@@ -24,11 +26,14 @@ use crate::metrics::tracking::{
     IdentityResult, NUM_ALPHAS, association_scores, fragmentations, hota_alphas, track_coverage,
 };
 use crate::primitives::assign::lsap;
-use crate::primitives::sim::{bbox_iou_corners_flat, iou_from_weights};
+use crate::primitives::sim::{
+    MaskBatch, bbox_iou_corners_flat, iou_from_weights, mask_iou_with_batch,
+};
 use crate::table::TrackTable;
+use crate::types::Rle;
 
-use super::TrackingResult;
 use super::preprocess::EPS;
+use super::{TrackingGeometry, TrackingResult};
 
 /// CLEAR's score for continuing the previous frame's match: more than any
 /// IoU, so continuity decides first and IoU breaks ties.
@@ -37,10 +42,80 @@ const CONTINUITY_BONUS: f64 = 1000.0;
 /// The cost Identity's assignment puts on a pairing that is not allowed.
 const FORBIDDEN: f64 = 1e10;
 
-/// Every metric of one cleaned sequence.
+/// Early-return result for an empty sequence (or a class absent from a sequence).
+pub(super) fn evaluate_empty(num_frames: usize) -> TrackingResult {
+    TrackingResult {
+        hota: HotaResult::from_counts(
+            [0; NUM_ALPHAS],
+            [0; NUM_ALPHAS],
+            [0; NUM_ALPHAS],
+            [AssociationScores::default(); NUM_ALPHAS],
+            [0.0; NUM_ALPHAS],
+        ),
+        clear: ClearResult::unmatched(0, 0, 0),
+        identity: IdentityCounts {
+            idtp: 0,
+            idfn: 0,
+            idfp: 0,
+        }
+        .scores(),
+        count: CountResult::new(0, 0, 0, 0, num_frames as u64),
+    }
+}
+
+/// Every metric of one cleaned sequence (2D boxes).
 pub(super) fn evaluate(
     gt: &TrackTable,
     pred: &TrackTable,
+    clear_threshold: f64,
+    identity_threshold: f64,
+) -> TrackingResult {
+    evaluate_with_geometry(
+        gt,
+        None,
+        pred,
+        None,
+        TrackingGeometry::Box,
+        clear_threshold,
+        identity_threshold,
+    )
+}
+
+/// Shared per-sequence evaluation state so HOTA's two passes reuse the same
+/// decoded mask batch and crowd-flag buffer across frames.
+struct FrameEvalContext<'a> {
+    gt: &'a TrackTable,
+    gt_rles: Option<&'a [Rle]>,
+    pred: &'a TrackTable,
+    pred_rles: Option<&'a [Rle]>,
+    geometry: TrackingGeometry,
+    mask_batch: MaskBatch,
+    crowd_buf: Vec<bool>,
+}
+
+impl FrameEvalContext<'_> {
+    /// Computes the `[ng x np]` similarity matrix for one frame according to `self.geometry`.
+    fn frame_sim(&mut self, g: Range<usize>, p: Range<usize>) -> Vec<f64> {
+        match self.geometry {
+            TrackingGeometry::Box => bbox_iou_corners_flat(self.gt.boxes(g), self.pred.boxes(p)),
+            TrackingGeometry::Mask => {
+                let g_rles = &self.gt_rles.expect("mask geometry requires gt_rles")[g];
+                let p_rles = &self.pred_rles.expect("mask geometry requires pred_rles")[p];
+                self.crowd_buf.clear();
+                self.crowd_buf.resize(p_rles.len(), false);
+                mask_iou_with_batch(&mut self.mask_batch, g_rles, p_rles, &self.crowd_buf)
+            }
+        }
+    }
+}
+
+/// Every metric of one cleaned sequence under `geometry` (`Box` or `Mask`).
+pub(super) fn evaluate_with_geometry(
+    gt: &TrackTable,
+    gt_rles: Option<&[Rle]>,
+    pred: &TrackTable,
+    pred_rles: Option<&[Rle]>,
+    geometry: TrackingGeometry,
     clear_threshold: f64,
     identity_threshold: f64,
 ) -> TrackingResult {
@@ -78,6 +153,15 @@ pub(super) fn evaluate(
     let mut soft = vec![0.0f64; tracks.cells()];
     let mut id_matches = vec![0u64; tracks.cells()];
     let mut clear = ClearPass::new(gt.num_tracks(), clear_threshold);
+    let mut ctx = FrameEvalContext {
+        gt,
+        gt_rles,
+        pred,
+        pred_rles,
+        geometry,
+        mask_batch: MaskBatch::default(),
+        crowd_buf: Vec::new(),
+    };
     for f in 0..num_frames {
         let (g, p) = (gt.frame(f), pred.frame(f));
         let (gids, pids) = (gt.tracks(g.clone()), pred.tracks(p.clone()));
@@ -85,7 +169,7 @@ pub(super) fn evaluate(
             clear.empty_frame(gids.len(), pids.len());
             continue;
         }
-        let sim = bbox_iou_corners_flat(gt.boxes(g), pred.boxes(p));
+        let sim = ctx.frame_sim(g, p);
         add_soft_matches(&sim, gids, pids, &tracks, &mut soft);
         for (i, &gt_track) in gids.iter().enumerate() {
             for (j, &pred_track) in pids.iter().enumerate() {
@@ -99,7 +183,7 @@ pub(super) fn evaluate(
     }
 
     TrackingResult {
-        hota: hota_second_pass(gt, pred, &tracks, soft),
+        hota: hota_second_pass(&mut ctx, &tracks, soft),
         clear: clear.finish(&tracks.gt_dets, num_frames),
         identity: identity(&tracks, &id_matches, n_gt),
         count,
@@ -168,8 +252,7 @@ fn add_soft_matches(
 /// HOTA's second pass: each frame matched once on `alignment × similarity`,
 /// the match counted at every threshold its similarity clears.
 fn hota_second_pass(
-    gt: &TrackTable,
-    pred: &TrackTable,
+    ctx: &mut FrameEvalContext<'_>,
     tracks: &Tracks,
     mut soft: Vec<f64>,
 ) -> HotaResult {
@@ -197,9 +280,9 @@ fn hota_second_pass(
     // Per matched track pair, how many frames it matched in at each
     // threshold: the sparse form of TrackEval's 19 dense grids.
     let mut grid: FxHashMap<usize, [u64; NUM_ALPHAS]> = FxHashMap::default();
-    for f in 0..gt.num_frames() {
-        let (g, p) = (gt.frame(f), pred.frame(f));
-        let (gids, pids) = (gt.tracks(g.clone()), pred.tracks(p.clone()));
+    for f in 0..ctx.gt.num_frames() {
+        let (g, p) = (ctx.gt.frame(f), ctx.pred.frame(f));
+        let (gids, pids) = (ctx.gt.tracks(g.clone()), ctx.pred.tracks(p.clone()));
         if gids.is_empty() || pids.is_empty() {
             for a in 0..NUM_ALPHAS {
                 fn_[a] += gids.len() as u64;
@@ -208,7 +291,7 @@ fn hota_second_pass(
             continue;
         }
         let (ng, np) = (gids.len(), pids.len());
-        let sim = bbox_iou_corners_flat(gt.boxes(g), pred.boxes(p));
+        let sim = ctx.frame_sim(g, p);
         let mut score = Vec::with_capacity(sim.len());
         for &gt_track in gids {
             for &pred_track in pids {

@@ -14,24 +14,24 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use numpy::{PyArray1, PyUntypedArray, PyUntypedArrayMethods};
+use numpy::{PyArray1, PyArrayDescrMethods, PyUntypedArray, PyUntypedArrayMethods};
 use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
-use pyo3::types::{PyBytes, PyDict, PyList, PySlice, PyString, PyTuple};
+use pyo3::types::{PyByteArray, PyBytes, PyDict, PyList, PyMemoryView, PySlice, PyString, PyTuple};
 
 use hotcoco_core::data::{
-    Annotations, Class, ClassFilter, Classes, Column, Dataset, Masks, ObjectColumns, ObjectFilter,
-    Predictions, RecordKeys,
+    Annotations, Class, ClassFilter, Classes, Column, ColumnData, Dataset, Masks, ObjectColumns,
+    ObjectFilter, Predictions, RecordKeys, Sequence, cols,
 };
 use hotcoco_core::{Annotation, BoxFormat, Category, Error, GroundTruthColumns};
 
 use crate::convert::{
-    NameList, RleDict, as_array, bool_vec, boxes_arg, count_arg, dataset_stats_to_py, dict_list,
-    extra_to_py, extract_int, f64_vec, field_error, flag_vec, is_bool, keypoints_arg, mask_stack,
-    py_to_keyed_dataset, py_to_record, py_to_segmentation, record_list, record_to_py, shaped_array,
-    type_name, u64_vec, with_context,
+    Layout, NameList, RleDict, as_array, bool_vec, boxes_arg, count_arg, dataset_stats_to_py,
+    dict_list, extra_to_py, extract_int, f64_vec, field_error, flag_vec, is_bool, keypoints_arg,
+    mask_stack, numpy_array, py_to_category, py_to_keyed_dataset, py_to_record, py_to_segmentation,
+    record_list, record_to_py, shaped_array, type_name, u64_vec, with_context,
 };
-use crate::{serde_to_py, to_pyerr, warn_on_load};
+use crate::{DatasetWarning, serde_to_py, to_pyerr, warn, warn_on_load};
 
 // ---------------------------------------------------------------------------
 // Shared helpers
@@ -58,6 +58,25 @@ fn reduce<'py, T: pyo3::PyClass, A: IntoPyObject<'py>>(
 ) -> PyResult<Bound<'py, PyAny>> {
     let restore = slf.as_any().get_type().getattr("_from_json")?;
     (restore, args).into_pyobject(slf.py()).map(Bound::into_any)
+}
+
+/// Warns about the parts of a dataset or its predictions that a COCO file just
+/// written has no field for: the names whose flag is set.
+fn warn_left_out(py: Python<'_>, parts: &[(&str, bool)]) -> PyResult<()> {
+    let left_out: Vec<&str> = parts
+        .iter()
+        .filter(|(_, has)| *has)
+        .map(|(n, _)| *n)
+        .collect();
+    if left_out.is_empty() {
+        return Ok(());
+    }
+    let msg = format!(
+        "COCO JSON has no field for tracks or frames, so the file leaves out {}; pickle the \
+         object to keep them",
+        left_out.join(", ")
+    );
+    warn::<DatasetWarning>(py, &msg)
 }
 
 /// Keyword-only arguments that arrive through `**kwargs`, as
@@ -107,6 +126,193 @@ impl<'py> Keywords<'py> {
             ))
         })
     }
+}
+
+/// The `counts` argument of `Masks.from_rle_strings`: a sequence (or 1-D array)
+/// of Python strings. Rejects bare `str`/`bytes` and non-string items with
+/// `TypeError`.
+fn parse_rle_counts_arg(counts: &Bound<'_, PyAny>) -> PyResult<Vec<String>> {
+    if counts.is_instance_of::<PyString>() || counts.is_instance_of::<PyBytes>() {
+        return Err(pyo3::exceptions::PyTypeError::new_err(format!(
+            "from_rle_strings() expects a sequence of str for counts, got {}",
+            type_name(counts)
+        )));
+    }
+    if let Ok(arr) = counts.cast::<PyUntypedArray>() {
+        if arr.ndim() != 1 {
+            return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                "counts must be 1-D, got shape {:?}",
+                arr.shape()
+            )));
+        }
+    } else if counts.cast::<pyo3::types::PySequence>().is_err() {
+        return Err(pyo3::exceptions::PyTypeError::new_err(format!(
+            "from_rle_strings() expects a sequence of str for counts, got {}",
+            type_name(counts)
+        )));
+    }
+    let len = counts.len().unwrap_or(0);
+    let mut out = Vec::with_capacity(len);
+    for (i, item) in counts.try_iter()?.enumerate() {
+        let item = item?;
+        let s = item.cast::<PyString>().map_err(|_| {
+            pyo3::exceptions::PyTypeError::new_err(format!(
+                "counts[{i}]: expected str, got {}",
+                type_name(&item)
+            ))
+        })?;
+        out.push(s.to_str()?.to_owned());
+    }
+    Ok(out)
+}
+
+/// Extract one `u32` dimension from a Python value, turning `OverflowError`
+/// into `ValueError` and attaching `sizes[i][j]` context.
+fn extract_size_dim(item: &Bound<'_, PyAny>, i: usize, j: usize) -> PyResult<u32> {
+    let py = item.py();
+    extract_int::<u32>(item).map_err(|e| {
+        let e = if e.is_instance_of::<pyo3::exceptions::PyOverflowError>(py) {
+            pyo3::exceptions::PyValueError::new_err("integer is out of range 0..=2**32 - 1")
+        } else {
+            e
+        };
+        with_context(py, format_args!("sizes[{i}][{j}]"), e)
+    })
+}
+
+/// The `sizes` argument of `Masks.from_rle_strings`: an `(n, 2)` integer array
+/// or a sequence of `(height, width)` integer pairs.
+fn parse_rle_sizes_arg(obj: &Bound<'_, PyAny>) -> PyResult<Vec<(u32, u32)>> {
+    if let Ok(arr) = obj.cast::<PyUntypedArray>() {
+        let shape = arr.shape();
+        if shape.len() != 2 || shape[1] != 2 {
+            return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                "sizes must have shape (n, 2), got {shape:?}"
+            )));
+        }
+        let n = shape[0];
+        let kind = arr.dtype().kind();
+        match kind {
+            b'u' | b'i' | b'f' | b'O' => {}
+            b'b' => {
+                return Err(pyo3::exceptions::PyValueError::new_err(
+                    "sizes must contain non-negative integers, not bool",
+                ));
+            }
+            _ => {
+                return Err(pyo3::exceptions::PyTypeError::new_err(format!(
+                    "sizes must be a sequence of (h, w) pairs or an (n, 2) integer array, got {} array",
+                    arr.dtype()
+                )));
+            }
+        }
+        if n == 0 {
+            return Ok(Vec::new());
+        }
+        if kind == b'u'
+            && let Some(made) = numpy_array::<u64, numpy::Ix2>(obj, "sizes", b"u", Layout::Any)?
+        {
+            let view = made.as_array();
+            return (0..n)
+                .map(|i| {
+                    let read = |j: usize| {
+                        let v = view[[i, j]];
+                        u32::try_from(v).map_err(|_| {
+                            pyo3::exceptions::PyValueError::new_err(format!(
+                                "sizes[{i}][{j}]: integer {v} is out of range 0..=2**32 - 1"
+                            ))
+                        })
+                    };
+                    Ok((read(0)?, read(1)?))
+                })
+                .collect();
+        }
+        if kind == b'i'
+            && let Some(made) = numpy_array::<i64, numpy::Ix2>(obj, "sizes", b"i", Layout::Any)?
+        {
+            let view = made.as_array();
+            return (0..n)
+                .map(|i| {
+                    let read = |j: usize| {
+                        let v = view[[i, j]];
+                        u32::try_from(v).map_err(|_| {
+                            pyo3::exceptions::PyValueError::new_err(format!(
+                                "sizes[{i}][{j}]: expected a non-negative integer in 0..=2**32 - 1, got {v}"
+                            ))
+                        })
+                    };
+                    Ok((read(0)?, read(1)?))
+                })
+                .collect();
+        }
+        let mut out = Vec::with_capacity(n);
+        for (i, row) in obj.try_iter()?.enumerate() {
+            let row = row?;
+            let h = extract_size_dim(&row.get_item(0)?, i, 0)?;
+            let w = extract_size_dim(&row.get_item(1)?, i, 1)?;
+            out.push((h, w));
+        }
+        return Ok(out);
+    }
+
+    let is_non_sequence_container = |val: &Bound<'_, PyAny>| {
+        val.is_instance_of::<PyString>()
+            || val.is_instance_of::<PyBytes>()
+            || val.is_instance_of::<PyByteArray>()
+            || val.is_instance_of::<PyMemoryView>()
+            || val.is_instance_of::<PyDict>()
+    };
+    let bad_outer = || {
+        pyo3::exceptions::PyTypeError::new_err(format!(
+            "sizes must be a sequence of (h, w) pairs or an (n, 2) integer array, got {}",
+            type_name(obj)
+        ))
+    };
+
+    if is_non_sequence_container(obj) {
+        return Err(bad_outer());
+    }
+    let seq = obj
+        .cast::<pyo3::types::PySequence>()
+        .map_err(|_| bad_outer())?;
+    let mut out = Vec::with_capacity(seq.len()?);
+    for (i, row) in seq.try_iter()?.enumerate() {
+        let row = row?;
+        let is_seq = !is_non_sequence_container(&row)
+            && (row.cast::<pyo3::types::PySequence>().is_ok()
+                || row.cast::<PyUntypedArray>().is_ok());
+        if !is_seq {
+            return Err(pyo3::exceptions::PyTypeError::new_err(format!(
+                "sizes[{i}]: expected a (h, w) pair, got {}",
+                type_name(&row)
+            )));
+        }
+        let len = row.len()?;
+        if len != 2 {
+            return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                "sizes[{i}]: expected 2 elements (h, w), got {len}"
+            )));
+        }
+        let h = extract_size_dim(&row.get_item(0)?, i, 0)?;
+        let w = extract_size_dim(&row.get_item(1)?, i, 1)?;
+        out.push((h, w));
+    }
+    Ok(out)
+}
+
+/// Convert a `Classes` or a list of category dicts into a `Classes`.
+fn classes_from_py(obj: &Bound<'_, PyAny>) -> PyResult<Classes> {
+    if let Ok(classes) = obj.cast::<PyClasses>() {
+        return Ok(classes.get().inner.as_ref().clone());
+    }
+    let list = record_list(obj).ok_or_else(|| {
+        pyo3::exceptions::PyTypeError::new_err(format!(
+            "classes must be a Classes or a list of dicts, got {}",
+            type_name(obj)
+        ))
+    })?;
+    let categories = dict_list(&list, "classes", py_to_category)?;
+    Classes::from_categories(categories).map_err(to_pyerr)
 }
 
 /// What brackets were given: one position, or the positions of a slice.
@@ -366,6 +572,30 @@ impl PyMasks {
         Ok(PyMasks { inner })
     }
 
+    /// Masks from compressed COCO RLE strings and their ``(height, width)``
+    /// sizes.
+    ///
+    /// ``counts`` is a sequence of LEB128-compressed RLE strings and ``sizes``
+    /// is an ``(n, 2)`` sequence or integer array of ``(height, width)`` pairs.
+    ///
+    /// Raises ``TypeError`` for non-string counts or non-integer sizes, and
+    /// ``ValueError`` for mismatched lengths, negative sizes, or invalid RLE
+    /// strings.
+    #[staticmethod]
+    fn from_rle_strings(
+        py: Python<'_>,
+        counts: &Bound<'_, PyAny>,
+        sizes: &Bound<'_, PyAny>,
+    ) -> PyResult<Self> {
+        let count_strs = parse_rle_counts_arg(counts)?;
+        let parsed_sizes = parse_rle_sizes_arg(sizes)?;
+        let count_refs: Vec<&str> = count_strs.iter().map(String::as_str).collect();
+        let inner = py
+            .detach(|| Masks::from_rle_strings(&count_refs, &parsed_sizes))
+            .map_err(to_pyerr)?;
+        Ok(PyMasks { inner })
+    }
+
     /// Masks from polygons. ``polygons`` has one entry per mask, each a list
     /// of polygons, each a flat ``[x, y, x, y, ...]`` list. Every mask is
     /// drawn on a ``height`` by ``width`` canvas.
@@ -443,6 +673,19 @@ impl PyMasks {
             .flat_map(|&(h, w)| [i64::from(h), i64::from(w)])
             .collect();
         shaped_array(py, flat, [sizes.len(), 2])
+    }
+
+    /// Tight ``[x, y, width, height]`` bounding boxes around each mask's
+    /// foreground: an ``(n, 4)`` float64 array. A mask with no foreground
+    /// gives four zeros.
+    fn to_bboxes(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        let inner = &self.inner;
+        let boxes = py.detach(|| inner.to_bboxes());
+        let mut flat = Vec::with_capacity(boxes.len() * 4);
+        for b in &boxes {
+            flat.extend_from_slice(b);
+        }
+        shaped_array(py, flat, [boxes.len(), 4])
     }
 
     /// The masks as pixels: an ``(n, H, W)`` bool array, row-major. An empty
@@ -929,7 +1172,7 @@ impl PyClasses {
 // ---------------------------------------------------------------------------
 
 /// The column keywords `Annotations` and `Predictions` both take.
-const COLUMNS: [&str; 9] = [
+const COLUMNS: [&str; 11] = [
     "labels",
     "xyxy",
     "xywh",
@@ -939,6 +1182,8 @@ const COLUMNS: [&str; 9] = [
     "crowd",
     "area",
     "keypoints",
+    "track_ids",
+    "frame_ids",
 ];
 
 /// A column as its reader takes it: an array-like that is neither a numpy
@@ -997,6 +1242,12 @@ fn object_columns(given: &Keywords<'_>) -> PyResult<ObjectColumns> {
     }
     if let Some(keypoints) = column("keypoints")? {
         columns = columns.keypoints(keypoints_arg(&keypoints, "keypoints")?);
+    }
+    if let Some(track_ids) = column("track_ids")? {
+        columns = columns.track_ids(labels_arg(&track_ids, "track_ids")?);
+    }
+    if let Some(frame_ids) = column("frame_ids")? {
+        columns = columns.frame_ids(labels_arg(&frame_ids, "frame_ids")?);
     }
     Ok(columns)
 }
@@ -1175,6 +1426,50 @@ macro_rules! object_methods {
                 keypoints_py(py, self.inner.keypoints())
             }
 
+            /// The tracking identity id of each object: an ``(n,)`` int64
+            /// array (``-1`` for missing ids such as MOTS class-10 ignore rows),
+            /// or ``None`` when the objects carry no track ids.
+            #[getter]
+            fn track_ids(&self, py: Python<'_>) -> PyResult<Option<Py<PyAny>>> {
+                let Some(entry) = self.inner.column(cols::TRACK_ID) else {
+                    return Ok(None);
+                };
+                let ColumnData::U64(ids) = &entry.data else {
+                    return Ok(None);
+                };
+                if entry.missing.is_none() {
+                    return int_column(py, ids, "track_ids").map(Some);
+                }
+                let mut out = Vec::with_capacity(ids.len());
+                for (i, &v) in ids.iter().enumerate() {
+                    if entry.is_missing(i) {
+                        out.push(-1i64);
+                    } else {
+                        out.push(i64::try_from(v).map_err(|_| {
+                            pyo3::exceptions::PyValueError::new_err(format!(
+                                "track_ids holds {v}, which does not fit an int64 array"
+                            ))
+                        })?);
+                    }
+                }
+                Ok(Some(PyArray1::from_vec(py, out).into_any().unbind()))
+            }
+
+            /// The 1-based frame index of each object: an ``(n,)`` int64
+            /// array, or ``None`` when the objects carry no frame ids.
+            #[getter]
+            fn frame_ids(&self, py: Python<'_>) -> PyResult<Option<Py<PyAny>>> {
+                let ids = self.inner.frame_ids();
+                ids.map(|ids| int_column(py, ids, "frame_ids")).transpose()
+            }
+
+            /// The sequence name of each object: a list of strings, or
+            /// ``None`` when the objects carry no sequence names.
+            #[getter]
+            fn sequence_names(&self) -> Option<Vec<String>> {
+                self.inner.sequence_names().map(<[String]>::to_vec)
+            }
+
             /// The rows that meet every condition given, as the same type.
             ///
             /// A keyword is a column's name: one value means equals, a list
@@ -1289,7 +1584,8 @@ object_methods!(PyAnnotations, "Annotations", {
     #[pyo3(
         signature = (**kwargs),
         text_signature = "(*, labels, xyxy=None, xywh=None, cxcywh=None, masks=None, \
-                          image_ids=None, crowd=None, area=None, keypoints=None)"
+                          image_ids=None, crowd=None, area=None, keypoints=None, \
+                          track_ids=None, frame_ids=None)"
     )]
     fn new(kwargs: Option<&Bound<'_, PyDict>>) -> PyResult<Self> {
         let given = Keywords::read("Annotations", &COLUMNS, kwargs)?;
@@ -1347,7 +1643,7 @@ impl PyPredictions {
 
     /// Predictions just read from user data: what loading noticed is warned
     /// about here, once.
-    fn loaded(py: Python<'_>, inner: Predictions) -> PyResult<Self> {
+    pub(crate) fn loaded(py: Python<'_>, inner: Predictions) -> PyResult<Self> {
         warn_on_load(py, inner.load_warnings())?;
         Ok(Self::of(inner))
     }
@@ -1358,7 +1654,8 @@ object_methods!(PyPredictions, "Predictions", {
     #[pyo3(
         signature = (**kwargs),
         text_signature = "(*, labels, xyxy=None, xywh=None, cxcywh=None, scores=None, \
-                          masks=None, image_ids=None, crowd=None, area=None, keypoints=None)"
+                          masks=None, image_ids=None, crowd=None, area=None, keypoints=None, \
+                          track_ids=None, frame_ids=None)"
     )]
     fn new(kwargs: Option<&Bound<'_, PyDict>>) -> PyResult<Self> {
         let mut names = COLUMNS.to_vec();
@@ -1413,11 +1710,21 @@ object_methods!(PyPredictions, "Predictions", {
     /// records ``to_records()`` gives. A column the predictions do not have
     /// is not written.
     ///
+    /// A COCO results file has no field for a track or a frame, so
+    /// ``track_ids``, ``frame_ids``, and ``sequence_names`` are left out, with
+    /// a ``DatasetWarning``. Pickle keeps them.
+    ///
     /// Raises ``ValueError`` naming the first NaN or infinity among the
     /// columns, which JSON cannot write.
     fn save(&self, py: Python<'_>, path: PathBuf) -> PyResult<()> {
         let inner = &self.inner;
-        py.detach(|| inner.save(&path)).map_err(to_pyerr)
+        py.detach(|| inner.save(&path)).map_err(to_pyerr)?;
+        let left_out = [
+            ("track_ids", inner.track_ids().is_some()),
+            ("frame_ids", inner.frame_ids().is_some()),
+            ("sequence_names", inner.sequence_names().is_some()),
+        ];
+        warn_left_out(py, &left_out)
     }
 
     /// The confidence of each object: an ``(n,)`` float64 array, or
@@ -1672,9 +1979,14 @@ impl PyDataset {
 
     /// A dataset just read from user data: what loading noticed is warned
     /// about here, once.
-    fn loaded(py: Python<'_>, inner: Dataset) -> PyResult<Self> {
+    pub(crate) fn loaded(py: Python<'_>, inner: Dataset) -> PyResult<Self> {
         warn_on_load(py, inner.load_warnings())?;
         Ok(Self::of(inner))
+    }
+
+    /// Underlying `Arc<Dataset>`.
+    pub(crate) fn dataset(&self) -> Arc<Dataset> {
+        Arc::clone(&self.inner)
     }
 
     /// The dataset as an evaluator reads it.
@@ -1736,11 +2048,23 @@ impl PyDataset {
     /// Write the dataset to ``path`` as COCO JSON, each record with the
     /// keys it holds: a file that was loaded is written back as it was.
     ///
+    /// COCO JSON has no field for a track or a frame, so ``sequences`` and the
+    /// ``track_ids``, ``frame_ids``, and ``sequence_names`` columns are left
+    /// out, with a ``DatasetWarning``. Pickle keeps them.
+    ///
     /// Raises ``ValueError`` naming the first NaN or infinity among the
     /// annotations, which JSON cannot write.
     fn save(&self, py: Python<'_>, path: PathBuf) -> PyResult<()> {
         let inner = &self.inner;
-        py.detach(|| inner.save(&path)).map_err(to_pyerr)
+        py.detach(|| inner.save(&path)).map_err(to_pyerr)?;
+        let annotations = inner.annotations();
+        let left_out = [
+            ("sequences", !inner.sequences().is_empty()),
+            ("track_ids", annotations.track_ids().is_some()),
+            ("frame_ids", annotations.frame_ids().is_some()),
+            ("sequence_names", annotations.sequence_names().is_some()),
+        ];
+        warn_left_out(py, &left_out)
     }
 
     /// Whether ``other`` is the same dataset: the same images, classes,
@@ -1791,6 +2115,53 @@ impl PyDataset {
                 )
             })
             .map(|classes| classes.clone_ref(py))
+    }
+
+    /// The sequences in this dataset, in order, or an empty list for an
+    /// image-only dataset.
+    #[getter]
+    fn sequences(&self) -> Vec<PySequence> {
+        self.inner
+            .sequences()
+            .iter()
+            .map(|seq| PySequence::from_dataset(seq.clone(), Arc::clone(&self.inner)))
+            .collect()
+    }
+
+    /// Look up a sequence by ``name``.
+    ///
+    /// Raises ``KeyError`` when no sequence has that name.
+    fn sequence(&self, name: &str) -> PyResult<PySequence> {
+        self.inner
+            .sequence(name)
+            .map(|seq| PySequence::from_dataset(seq.clone(), Arc::clone(&self.inner)))
+            .ok_or_else(|| {
+                pyo3::exceptions::PyKeyError::new_err(format!("no sequence named {name:?}"))
+            })
+    }
+
+    /// Build a sequence-backed ``Dataset`` from an ordered list of
+    /// ``Sequence`` objects.
+    ///
+    /// Frame ``Image`` ids are numbered ``1..=total_frames``. With
+    /// ``classes``, every sequence takes that list. Without it, each sequence
+    /// keeps its own, and the dataset's list is all of theirs together.
+    #[staticmethod]
+    #[pyo3(signature = (sequences, *, classes=None))]
+    fn from_sequences(
+        py: Python<'_>,
+        sequences: Vec<Bound<'_, PySequence>>,
+        classes: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<Self> {
+        let seqs: Vec<Sequence> = sequences.iter().map(|s| (*s.get().inner).clone()).collect();
+        let classes = match classes {
+            Some(c) => classes_from_py(c)?,
+            None => Classes::default(),
+        };
+        let inner = py
+            .detach(|| Dataset::from_sequences(classes, seqs))
+            .map_err(to_pyerr)?;
+        Self::loaded(py, inner)
     }
 
     /// The image with id ``image_id``.
@@ -1983,5 +2354,242 @@ impl PyDataset {
     #[staticmethod]
     fn _from_json(data: &[u8]) -> PyResult<Self> {
         from_json(data).map(Self::of)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Sequence
+// ---------------------------------------------------------------------------
+
+#[doc = "A video or tracking sequence: ordered frames paired with per-object
+annotations.
+
+Build one from ``Annotations`` carrying ``frame_ids`` and ``track_ids``, or
+read one from a sequence-backed ``Dataset`` through ``ds.sequences`` or
+``ds.sequence(name)``.
+
+Parameters
+----------
+annotations : Annotations
+    Object annotations for this sequence. Non-empty annotations must carry
+    ``frame_ids`` in ``1..=num_frames`` and ``track_ids`` on every non-crowd
+    row.
+name : str, default \"\"
+    Sequence name.
+num_frames : int
+    Total number of frames in the sequence.
+width : int or None, default None
+    Frame width in pixels (must be positive if provided).
+height : int or None, default None
+    Frame height in pixels (must be positive if provided).
+frame_rate : float or None, default None
+    Frame rate in Hz (must be finite and positive if provided).
+classes : Classes, list of dict, or None, default None
+    Class list associated with this sequence.
+"]
+#[pyclass(name = "Sequence", module = "hotcoco", frozen)]
+pub(crate) struct PySequence {
+    pub(crate) inner: Arc<Sequence>,
+    owner: Option<Arc<Dataset>>,
+    standalone: PyOnceLock<Arc<Dataset>>,
+}
+
+impl PySequence {
+    fn from_dataset(inner: Sequence, dataset: Arc<Dataset>) -> Self {
+        PySequence {
+            inner: Arc::new(inner),
+            owner: Some(dataset),
+            standalone: PyOnceLock::new(),
+        }
+    }
+
+    fn standalone(inner: Sequence) -> Self {
+        PySequence {
+            inner: Arc::new(inner),
+            owner: None,
+            standalone: PyOnceLock::new(),
+        }
+    }
+}
+
+#[pymethods]
+impl PySequence {
+    #[new]
+    #[pyo3(signature = (annotations, *, name="", num_frames, width=None, height=None, frame_rate=None, classes=None))]
+    fn new(
+        annotations: &PyAnnotations,
+        name: &str,
+        num_frames: &Bound<'_, PyAny>,
+        width: Option<&Bound<'_, PyAny>>,
+        height: Option<&Bound<'_, PyAny>>,
+        frame_rate: Option<&Bound<'_, PyAny>>,
+        classes: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<Self> {
+        let py = num_frames.py();
+        let overflow_to_value = |e: PyErr, field: &str, range: &str| {
+            let e = if e.is_instance_of::<pyo3::exceptions::PyOverflowError>(py) {
+                pyo3::exceptions::PyValueError::new_err(format!("integer is out of range {range}"))
+            } else {
+                e
+            };
+            with_context(py, field, e)
+        };
+        let num_frames: usize = extract_int(num_frames)
+            .map_err(|e| overflow_to_value(e, "num_frames", "0..=usize::MAX"))?;
+        let parse_dim = |val: Option<&Bound<'_, PyAny>>, field: &str| -> PyResult<Option<u32>> {
+            val.map(|v| {
+                let d: u32 =
+                    extract_int(v).map_err(|e| overflow_to_value(e, field, "1..=2**32 - 1"))?;
+                if d == 0 {
+                    return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                        "{field} must be positive, got 0"
+                    )));
+                }
+                Ok(d)
+            })
+            .transpose()
+        };
+        let width = parse_dim(width, "width")?;
+        let height = parse_dim(height, "height")?;
+        let frame_rate = frame_rate
+            .map(|v| {
+                if is_bool(v) {
+                    return Err(pyo3::exceptions::PyTypeError::new_err(format!(
+                        "frame_rate must be a number, got {}",
+                        type_name(v)
+                    )));
+                }
+                let fps: f64 = v.extract()?;
+                if !fps.is_finite() || fps <= 0.0 {
+                    return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                        "frame_rate must be finite and positive, got {fps}"
+                    )));
+                }
+                Ok(fps)
+            })
+            .transpose()?;
+        let classes = classes.map(classes_from_py).transpose()?;
+
+        let mut seq = Sequence::new(name, num_frames, annotations.inner.as_ref().clone())
+            .map_err(to_pyerr)?
+            .with_dims(width, height)
+            .with_frame_rate(frame_rate);
+        if let Some(classes) = classes {
+            seq = seq.with_classes(classes);
+        }
+        Ok(Self::standalone(seq))
+    }
+
+    /// Numeric sequence id (1 by default, or assigned by ``Dataset.from_sequences``).
+    #[getter]
+    fn id(&self) -> u64 {
+        self.inner.id()
+    }
+
+    /// The sequence's name.
+    #[getter]
+    fn name(&self) -> &str {
+        self.inner.name()
+    }
+
+    /// Total number of frames in the sequence.
+    #[getter]
+    fn num_frames(&self) -> usize {
+        self.inner.num_frames()
+    }
+
+    /// Frame width in pixels, or ``None``.
+    #[getter]
+    fn width(&self) -> Option<u32> {
+        self.inner.width()
+    }
+
+    /// Frame height in pixels, or ``None``.
+    #[getter]
+    fn height(&self) -> Option<u32> {
+        self.inner.height()
+    }
+
+    /// Frame rate in Hz, or ``None``.
+    #[getter]
+    fn frame_rate(&self) -> Option<f64> {
+        self.inner.frame_rate()
+    }
+
+    /// The object annotations in this sequence.
+    #[getter]
+    fn annotations(&self) -> PyAnnotations {
+        PyAnnotations::of(self.inner.annotations().clone())
+    }
+
+    /// The class list associated with this sequence.
+    #[getter]
+    fn classes(&self) -> PyClasses {
+        PyClasses {
+            inner: Arc::new(self.inner.classes().clone()),
+        }
+    }
+
+    /// Synthesized frame ``Image`` entries, of length ``num_frames``.
+    #[getter]
+    fn frames(&self, py: Python<'_>) -> PyResult<Vec<PyImage>> {
+        let dataset = match &self.owner {
+            Some(ds) => Arc::clone(ds),
+            None => {
+                let ds = self.standalone.get_or_try_init(py, || {
+                    let alone = self.inner.to_dataset().map_err(to_pyerr)?;
+                    PyResult::Ok(Arc::new(alone))
+                })?;
+                Arc::clone(ds)
+            }
+        };
+        // By id: a dataset's images need not be in sequence order.
+        self.inner
+            .frames()
+            .iter()
+            .map(|frame| {
+                let id = frame.id();
+                let at = dataset.position(id).ok_or_else(|| {
+                    to_pyerr(Error::InvalidState(format!(
+                        "sequence {:?}: its dataset has no image with id {id}",
+                        self.inner.name()
+                    )))
+                })?;
+                Ok(PyImage {
+                    dataset: Arc::clone(&dataset),
+                    at,
+                })
+            })
+            .collect()
+    }
+
+    fn __len__(&self) -> usize {
+        self.inner.len()
+    }
+
+    fn __eq__(&self, py: Python<'_>, other: &Bound<'_, PyAny>) -> Py<PyAny> {
+        let other = (other.cast::<Self>().ok()).map(|other| Arc::clone(&other.get().inner));
+        let inner = &self.inner;
+        equality(py, other.map(|other| py.detach(|| **inner == *other)))
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "Sequence({:?}, {} frames, {} objects)",
+            self.inner.name(),
+            self.inner.num_frames(),
+            self.inner.annotations().len()
+        )
+    }
+
+    fn __reduce__<'py>(slf: &Bound<'py, Self>) -> PyResult<Bound<'py, PyAny>> {
+        let bytes = json_bytes(slf.py(), slf.get().inner.as_ref())?;
+        reduce(slf, (bytes,))
+    }
+
+    /// Restore a pickled sequence.
+    #[staticmethod]
+    fn _from_json(data: &[u8]) -> PyResult<Self> {
+        from_json(data).map(Self::standalone)
     }
 }

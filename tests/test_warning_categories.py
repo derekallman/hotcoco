@@ -40,6 +40,7 @@ from hotcoco import (
 
 PYO3_SRC = WORKSPACE / "crates" / "hotcoco-pyo3" / "src"
 LIB_RS = "crates/hotcoco-pyo3/src/lib.rs"
+DATA_RS = "crates/hotcoco-pyo3/src/data.rs"
 LIVE_RS = "crates/hotcoco-pyo3/src/live.rs"
 PANOPTIC_RS = "crates/hotcoco-pyo3/src/panoptic.rs"
 SEMANTIC_RS = "crates/hotcoco-pyo3/src/semantic.rs"
@@ -121,6 +122,21 @@ def _tracking_keeping_a_zero_confidence_row():
     ev = tracking.TrackingEval()
     row = [[1, 1, 10, 10, 20, 40, 0, 1, 1]]
     ev.update("seq-a", row, [[1, 1, 10, 10, 20, 40, 1]], num_frames=1)
+    return ev
+
+
+def _tracking_duplicate_class_names():
+    ev = tracking.TrackingEval()
+    seq = hotcoco.Sequence(
+        hotcoco.Annotations(labels=[1, 2], xywh=[[0, 0, 10, 10], [20, 20, 10, 10]], track_ids=[1, 2], frame_ids=[1, 1]),
+        name="seq-a",
+        num_frames=1,
+        classes=[{"id": 1, "name": "thing"}, {"id": 2, "name": "thing"}],
+    )
+    pred = hotcoco.Predictions(
+        labels=[1, 2], xywh=[[0, 0, 10, 10], [20, 20, 10, 10]], track_ids=[1, 2], frame_ids=[1, 1], scores=[0.9, 0.9]
+    )
+    ev.update_sequence(seq, pred)
     return ev
 
 
@@ -244,6 +260,22 @@ SITES = [
         "confidence is 0",
         REPORT_RS,
         id="compute-deviation",
+    ),
+    pytest.param(
+        lambda _: _tracking_duplicate_class_names().compute(),
+        DatasetWarning,
+        "multiple classes share a display name",
+        TRACKING_RS,
+        id="tracking-duplicate-class-names",
+    ),
+    pytest.param(
+        lambda tmp_path: hotcoco.Predictions(
+            labels=[1], xywh=[[10, 10, 40, 40]], scores=[0.9], image_ids=[1], track_ids=[1]
+        ).save(tmp_path / "predictions.json"),
+        DatasetWarning,
+        "the file leaves out track_ids",
+        DATA_RS,
+        id="save-leaves-out-tracks",
     ),
 ]
 

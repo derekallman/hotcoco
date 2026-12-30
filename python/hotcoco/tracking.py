@@ -3,10 +3,10 @@
 The fourth metric family, beside :mod:`hotcoco.detection`,
 :mod:`hotcoco.panoptic`, and :mod:`hotcoco.semantic`, on the same engine: the
 assignment is ``primitives.lsap``, the formulas live in ``metrics``, and this
-module drives them over MOTChallenge sequences and reports an ``EvalReport``.
-The numbers and the field names are TrackEval's.
+module drives them over MOTChallenge 2D box and MOTS mask sequences and reports
+a ``Report``. The numbers and the field names are TrackEval's.
 
-The evaluator takes one sequence per ``update``, as rows in MOTChallenge
+The evaluator takes one sequence per ``update`` as rows in MOTChallenge
 column order — ``frame, id, x, y, w, h, conf, class, visibility`` — with the
 sequence's frame count::
 
@@ -25,10 +25,18 @@ Or a whole benchmark in the folder layout TrackEval reads::
 
     ev.update_folders("gt/mot_challenge/MOT17-train", "trackers/mot_challenge/MOT17-train/MyTracker/data")
 
+Or typed ``Sequence`` and ``Dataset`` objects (including MOTS mask tracking)::
+
+    from hotcoco import io
+
+    gt = io.load_mots("gt/mots/train")
+    pred = io.load_mots_predictions("trackers/MyTracker/data", gt=gt)
+    ev = TrackingEval("MOTS")
+    ev.update_dataset(gt, pred)
+    report = ev.compute()
+
 Each sequence is evaluated when it is added and only its result is kept, so an
 evaluator pickles and two evaluators over different sequences ``merge()``.
-Only MOTChallenge 2D boxes are covered so far; see the tracking guide for what
-is not.
 """
 
 from .hotcoco import tracking as _tracking

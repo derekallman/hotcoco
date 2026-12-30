@@ -1727,7 +1727,7 @@ pub fn f64_vec(obj: &Bound<'_, PyAny>, name: &str) -> PyResult<Vec<f64>> {
 
 /// What a numpy buffer must satisfy to be read where it is.
 #[derive(Clone, Copy)]
-enum Layout {
+pub(crate) enum Layout {
     /// Aligned, any strides: read through an ndarray view, which walks them.
     Any,
     /// Aligned and C-contiguous: one row-major slice, as [`Contiguous`]
@@ -1793,7 +1793,7 @@ pub(crate) fn contiguous_array<'py, T: numpy::Element, D: numpy::ndarray::Dimens
 /// one, a `frombuffer` view at an odd offset that is no `&[u16]`, a `uint64`
 /// wrapped negative by an `int64` cast. `tests/test_array_spellings.py` holds
 /// every dtype in every layout to the answer a fresh copy gives.
-fn numpy_array<'py, T: numpy::Element, D: numpy::ndarray::Dimension>(
+pub(crate) fn numpy_array<'py, T: numpy::Element, D: numpy::ndarray::Dimension>(
     obj: &Bound<'py, PyAny>,
     name: &str,
     kinds: &[u8],

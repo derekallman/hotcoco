@@ -10,6 +10,7 @@ use hotcoco_core::Annotation;
 
 mod convert;
 mod data;
+mod io;
 mod live;
 mod mask;
 mod metrics;
@@ -4502,6 +4503,7 @@ fn hotcoco(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<data::PyPredictions>()?;
     m.add_class::<data::PyImage>()?;
     m.add_class::<data::PyDataset>()?;
+    m.add_class::<data::PySequence>()?;
     m.add_class::<native::PyDetectionEval>()?;
     m.add_function(wrap_pyfunction!(init_as_pycocotools, m)?)?;
     m.add_function(wrap_pyfunction!(init_as_lvis, m)?)?;
@@ -4532,6 +4534,8 @@ fn hotcoco(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_submodule(&semantic_mod)?;
     let tracking_mod = tracking::register(py)?;
     m.add_submodule(&tracking_mod)?;
+    let io_mod = io::register(py)?;
+    m.add_submodule(&io_mod)?;
 
     // mask submodule — the pycocotools.mask mirror. `bbox_iou` is the
     // primitive object itself, not a second binding of the kernel.

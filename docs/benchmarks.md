@@ -15,7 +15,7 @@ and vernier 0.6.2.
 | **LVIS evaluation** | No | Yes — via `lvis_style=True` flag | Yes — via `lvis_style=True` flag | Yes — federated AP | Yes — 13 metrics, `LVISeval` class, `init_as_lvis()` |
 | **Open Images, oriented boxes** | No | No | No | No | Yes — Challenge protocol with group-of; OBB IoU |
 | **Panoptic, semantic** | No | No | No | Yes — PQ, mIoU | PQ/SQ/RQ matching panopticapi ([parity](#panoptic)), from PNG files or from masks with no PNG files; mIoU/fwIoU/mAcc/aAcc matching mmsegmentation ([parity](#semantic)), from arrays or PNG label maps |
-| **Tracking** | No | No | No | No | HOTA, CLEAR, and Identity on MOTChallenge boxes, matching TrackEval ([parity](#tracking)) |
+| **Tracking** | No | No | No | No | HOTA, CLEAR, and Identity on MOTChallenge boxes and MOTS pixel masks, matching TrackEval ([parity](#tracking)) |
 | **TIDE error analysis** | No | No | No | Yes | Yes — 6 error types, ΔAP per type |
 | **Confusion matrix** | No | No | Yes | Yes | Yes — cross-category, configurable threshold |
 | **Calibration** | No | No | No | Yes — ECE/MCE | Yes — ECE/MCE, reliability curve |
@@ -425,6 +425,13 @@ The Rust suite checks the core and the Python suite the same numbers through the
 bindings, from arrays and from the folder layout; both run on every commit. There is
 no run on real MOTChallenge data yet, so no MOT17 figure is claimed here.
 
+For MOTS pixel masks, `scripts/gen_mots_fixtures.py` runs TrackEval's
+`MOTSChallenge` dataset with the same pinned commit and freezes its output to
+`tests/fixtures/mots_expected.json` (`just gen-mots-fixtures` regenerates it):
+8 synthetic cases covering compressed RLE masks, class-10 ignore regions,
+`car`/`pedestrian` filtering, and edge cases, plus 8 inputs TrackEval refuses.
+`tests/test_parity_mots.py` checks every field against the frozen fixture.
+
 ### Verify it yourself
 
 You do not have to take these numbers on faith, and you should not have to clone
@@ -515,6 +522,7 @@ uv run pytest tests/test_mask_parity.py     # hotcoco.mask vs pycocotools.mask, 
 uv run pytest tests/test_parity_oid.py      # Open Images vs the TF Object Detection API
 uv run pytest tests/test_parity_semantic.py # mIoU, mDice vs mmseg, torchmetrics, detectron2; boundary IoU vs its authors' kernel (frozen)
 uv run pytest tests/test_parity_tracking.py # HOTA, CLEAR, Identity vs TrackEval (frozen; just gen-tracking-fixtures regenerates)
+uv run pytest tests/test_parity_mots.py     # MOTS pixel masks vs TrackEval MOTSChallenge (frozen; just gen-mots-fixtures regenerates)
 just fuzz                                   # hypothesis fuzzer, ~10,000 generated datasets
 ```
 

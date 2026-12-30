@@ -31,18 +31,15 @@ for surface guarantees.
   `hotcoco.plot` stays for individual publication figures, and `hotcoco.browse` remains
   frozen and experimental in `1.x`.
 
-### Step 5 — MOTS, TAO, and YouTube-VIS
+### Step 5 — TAO, YouTube-VIS, and tracking CLI
 
-- **Seam 1 (open typed column store)** — separate an extensible column store
-  (`ColumnData`, unit table, and child tables) from lossless COCO-JSON round-tripping,
-  paired with a `Sequence` view and generic `GroupIndex` over 1–3 integer keys such as
-  `(seq, frame)` and `(seq, frame, class)`.
-- **Video tracking formats and CLI** — add `hotcoco.io` loaders (`io.load_mot`,
-  `io.load_mots`, `io.load_tao`, `io.load_ytvis`, plus thin wrappers delegating to
-  existing converters) along with `coco track` and `coco-eval track` CLI subcommands.
-- **Preview decision gate** — use MOTS and TAO to decide whether the `1.6` native
-  preview (`Dataset`, `Annotations`, `Predictions`, `Masks`, `Classes`, `DetectionEval`)
-  is promoted, reshaped onto the open column store, or retired.
+- **Video tracking formats and CLI** — add `hotcoco.io` loaders (`io.load_tao`,
+  `io.load_ytvis`, `KittiMOTS` support, and thin wrappers delegating to existing
+  converters) along with `coco track` and `coco-eval track` CLI subcommands.
+- **Preview decision gate** — use TAO tracking and user adoption to decide whether
+  the `1.6` native preview (`Dataset`, `Sequence`, `Annotations`, `Predictions`,
+  `Masks`, `Classes`, `DetectionEval`) is promoted, reshaped on the open column
+  store, or retired.
 - **Tracking diagnostics (following minor)** — add TIDE-for-tracking failure
   attribution (missed detections, localization errors, crowd ID swaps, and track
   fragmentation) and sequence-level HTML diffs.

@@ -228,3 +228,1137 @@ fn keeping_a_zero_confidence_row_is_a_stated_deviation() -> Result<(), Error> {
     assert_eq!(clean.reference_deviations().len(), 1);
     Ok(())
 }
+
+// --- M3: MOTS oracle parity, update_sequence, update_dataset, multi-class ---
+
+fn write_mots_folders(
+    root: &std::path::Path,
+    seq_lengths: &serde_json::Map<String, serde_json::Value>,
+    gt_rows: &serde_json::Map<String, serde_json::Value>,
+    pred_rows: &serde_json::Map<String, serde_json::Value>,
+) -> (std::path::PathBuf, std::path::PathBuf) {
+    let gt_root = root.join("gt");
+    let pred_root = root.join("pred");
+    std::fs::create_dir_all(&pred_root).expect("pred dir");
+    for (seq, len_val) in seq_lengths {
+        let seq_len = len_val.as_u64().expect("seq_len");
+        let seq_dir = gt_root.join(seq);
+        std::fs::create_dir_all(seq_dir.join("gt")).expect("seq gt dir");
+        std::fs::write(
+            seq_dir.join("seqinfo.ini"),
+            format!("[Sequence]\nname={seq}\nseqLength={seq_len}\n"),
+        )
+        .expect("seqinfo");
+        let g_lines: Vec<&str> = gt_rows[seq]
+            .as_array()
+            .expect("gt_rows")
+            .iter()
+            .map(|v| v.as_str().expect("str"))
+            .collect();
+        let g_text = if g_lines.is_empty() {
+            String::new()
+        } else {
+            format!("{}\n", g_lines.join("\n"))
+        };
+        std::fs::write(seq_dir.join("gt").join("gt.txt"), g_text).expect("gt.txt");
+
+        let p_lines: Vec<&str> = pred_rows[seq]
+            .as_array()
+            .expect("pred_rows")
+            .iter()
+            .map(|v| v.as_str().expect("str"))
+            .collect();
+        let p_text = if p_lines.is_empty() {
+            String::new()
+        } else {
+            format!("{}\n", p_lines.join("\n"))
+        };
+        std::fs::write(pred_root.join(format!("{seq}.txt")), p_text).expect("pred.txt");
+    }
+    (gt_root, pred_root)
+}
+
+fn assert_report_matches_mots_expected(
+    case_name: &str,
+    report: &hotcoco::EvalReport,
+    ev: &TrackingEval,
+    expected_case: &serde_json::Value,
+) {
+    let combined_exp = expected_case["combined"].as_object().expect("combined");
+    for (field, exp_val) in combined_exp {
+        if let Some(arr) = exp_val.as_array() {
+            let got = &report.curves[field];
+            assert_eq!(got.len(), arr.len(), "{case_name} combined curve {field}");
+            for (i, (g, e)) in got.iter().zip(arr).enumerate() {
+                let ef = e.as_f64().expect("curve float");
+                assert!(
+                    (*g - ef).abs() <= 1e-12,
+                    "{case_name} combined {field}[{i}]: got {g}, expected {ef}"
+                );
+            }
+        } else {
+            let ef = exp_val.as_f64().expect("scalar float");
+            let gf = report.metrics[field].expect("metric present");
+            assert!(
+                (gf - ef).abs() <= 1e-12,
+                "{case_name} combined {field}: got {gf}, expected {ef}"
+            );
+        }
+    }
+
+    let seqs_exp = expected_case["sequences"].as_object().expect("sequences");
+    assert_eq!(
+        report.per_group.len(),
+        seqs_exp.len(),
+        "{case_name} seq count"
+    );
+    for (seq_name, seq_exp_val) in seqs_exp {
+        let seq_exp = seq_exp_val.as_object().expect("seq map");
+        let got_group = &report.per_group[seq_name];
+        let got_curves = ev
+            .sequence_curves(seq_name)
+            .expect("sequence_curves")
+            .expect("sequence present");
+        for (field, exp_val) in seq_exp {
+            if let Some(arr) = exp_val.as_array() {
+                let got = &got_curves[field];
+                assert_eq!(got.len(), arr.len(), "{case_name} {seq_name} {field}");
+                for (i, (g, e)) in got.iter().zip(arr).enumerate() {
+                    let ef = e.as_f64().expect("curve float");
+                    assert!(
+                        (*g - ef).abs() <= 1e-12,
+                        "{case_name} {seq_name} {field}[{i}]: got {g}, expected {ef}"
+                    );
+                }
+            } else {
+                let ef = exp_val.as_f64().expect("scalar float");
+                let gf = got_group[field];
+                assert!(
+                    (gf - ef).abs() <= 1e-12,
+                    "{case_name} {seq_name} {field}: got {gf}, expected {ef}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn mots_oracle_cases_match_trackeval_via_folders_and_dataset() {
+    let fixture_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/fixtures/mots_expected.json");
+    let text = std::fs::read_to_string(&fixture_path).expect("read mots_expected.json");
+    let fixture: serde_json::Value = serde_json::from_str(&text).expect("parse fixture");
+    let cases = fixture["cases"].as_object().expect("cases object");
+    assert!(cases.len() >= 8);
+
+    for (name, case_val) in cases {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (gt_root, pred_root) = write_mots_folders(
+            dir.path(),
+            case_val["seq_lengths"].as_object().expect("seq_lengths"),
+            case_val["gt_rows"].as_object().expect("gt_rows"),
+            case_val["pred_rows"].as_object().expect("pred_rows"),
+        );
+
+        let mut ev_folders = TrackingEval::new(Some(Benchmark::Mots), 0.5, 0.5).expect("new");
+        assert_eq!(
+            ev_folders.geometry(),
+            hotcoco::tracking::TrackingGeometry::Mask
+        );
+        let n_seq = ev_folders
+            .update_folders(&gt_root, &pred_root, None)
+            .unwrap_or_else(|e| panic!("case {name} update_folders failed: {e}"));
+        assert_eq!(
+            n_seq,
+            case_val["seq_lengths"].as_object().expect("map").len()
+        );
+        assert_eq!(
+            ev_folders.provenance(),
+            hotcoco::Provenance::ParityVerified,
+            "case {name}"
+        );
+        let r_folders = ev_folders.report().expect("report");
+        assert_report_matches_mots_expected(name, &r_folders, &ev_folders, case_val);
+
+        // Also run via io::load_mots + io::load_mots_predictions + update_dataset
+        let gt_ds = hotcoco::io::load_mots(&gt_root, None).expect("load_mots");
+        let pred_ds = hotcoco::io::load_mots_predictions(&pred_root, None, Some(&gt_ds))
+            .expect("load_mots_pred");
+        let mut ev_ds = TrackingEval::new(Some(Benchmark::Mots), 0.5, 0.5).expect("new");
+        ev_ds
+            .update_dataset(&gt_ds, &pred_ds)
+            .unwrap_or_else(|e| panic!("case {name} update_dataset failed: {e}"));
+        let r_ds = ev_ds.report().expect("report");
+        assert_report_matches_mots_expected(name, &r_ds, &ev_ds, case_val);
+        assert_eq!(r_folders.metrics, r_ds.metrics, "case {name}");
+        assert_eq!(r_folders.per_class, r_ds.per_class, "case {name}");
+    }
+}
+
+#[test]
+fn mots_oracle_error_cases_and_validation_fail_with_invalid_input() {
+    let fixture_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/fixtures/mots_expected.json");
+    let text = std::fs::read_to_string(&fixture_path).expect("read mots_expected.json");
+    let fixture: serde_json::Value = serde_json::from_str(&text).expect("parse fixture");
+    let error_cases = fixture["error_cases"].as_array().expect("error_cases");
+    assert!(error_cases.len() >= 8);
+
+    for ec in error_cases {
+        let name = ec["name"].as_str().expect("name");
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (gt_root, pred_root) = write_mots_folders(
+            dir.path(),
+            ec["seq_lengths"].as_object().expect("seq_lengths"),
+            ec["gt_rows"].as_object().expect("gt_rows"),
+            ec["pred_rows"].as_object().expect("pred_rows"),
+        );
+        let mut ev = TrackingEval::new(Some(Benchmark::Mots), 0.5, 0.5).expect("new");
+        let res = ev.update_folders(&gt_root, &pred_root, None);
+        assert!(
+            matches!(res, Err(Error::InvalidInput(_))),
+            "error case {name} expected InvalidInput, got {res:?}"
+        );
+        assert!(ev.sequence_results().is_empty(), "{name} atomic");
+    }
+
+    // Deliberate malformed RLE & dimension mismatch tests
+    let dir = tempfile::tempdir().expect("tempdir");
+    let gt_dir = dir.path().join("gt").join("s1");
+    let pred_dir = dir.path().join("pred");
+    std::fs::create_dir_all(gt_dir.join("gt")).expect("dirs");
+    std::fs::create_dir_all(&pred_dir).expect("pred dir");
+    std::fs::write(gt_dir.join("seqinfo.ini"), "[Sequence]\nseqLength=1\n").expect("ini");
+    std::fs::write(pred_dir.join("s1.txt"), "").expect("pred");
+
+    // Malformed RLE
+    std::fs::write(
+        gt_dir.join("gt").join("gt.txt"),
+        "1 1 2 4 4 not_a_valid_rle\n",
+    )
+    .expect("gt");
+    let mut ev = TrackingEval::new(Some(Benchmark::Mots), 0.5, 0.5).expect("new");
+    assert!(matches!(
+        ev.update_folders(&dir.path().join("gt"), &pred_dir, None),
+        Err(Error::InvalidInput(_))
+    ));
+
+    // Same-frame mask dimension mismatch (4x4 vs 5x5)
+    let rle_4 =
+        hotcoco::mask::rle_to_string(&hotcoco::mask::encode(&[1u8; 16], 4, 4).expect("encode 4x4"));
+    let rle_5 =
+        hotcoco::mask::rle_to_string(&hotcoco::mask::encode(&[1u8; 25], 5, 5).expect("encode 5x5"));
+    std::fs::write(
+        gt_dir.join("gt").join("gt.txt"),
+        format!("1 1 2 4 4 {rle_4}\n1 2 2 5 5 {rle_5}\n"),
+    )
+    .expect("gt");
+    assert!(matches!(
+        ev.update_folders(&dir.path().join("gt"), &pred_dir, None),
+        Err(Error::InvalidInput(m)) if m.contains("dimensions")
+    ));
+}
+
+#[test]
+fn mots_with_box_geometry_and_folder_mask_constraints() {
+    use hotcoco::tracking::TrackingGeometry;
+
+    let fixture_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/fixtures/mots_expected.json");
+    let text = std::fs::read_to_string(&fixture_path).expect("read mots_expected.json");
+    let fixture: serde_json::Value = serde_json::from_str(&text).expect("parse fixture");
+    let case_val = &fixture["cases"]["perfect_match"];
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (gt_root, pred_root) = write_mots_folders(
+        dir.path(),
+        case_val["seq_lengths"].as_object().expect("seq_lengths"),
+        case_val["gt_rows"].as_object().expect("gt_rows"),
+        case_val["pred_rows"].as_object().expect("pred_rows"),
+    );
+
+    let mut ev_box =
+        TrackingEval::with_geometry(Some(Benchmark::Mots), TrackingGeometry::Box, 0.5, 0.5)
+            .expect("with_geometry");
+    ev_box
+        .update_folders(&gt_root, &pred_root, None)
+        .expect("update_folders box on MOTS");
+    assert_eq!(ev_box.provenance(), hotcoco::Provenance::Extension);
+    assert_ne!(ev_box.reference_deviations(), Vec::<String>::new());
+    assert_eq!(ev_box.results().expect("results").clear.mota, 1.0);
+
+    // MOT17 with Mask on update_folders is rejected
+    let mut ev_mot17_mask =
+        TrackingEval::with_geometry(Some(Benchmark::Mot17), TrackingGeometry::Mask, 0.5, 0.5)
+            .expect("with_geometry");
+    assert!(matches!(
+        ev_mot17_mask.update_folders(&gt_root, &pred_root, None),
+        Err(Error::InvalidInput(_))
+    ));
+
+    // TrackingGeometry::Mask on update() is rejected
+    let mut ev_mask =
+        TrackingEval::with_geometry(None, TrackingGeometry::Mask, 0.5, 0.5).expect("new");
+    assert!(matches!(
+        ev_mask.update("s", &[], 6, &[], 6, 1),
+        Err(Error::InvalidInput(_))
+    ));
+}
+
+#[test]
+fn update_sequence_and_dataset_routing_and_atomic_errors() {
+    use hotcoco::BoxFormat;
+    use hotcoco::data::{Annotations, Classes, Dataset, ObjectColumns, Predictions, Sequence};
+    use hotcoco::types::Category;
+
+    let classes = Classes::from_categories(vec![Category {
+        id: 1,
+        name: "pedestrian".to_owned(),
+        ..Default::default()
+    }])
+    .expect("classes");
+
+    let make_seq = |name: &str, boxes: Vec<[f64; 4]>, fids: Vec<u64>, tids: Vec<u64>| {
+        let n = boxes.len();
+        let anns = Annotations::from_columns(
+            ObjectColumns::new(vec![1; n])
+                .boxes(boxes, BoxFormat::Xywh)
+                .frame_ids(fids)
+                .track_ids(tids),
+        )
+        .expect("anns");
+        Sequence::new(name, 2, anns)
+            .expect("seq")
+            .with_classes(classes.clone())
+    };
+
+    let s_b = make_seq("seq-b", vec![[0.0, 0.0, 10.0, 10.0]], vec![1], vec![1]);
+    let s_a = make_seq("seq-a", vec![[0.0, 0.0, 10.0, 10.0]], vec![1], vec![1]);
+    let ds = Dataset::from_sequences(classes.clone(), vec![s_b.clone(), s_a.clone()]).expect("ds");
+
+    // 1. Routing by (sequence_name, frame_id) ignores unknown sequence names
+    let pred_seq = Predictions::from_columns(
+        ObjectColumns::new(vec![1, 1, 1])
+            .boxes(
+                vec![
+                    [0.0, 0.0, 10.0, 10.0],
+                    [0.0, 0.0, 10.0, 10.0],
+                    [0.0, 0.0, 10.0, 10.0],
+                ],
+                BoxFormat::Xywh,
+            )
+            .scores(vec![0.9, 0.9, 0.9])
+            .track_ids(vec![10, 20, 30])
+            .frame_ids(vec![1, 1, 1])
+            .sequence_names(vec![
+                "seq-a".to_owned(),
+                "seq-b".to_owned(),
+                "seq-extra".to_owned(),
+            ]),
+    )
+    .expect("pred");
+    let mut ev1 = TrackingEval::new(None, 0.5, 0.5).expect("new");
+    ev1.update_dataset(&ds, &pred_seq).expect("update_dataset");
+    assert_eq!(ev1.results().expect("results").clear.counts.tp, 2);
+    assert_eq!(ev1.results().expect("results").clear.counts.fp, 0);
+
+    // 2. Routing by image_id only
+    let img_a1 = ds.sequence("seq-a").expect("seq-a").frames()[0].id();
+    let img_b1 = ds.sequence("seq-b").expect("seq-b").frames()[0].id();
+    let pred_img = Predictions::from_columns(
+        ObjectColumns::new(vec![1, 1])
+            .boxes(
+                vec![[0.0, 0.0, 10.0, 10.0], [0.0, 0.0, 10.0, 10.0]],
+                BoxFormat::Xywh,
+            )
+            .scores(vec![0.9, 0.9])
+            .track_ids(vec![10, 20])
+            .image_ids(vec![img_a1, img_b1]),
+    )
+    .expect("pred");
+    let mut ev2 = TrackingEval::new(None, 0.5, 0.5).expect("new");
+    ev2.update_dataset(&ds, &pred_img).expect("update_dataset");
+    assert_eq!(ev1.results().expect("r1"), ev2.results().expect("r2"));
+
+    // 3. Unknown image_id errors
+    let bad_img = Predictions::from_columns(
+        ObjectColumns::new(vec![1])
+            .boxes(vec![[0.0, 0.0, 10.0, 10.0]], BoxFormat::Xywh)
+            .track_ids(vec![1])
+            .image_ids(vec![9999]),
+    )
+    .expect("bad_img");
+    let mut ev_err = TrackingEval::new(None, 0.5, 0.5).expect("new");
+    assert!(matches!(
+        ev_err.update_dataset(&ds, &bad_img),
+        Err(Error::InvalidInput(m)) if m.contains("9999")
+    ));
+
+    // 4. Conflicting frame_id and image_id errors
+    let conflict = Predictions::from_columns(
+        ObjectColumns::new(vec![1])
+            .boxes(vec![[0.0, 0.0, 10.0, 10.0]], BoxFormat::Xywh)
+            .track_ids(vec![1])
+            .frame_ids(vec![2])
+            .image_ids(vec![img_a1]),
+    )
+    .expect("conflict");
+    assert!(matches!(
+        ev_err.update_sequence(&s_a, &conflict),
+        Err(Error::InvalidInput(_))
+    ));
+
+    // 5. Atomic multi-sequence error reports first failing sequence in sorted name order ("seq-a")
+    let bad_b = make_seq(
+        "seq-b",
+        vec![[0.0, 0.0, 10.0, 10.0], [0.0, 0.0, 10.0, 10.0]],
+        vec![1, 1],
+        vec![5, 5],
+    );
+    let bad_a = make_seq(
+        "seq-a",
+        vec![[0.0, 0.0, 10.0, 10.0], [0.0, 0.0, 10.0, 10.0]],
+        vec![1, 1],
+        vec![7, 7],
+    );
+    let bad_ds = Dataset::from_sequences(classes, vec![bad_b, bad_a]).expect("bad_ds");
+    let empty_pred = Predictions::from_columns(ObjectColumns::new(Vec::new())).expect("empty");
+    let err = ev_err
+        .update_dataset(&bad_ds, &empty_pred)
+        .expect_err("duplicate id");
+    assert!(
+        matches!(&err, Error::InvalidInput(m) if m.contains("seq-a")),
+        "expected seq-a error deterministically first, got {err:?}"
+    );
+    assert!(
+        matches!(ev_err.results(), Err(Error::InvalidState(_))),
+        "atomic update_dataset committed nothing on error"
+    );
+}
+
+#[test]
+fn multi_class_tracking_aggregation_merge_and_duplicate_names() {
+    use hotcoco::BoxFormat;
+    use hotcoco::data::{Annotations, Classes, Dataset, ObjectColumns, Predictions, Sequence};
+    use hotcoco::types::Category;
+
+    // Two classes, with duplicate names tested separately below.
+    let classes = Classes::from_categories(vec![
+        Category {
+            id: 1,
+            name: "car".to_owned(),
+            ..Default::default()
+        },
+        Category {
+            id: 2,
+            name: "pedestrian".to_owned(),
+            ..Default::default()
+        },
+    ])
+    .expect("classes");
+
+    // seq-1: car (1) perfect match; pedestrian (2) absent
+    let s1 = Sequence::new(
+        "seq-1",
+        2,
+        Annotations::from_columns(
+            ObjectColumns::new(vec![1])
+                .boxes(vec![[0.0, 0.0, 10.0, 10.0]], BoxFormat::Xywh)
+                .frame_ids(vec![1])
+                .track_ids(vec![1]),
+        )
+        .expect("anns1"),
+    )
+    .expect("s1")
+    .with_classes(classes.clone());
+    let p1 = Predictions::from_columns(
+        ObjectColumns::new(vec![1])
+            .boxes(vec![[0.0, 0.0, 10.0, 10.0]], BoxFormat::Xywh)
+            .frame_ids(vec![1])
+            .track_ids(vec![10])
+            .sequence_names(vec!["seq-1".to_owned()]),
+    )
+    .expect("p1");
+
+    // seq-2: pedestrian (2) has 1 FN (unmatched); car (1) absent
+    let s2 = Sequence::new(
+        "seq-2",
+        3,
+        Annotations::from_columns(
+            ObjectColumns::new(vec![2])
+                .boxes(vec![[0.0, 0.0, 10.0, 10.0]], BoxFormat::Xywh)
+                .frame_ids(vec![1])
+                .track_ids(vec![2]),
+        )
+        .expect("anns2"),
+    )
+    .expect("s2")
+    .with_classes(classes.clone());
+    let p2 = Predictions::from_columns(ObjectColumns::new(Vec::new())).expect("p2");
+
+    let full_ds = Dataset::from_sequences(classes, vec![s1.clone(), s2.clone()]).expect("ds");
+    let mut ev_full = TrackingEval::new(None, 0.5, 0.5).expect("new");
+    ev_full.update_dataset(&full_ds, &p1).expect("full");
+
+    // results()/stats()/curves() error with InvalidState on multi-class runs
+    assert!(matches!(ev_full.results(), Err(Error::InvalidState(_))));
+    assert!(matches!(ev_full.stats(), Err(Error::InvalidState(_))));
+    assert!(matches!(ev_full.curves(), Err(Error::InvalidState(_))));
+
+    let per_cls = ev_full.per_class_results();
+    assert_eq!(per_cls.len(), 2);
+    assert_eq!(per_cls[&1].0, "car");
+    assert_eq!(per_cls[&1].1.clear.mota, 1.0);
+    assert_eq!(per_cls[&2].0, "pedestrian");
+    assert_eq!(per_cls[&2].1.clear.counts.fn_, 1);
+
+    let report = ev_full.report().expect("report");
+    assert_eq!(report.provenance, hotcoco::Provenance::Extension);
+    // Macro-averaged HOTA: (1.0 + 0.0) / 2 = 0.5
+    assert!((report.metrics["HOTA"].expect("HOTA") - 0.5).abs() < 1e-12);
+    // Summed object counts: TP = 1, FN = 1, GT_Dets = 2, Dets = 1
+    assert_eq!(report.metrics["CLR_TP"], Some(1.0));
+    assert_eq!(report.metrics["CLR_FN"], Some(1.0));
+    assert_eq!(report.metrics["GT_Dets"], Some(2.0));
+    assert_eq!(report.metrics["Dets"], Some(1.0));
+    // per_class populated
+    assert_eq!(report.per_class["car"]["MOTA"], 1.0);
+    assert_eq!(report.per_class["pedestrian"]["CLR_FN"], 1.0);
+    // summary has [car] and [pedestrian] blocks
+    let summary_text = report.summary.join("\n");
+    assert!(summary_text.contains("[car]"));
+    assert!(summary_text.contains("[pedestrian]"));
+
+    // Cross-shard merge where shard 1 only sees class 1 (s1) and shard 2 only sees class 2 (s2)
+    let c1 = Classes::from_categories(vec![Category {
+        id: 1,
+        name: "car".to_owned(),
+        ..Default::default()
+    }])
+    .expect("c1");
+    let c2 = Classes::from_categories(vec![Category {
+        id: 2,
+        name: "pedestrian".to_owned(),
+        ..Default::default()
+    }])
+    .expect("c2");
+    let s1_only = Sequence::new("seq-1", 2, s1.annotations().clone())
+        .expect("s1")
+        .with_classes(c1);
+    let s2_only = Sequence::new("seq-2", 3, s2.annotations().clone())
+        .expect("s2")
+        .with_classes(c2);
+    let mut shard1 = TrackingEval::new(None, 0.5, 0.5).expect("s1");
+    shard1.update_sequence(&s1_only, &p1).expect("u1");
+    let mut shard2 = TrackingEval::new(None, 0.5, 0.5).expect("s2");
+    shard2.update_sequence(&s2_only, &p2).expect("u2");
+    shard1.merge(&shard2).expect("merge shards");
+
+    let merged_report = shard1.report().expect("merged report");
+    assert_eq!(merged_report.metrics, report.metrics);
+    assert_eq!(merged_report.per_class, report.per_class);
+    assert_eq!(merged_report.per_group, report.per_group);
+    assert_eq!(
+        ev_full.sequence_curves("seq-1").expect("sc1"),
+        shard1.sequence_curves("seq-1").expect("sc1m")
+    );
+
+    // Duplicate class names disambiguated as "{name} (id={id})"
+    let dup_classes = Classes::from_categories(vec![
+        Category {
+            id: 1,
+            name: "thing".to_owned(),
+            ..Default::default()
+        },
+        Category {
+            id: 2,
+            name: "thing".to_owned(),
+            ..Default::default()
+        },
+    ])
+    .expect("dup");
+    let s_dup = Sequence::new(
+        "seq-dup",
+        1,
+        Annotations::from_columns(
+            ObjectColumns::new(vec![1, 2])
+                .boxes(
+                    vec![[0.0, 0.0, 5.0, 5.0], [10.0, 10.0, 5.0, 5.0]],
+                    BoxFormat::Xywh,
+                )
+                .frame_ids(vec![1, 1])
+                .track_ids(vec![1, 2]),
+        )
+        .expect("anns"),
+    )
+    .expect("seq")
+    .with_classes(dup_classes);
+    let mut ev_dup = TrackingEval::new(None, 0.5, 0.5).expect("dup");
+    ev_dup.update_sequence(&s_dup, &p2).expect("update");
+    assert!(ev_dup.has_duplicate_class_names());
+    let dup_report = ev_dup.report().expect("dup report");
+    assert!(dup_report.per_class.contains_key("thing (id=1)"));
+    assert!(dup_report.per_class.contains_key("thing (id=2)"));
+}
+
+#[test]
+fn mot17_mask_geometry_unsorted_frames_match_sorted_order() {
+    use hotcoco::data::{
+        Annotations, Classes, Dataset, Masks, ObjectColumns, Predictions, Sequence,
+    };
+    use hotcoco::tracking::TrackingGeometry;
+    use hotcoco::types::Category;
+
+    let encode_rect = |h: u32, w: u32, x0: u32, y0: u32, x1: u32, y1: u32| {
+        let mut buf = vec![0u8; (h * w) as usize];
+        for x in x0..x1 {
+            for y in y0..y1 {
+                buf[(x * h + y) as usize] = 1;
+            }
+        }
+        hotcoco::mask::encode(&buf, h, w).expect("encode")
+    };
+
+    // Frame 1 uses 4x4 masks; Frame 2 uses 6x6 masks, with disjoint objects per frame.
+    let f1_tl = encode_rect(4, 4, 0, 0, 2, 2);
+    let f1_br = encode_rect(4, 4, 2, 2, 4, 4);
+    let f2_tl = encode_rect(6, 6, 0, 0, 2, 2);
+    let f2_br = encode_rect(6, 6, 4, 4, 6, 6);
+
+    let classes = Classes::from_categories(vec![Category {
+        id: 1,
+        name: "pedestrian".to_owned(),
+        ..Default::default()
+    }])
+    .expect("classes");
+
+    let build_case = |gt_order: &[(u64, u64, &hotcoco::types::Rle)],
+                      pred_order: &[(u64, u64, &hotcoco::types::Rle)]| {
+        let gt_fids: Vec<u64> = gt_order.iter().map(|r| r.0).collect();
+        let gt_tids: Vec<u64> = gt_order.iter().map(|r| r.1).collect();
+        let gt_rles: Vec<hotcoco::types::Rle> = gt_order.iter().map(|r| r.2.clone()).collect();
+        let anns = Annotations::from_columns(
+            ObjectColumns::new(vec![1; gt_order.len()])
+                .frame_ids(gt_fids)
+                .track_ids(gt_tids)
+                .masks(Masks::from_rles(gt_rles).expect("gt masks")),
+        )
+        .expect("anns");
+        let seq = Sequence::new("seq-mask", 2, anns)
+            .expect("seq")
+            .with_classes(classes.clone());
+
+        let pred_fids: Vec<u64> = pred_order.iter().map(|r| r.0).collect();
+        let pred_tids: Vec<u64> = pred_order.iter().map(|r| r.1).collect();
+        let pred_rles: Vec<hotcoco::types::Rle> = pred_order.iter().map(|r| r.2.clone()).collect();
+        let pred = Predictions::from_columns(
+            ObjectColumns::new(vec![1; pred_order.len()])
+                .frame_ids(pred_fids)
+                .track_ids(pred_tids)
+                .scores(vec![0.9; pred_order.len()])
+                .sequence_names(vec!["seq-mask".to_owned(); pred_order.len()])
+                .masks(Masks::from_rles(pred_rles).expect("pred masks")),
+        )
+        .expect("pred");
+        (seq, pred)
+    };
+
+    let (seq_sorted, pred_sorted) = build_case(
+        &[
+            (1, 1, &f1_tl),
+            (1, 2, &f1_br),
+            (2, 1, &f2_tl),
+            (2, 2, &f2_br),
+        ],
+        &[
+            (1, 10, &f1_tl),
+            (1, 20, &f1_br),
+            (2, 10, &f2_tl),
+            (2, 20, &f2_br),
+        ],
+    );
+    let (seq_unsorted, pred_unsorted) = build_case(
+        &[
+            (2, 1, &f2_tl),
+            (1, 2, &f1_br),
+            (2, 2, &f2_br),
+            (1, 1, &f1_tl),
+        ],
+        &[
+            (2, 20, &f2_br),
+            (1, 10, &f1_tl),
+            (2, 10, &f2_tl),
+            (1, 20, &f1_br),
+        ],
+    );
+
+    let mut ev_sorted =
+        TrackingEval::with_geometry(Some(Benchmark::Mot17), TrackingGeometry::Mask, 0.5, 0.5)
+            .expect("ev_sorted");
+    ev_sorted
+        .update_sequence(&seq_sorted, &pred_sorted)
+        .expect("update_sequence sorted");
+
+    let mut ev_unsorted_seq =
+        TrackingEval::with_geometry(Some(Benchmark::Mot17), TrackingGeometry::Mask, 0.5, 0.5)
+            .expect("ev_unsorted_seq");
+    ev_unsorted_seq
+        .update_sequence(&seq_unsorted, &pred_unsorted)
+        .expect("update_sequence unsorted");
+
+    let r_sorted = ev_sorted.results().expect("sorted results");
+    let r_unsorted_seq = ev_unsorted_seq.results().expect("unsorted seq results");
+    assert_eq!(r_sorted, r_unsorted_seq);
+    assert_eq!(r_sorted.clear.counts.tp, 4);
+    assert_eq!(r_sorted.clear.mota, 1.0);
+    assert_eq!(r_sorted.identity.idf1, 1.0);
+
+    let ds_unsorted =
+        Dataset::from_sequences(classes.clone(), vec![seq_unsorted]).expect("ds_unsorted");
+    let mut ev_unsorted_ds =
+        TrackingEval::with_geometry(Some(Benchmark::Mot17), TrackingGeometry::Mask, 0.5, 0.5)
+            .expect("ev_unsorted_ds");
+    ev_unsorted_ds
+        .update_dataset(&ds_unsorted, &pred_unsorted)
+        .expect("update_dataset unsorted");
+    assert_eq!(
+        ev_unsorted_ds.results().expect("unsorted ds results"),
+        r_sorted
+    );
+    assert_eq!(
+        ev_unsorted_ds.report().expect("ds report").metrics,
+        ev_sorted.report().expect("sorted report").metrics
+    );
+}
+
+#[test]
+fn mixing_legacy_update_and_update_sequence_on_non_default_class() {
+    use hotcoco::BoxFormat;
+    use hotcoco::data::{Annotations, Classes, Dataset, ObjectColumns, Predictions, Sequence};
+    use hotcoco::types::Category;
+
+    let gt_legacy = row(1.0, 1.0, 1.0, 1.0);
+    let pred_legacy = row(1.0, 10.0, 1.0, 1.0);
+
+    let classes_2 = Classes::from_categories(vec![Category {
+        id: 2,
+        name: "car".to_owned(),
+        ..Default::default()
+    }])
+    .expect("classes_2");
+    let seq_typed = Sequence::new(
+        "seq-typed",
+        3,
+        Annotations::from_columns(
+            ObjectColumns::new(vec![2])
+                .boxes(vec![[0.0, 0.0, 10.0, 10.0]], BoxFormat::Xywh)
+                .frame_ids(vec![1])
+                .track_ids(vec![1]),
+        )
+        .expect("anns"),
+    )
+    .expect("seq")
+    .with_classes(classes_2.clone());
+    let empty_pred = Predictions::from_columns(ObjectColumns::new(Vec::new())).expect("empty_pred");
+
+    // Order A: legacy update() then typed update_sequence()
+    let mut ev_a = TrackingEval::new(None, 0.5, 0.5).expect("new");
+    ev_a.update("seq-legacy", &gt_legacy, 9, &pred_legacy, 9, 2)
+        .expect("legacy update");
+    ev_a.update_sequence(&seq_typed, &empty_pred)
+        .expect("update_sequence");
+
+    // Order B: typed update_sequence() then legacy update()
+    let mut ev_b = TrackingEval::new(None, 0.5, 0.5).expect("new");
+    ev_b.update_sequence(&seq_typed, &empty_pred)
+        .expect("update_sequence");
+    ev_b.update("seq-legacy", &gt_legacy, 9, &pred_legacy, 9, 2)
+        .expect("legacy update");
+
+    for (label, ev) in [("update_then_seq", &ev_a), ("seq_then_update", &ev_b)] {
+        assert!(
+            matches!(ev.results(), Err(Error::InvalidState(_))),
+            "{label}"
+        );
+        let per_cls = ev.per_class_results();
+        assert_eq!(per_cls.len(), 2, "{label}");
+        assert_eq!(per_cls[&1].0, "object", "{label}");
+        assert_eq!(per_cls[&1].1.clear.counts.tp, 1, "{label}");
+        assert_eq!(per_cls[&1].1.clear.counts.fn_, 0, "{label}");
+        assert_eq!(per_cls[&1].1.clear.counts.frames, 2, "{label}");
+        assert_eq!(per_cls[&1].1.count.frames, None, "{label}");
+        assert_eq!(per_cls[&2].0, "car", "{label}");
+        assert_eq!(per_cls[&2].1.clear.counts.tp, 0, "{label}");
+        assert_eq!(per_cls[&2].1.clear.counts.fn_, 1, "{label}");
+        assert_eq!(per_cls[&2].1.clear.counts.frames, 0, "{label}");
+        assert_eq!(per_cls[&2].1.count.frames, None, "{label}");
+        let summary = ev.summarize_lines().join("\n");
+        assert!(summary.contains("[object]"), "{label}");
+        assert!(summary.contains("[car]"), "{label}");
+        assert_eq!(summary.matches("seq-legacy").count(), 8, "{label}");
+        assert_eq!(summary.matches("seq-typed").count(), 8, "{label}");
+    }
+
+    let rep_a = ev_a.report().expect("rep_a");
+    let rep_b = ev_b.report().expect("rep_b");
+    assert_eq!(rep_a.metrics, rep_b.metrics);
+    assert_eq!(rep_a.per_class, rep_b.per_class);
+    assert_eq!(rep_a.per_group, rep_b.per_group);
+    assert!(rep_a.per_class.contains_key("object"));
+    assert!(rep_a.per_class.contains_key("car"));
+    assert!(rep_a.per_group.contains_key("seq-legacy"));
+    assert!(rep_a.per_group.contains_key("seq-typed"));
+    assert_eq!(rep_a.metrics["CLR_TP"], Some(1.0));
+    assert_eq!(rep_a.metrics["CLR_FN"], Some(1.0));
+    assert!((rep_a.metrics["HOTA"].expect("HOTA") - 0.5).abs() < 1e-12);
+
+    // Order C & D: update() <-> update_dataset() and update_folders() <-> update_sequence()
+    let ds_typed = Dataset::from_sequences(classes_2, vec![seq_typed.clone()]).expect("ds_typed");
+    let mut ev_ds = TrackingEval::new(None, 0.5, 0.5).expect("new");
+    ev_ds
+        .update("seq-legacy", &gt_legacy, 9, &pred_legacy, 9, 2)
+        .expect("legacy update");
+    ev_ds
+        .update_dataset(&ds_typed, &empty_pred)
+        .expect("update_dataset");
+    assert_eq!(ev_ds.report().expect("rep_ds").per_class, rep_a.per_class);
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let gt_dir = dir.path().join("gt").join("seq-legacy");
+    let pred_dir = dir.path().join("pred");
+    std::fs::create_dir_all(gt_dir.join("gt")).expect("gt_dir");
+    std::fs::create_dir_all(&pred_dir).expect("pred_dir");
+    std::fs::write(gt_dir.join("seqinfo.ini"), "[Sequence]\nseqLength=2\n").expect("ini");
+    std::fs::write(gt_dir.join("gt").join("gt.txt"), "1,1,10,10,20,40,1,1,1\n").expect("gt");
+    std::fs::write(pred_dir.join("seq-legacy.txt"), "1,10,10,10,20,40,1,1,1\n").expect("pred");
+
+    let mut ev_folders_then_seq = TrackingEval::new(None, 0.5, 0.5).expect("new");
+    ev_folders_then_seq
+        .update_folders(&dir.path().join("gt"), &pred_dir, None)
+        .expect("update_folders");
+    ev_folders_then_seq
+        .update_sequence(&seq_typed, &empty_pred)
+        .expect("update_sequence");
+    assert_eq!(
+        ev_folders_then_seq.report().expect("rep_fs").per_class,
+        rep_a.per_class
+    );
+
+    let mut ev_seq_then_folders = TrackingEval::new(None, 0.5, 0.5).expect("new");
+    ev_seq_then_folders
+        .update_sequence(&seq_typed, &empty_pred)
+        .expect("update_sequence");
+    ev_seq_then_folders
+        .update_folders(&dir.path().join("gt"), &pred_dir, None)
+        .expect("update_folders");
+    assert_eq!(
+        ev_seq_then_folders.report().expect("rep_sf").per_class,
+        rep_a.per_class
+    );
+}
+
+#[test]
+fn update_folders_rejects_path_traversal_seqmap_entries() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let gt_root = dir.path().join("gt");
+    let pred_root = dir.path().join("pred");
+    std::fs::create_dir_all(gt_root.join("s1").join("gt")).expect("gt_dir");
+    std::fs::create_dir_all(&pred_root).expect("pred_dir");
+    std::fs::write(
+        gt_root.join("s1").join("seqinfo.ini"),
+        "[Sequence]\nseqLength=1\n",
+    )
+    .expect("ini");
+    std::fs::write(
+        gt_root.join("s1").join("gt").join("gt.txt"),
+        "1,1,0,0,5,5,1,1,1\n",
+    )
+    .expect("gt");
+    std::fs::write(pred_root.join("s1.txt"), "1,1,0,0,5,5,1,1,1\n").expect("pred");
+
+    for bad_name in ["../escape", "/tmp/abs", ".", "..", "sub/dir", "sub\\dir"] {
+        let seqmap = dir.path().join("seqmap.txt");
+        std::fs::write(&seqmap, format!("name\n{bad_name}\n")).expect("seqmap");
+        let mut ev = TrackingEval::new(Some(Benchmark::Mot17), 0.5, 0.5).expect("new");
+        let res = ev.update_folders(&gt_root, &pred_root, Some(&seqmap));
+        assert!(
+            matches!(res, Err(Error::InvalidInput(ref m)) if m.contains("invalid sequence name")),
+            "expected InvalidInput for {bad_name:?}, got {res:?}"
+        );
+        assert!(ev.sequence_results().is_empty(), "{bad_name:?}");
+    }
+}
+
+#[test]
+fn huge_num_frames_returns_invalid_input() {
+    use hotcoco::data::{Annotations, Sequence};
+    let anns = Annotations::default();
+    let res = Sequence::new("huge", usize::MAX / 2, anns);
+    assert!(matches!(res, Err(Error::InvalidInput(_))));
+}
+
+#[test]
+fn multi_class_motp_sum_is_summed_across_classes() {
+    use hotcoco::BoxFormat;
+    use hotcoco::data::{Annotations, Classes, ObjectColumns, Predictions, Sequence};
+    use hotcoco::types::Category;
+
+    let classes = Classes::from_categories(vec![
+        Category {
+            id: 1,
+            name: "car".to_owned(),
+            ..Default::default()
+        },
+        Category {
+            id: 2,
+            name: "ped".to_owned(),
+            ..Default::default()
+        },
+    ])
+    .expect("classes");
+    let seq = Sequence::new(
+        "s1",
+        1,
+        Annotations::from_columns(
+            ObjectColumns::new(vec![1, 2])
+                .boxes(
+                    vec![[0.0, 0.0, 10.0, 10.0], [50.0, 50.0, 10.0, 10.0]],
+                    BoxFormat::Xywh,
+                )
+                .frame_ids(vec![1, 1])
+                .track_ids(vec![1, 2]),
+        )
+        .expect("anns"),
+    )
+    .expect("seq")
+    .with_classes(classes);
+    let pred = Predictions::from_columns(
+        ObjectColumns::new(vec![1, 2])
+            .boxes(
+                vec![[0.0, 0.0, 10.0, 10.0], [50.0, 50.0, 10.0, 10.0]],
+                BoxFormat::Xywh,
+            )
+            .frame_ids(vec![1, 1])
+            .track_ids(vec![1, 2])
+            .scores(vec![1.0, 1.0]),
+    )
+    .expect("pred");
+
+    let mut ev = TrackingEval::new(None, 0.5, 0.5).expect("ev");
+    ev.update_sequence(&seq, &pred).expect("update_sequence");
+    let report = ev.report().expect("report");
+    assert_eq!(report.metrics["CLR_TP"], Some(2.0));
+    assert_eq!(report.metrics["MOTP_sum"], Some(2.0));
+}
+
+#[test]
+fn typed_mot_rejects_missing_crowd_track_id_and_non_finite_pred_score() {
+    use hotcoco::BoxFormat;
+    use hotcoco::data::{Annotations, ObjectColumns, Predictions, Sequence};
+
+    // Crowd row with missing track_id is allowed by Sequence::new (built via
+    // io::load_mots for a class-10 ignore row with id = -1), rejected by MOT17.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let seq_dir = dir.path().join("gt").join("m1");
+    std::fs::create_dir_all(seq_dir.join("gt")).expect("mkdir");
+    std::fs::write(
+        seq_dir.join("seqinfo.ini"),
+        "[Sequence]\nname=m1\nimWidth=4\nimHeight=4\nseqLength=1\n",
+    )
+    .expect("ini");
+    let rle = hotcoco::mask::rle_to_string(&hotcoco::mask::encode(&[1u8; 16], 4, 4).expect("rle"));
+    std::fs::write(
+        seq_dir.join("gt").join("gt.txt"),
+        format!("1 -1 10 4 4 {rle}\n"),
+    )
+    .expect("gt");
+    let ds = hotcoco::io::load_mots(&dir.path().join("gt"), None).expect("load_mots");
+    let seq = ds.sequences()[0].clone();
+    let empty_pred = Predictions::from_columns(
+        ObjectColumns::new(vec![])
+            .masks(hotcoco::data::Masks::new())
+            .frame_ids(vec![])
+            .track_ids(vec![]),
+    )
+    .expect("empty pred");
+    let mut ev_mask = TrackingEval::with_geometry(
+        Some(Benchmark::Mot17),
+        hotcoco::tracking::TrackingGeometry::Mask,
+        0.5,
+        0.5,
+    )
+    .expect("ev_mask");
+    assert!(matches!(
+        ev_mask.update_sequence(&seq, &empty_pred),
+        Err(Error::InvalidInput(ref m)) if m.contains("missing track_id")
+    ));
+    let mut ev = TrackingEval::new(Some(Benchmark::Mot17), 0.5, 0.5).expect("ev");
+
+    // Non-finite (inf) prediction score is rejected by MOT17.
+    let seq_ok = Sequence::new(
+        "s2",
+        1,
+        Annotations::from_columns(
+            ObjectColumns::new(vec![1])
+                .boxes(vec![[0.0, 0.0, 10.0, 10.0]], BoxFormat::Xywh)
+                .frame_ids(vec![1])
+                .track_ids(vec![1]),
+        )
+        .expect("anns"),
+    )
+    .expect("seq_ok");
+    let pred_inf = Predictions::from_columns(
+        ObjectColumns::new(vec![1])
+            .boxes(vec![[0.0, 0.0, 10.0, 10.0]], BoxFormat::Xywh)
+            .frame_ids(vec![1])
+            .track_ids(vec![1])
+            .scores(vec![f64::INFINITY]),
+    )
+    .expect("pred_inf");
+    assert!(matches!(
+        ev.update_sequence(&seq_ok, &pred_inf),
+        Err(Error::InvalidInput(ref m)) if m.contains("not finite")
+    ));
+}
+
+#[test]
+fn merge_and_commit_reject_conflicting_class_names() {
+    use hotcoco::BoxFormat;
+    use hotcoco::data::{Annotations, Classes, ObjectColumns, Predictions, Sequence};
+    use hotcoco::types::Category;
+
+    let make_ev = |seq_name: &str, cname: &str| {
+        let classes = Classes::from_categories(vec![Category {
+            id: 1,
+            name: cname.to_owned(),
+            ..Default::default()
+        }])
+        .expect("classes");
+        let seq = Sequence::new(
+            seq_name,
+            1,
+            Annotations::from_columns(
+                ObjectColumns::new(vec![1])
+                    .boxes(vec![[0.0, 0.0, 10.0, 10.0]], BoxFormat::Xywh)
+                    .frame_ids(vec![1])
+                    .track_ids(vec![1]),
+            )
+            .expect("anns"),
+        )
+        .expect("seq")
+        .with_classes(classes);
+        let pred = Predictions::from_columns(
+            ObjectColumns::new(vec![1])
+                .boxes(vec![[0.0, 0.0, 10.0, 10.0]], BoxFormat::Xywh)
+                .frame_ids(vec![1])
+                .track_ids(vec![1])
+                .scores(vec![1.0]),
+        )
+        .expect("pred");
+        let mut ev = TrackingEval::new(None, 0.5, 0.5).expect("ev");
+        ev.update_sequence(&seq, &pred).expect("update");
+        (ev, seq, pred)
+    };
+
+    let (mut ev_car, _, _) = make_ev("s1", "car");
+    let (ev_person, seq_person, pred_person) = make_ev("s2", "person");
+    assert!(matches!(
+        ev_car.merge(&ev_person),
+        Err(Error::InvalidInput(ref m)) if m.contains("conflicting class names")
+    ));
+    assert!(matches!(
+        ev_car.update_sequence(&seq_person, &pred_person),
+        Err(Error::InvalidInput(ref m)) if m.contains("conflicting class names")
+    ));
+    assert!(!ev_car.has_sequence("s2"));
+}
+
+#[test]
+fn crowd_only_declared_class_does_not_leak_onto_other_classes() {
+    use hotcoco::BoxFormat;
+    use hotcoco::data::{Annotations, Classes, ObjectColumns, Predictions, Sequence};
+    use hotcoco::types::Category;
+
+    let classes = Classes::from_categories(vec![
+        Category {
+            id: 1,
+            name: "car".to_owned(),
+            ..Default::default()
+        },
+        Category {
+            id: 2,
+            name: "pedestrian".to_owned(),
+            ..Default::default()
+        },
+    ])
+    .expect("classes");
+    // Class 1 has ONLY a crowd box at [0,0,10,10]; class 2 has a normal box at [50,50,10,10].
+    let seq = Sequence::new(
+        "s1",
+        1,
+        Annotations::from_columns(
+            ObjectColumns::new(vec![1, 2])
+                .boxes(
+                    vec![[0.0, 0.0, 10.0, 10.0], [50.0, 50.0, 10.0, 10.0]],
+                    BoxFormat::Xywh,
+                )
+                .crowd(vec![true, false])
+                .frame_ids(vec![1, 1])
+                .track_ids(vec![0, 1]),
+        )
+        .expect("anns"),
+    )
+    .expect("seq")
+    .with_classes(classes);
+    // Pedestrian FP right on top of the car crowd box — must NOT be suppressed.
+    let pred = Predictions::from_columns(
+        ObjectColumns::new(vec![2, 2])
+            .boxes(
+                vec![[50.0, 50.0, 10.0, 10.0], [0.0, 0.0, 10.0, 10.0]],
+                BoxFormat::Xywh,
+            )
+            .frame_ids(vec![1, 1])
+            .track_ids(vec![1, 2])
+            .scores(vec![1.0, 0.9]),
+    )
+    .expect("pred");
+    let mut ev = TrackingEval::new(None, 0.5, 0.5).expect("ev");
+    ev.update_sequence(&seq, &pred).expect("update");
+    assert_eq!(ev.report().expect("report").metrics["CLR_FP"], Some(1.0));
+}
+
+#[test]
+fn custom_mask_tracking_rejects_overlapping_masks() {
+    use hotcoco::data::{Annotations, Masks, ObjectColumns, Predictions, Sequence};
+
+    let m = vec![1u8; 4 * 4];
+    let mut stack = Vec::with_capacity(32);
+    stack.extend_from_slice(&m);
+    stack.extend_from_slice(&m);
+    let seq = Sequence::new(
+        "s1",
+        1,
+        Annotations::from_columns(
+            ObjectColumns::new(vec![1, 1])
+                .masks(Masks::from_rows(&stack, 2, 4, 4).expect("masks"))
+                .frame_ids(vec![1, 1])
+                .track_ids(vec![1, 2]),
+        )
+        .expect("anns"),
+    )
+    .expect("seq");
+    let pred = Predictions::from_columns(
+        ObjectColumns::new(vec![])
+            .masks(Masks::new())
+            .frame_ids(vec![])
+            .track_ids(vec![]),
+    )
+    .expect("pred");
+    let mut ev =
+        TrackingEval::with_geometry(None, hotcoco::tracking::TrackingGeometry::Mask, 0.5, 0.5)
+            .expect("ev");
+    assert!(matches!(
+        ev.update_sequence(&seq, &pred),
+        Err(Error::InvalidInput(ref m)) if m.contains("overlapping masks")
+    ));
+}
