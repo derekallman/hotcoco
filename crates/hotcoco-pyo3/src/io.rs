@@ -1,4 +1,4 @@
-//! Python bindings for `hotcoco::io` — MOTChallenge and MOTS sequence/dataset loaders.
+//! Python bindings for `hotcoco::io` — MOTChallenge, MOTS, and TAO / BURST loaders.
 
 use std::path::PathBuf;
 
@@ -107,11 +107,59 @@ fn load_mots_predictions(
     PyPredictions::loaded(py, pred)
 }
 
+#[doc = "Load a TAO / BURST COCO-video ground-truth JSON file into a
+sequence-backed ``Dataset``.
+
+Preserves real video ids (``Sequence.id``), real image ids (``Image.id``),
+federated ``neg_category_ids`` / ``not_exhaustive_category_ids`` on sequences
+and frames, and category ``frequency`` buckets (``\"r\"``, ``\"c\"``, ``\"f\"``).
+Supports ``bbox`` and/or ``segmentation`` (compressed RLE, uncompressed RLE,
+and polygons).
+
+Raises ``FileNotFoundError`` for missing files and ``ValueError`` for malformed
+JSON, missing required keys, duplicate ids, unknown references, non-finite
+values, or invalid masks."]
+#[pyfunction]
+#[pyo3(signature = (gt_json))]
+fn load_tao(py: Python<'_>, gt_json: PathBuf) -> PyResult<PyDataset> {
+    let dataset = py
+        .detach(|| hotcoco_core::io::load_tao(&gt_json))
+        .map_err(to_pyerr)?;
+    PyDataset::loaded(py, dataset)
+}
+
+#[doc = "Load TAO / BURST prediction JSON into ``Predictions``.
+
+Reads a JSON list of ``{image_id, category_id, track_id, score, bbox?,
+segmentation?, video_id?}`` records. When ``gt`` is provided, resolves each
+``image_id`` across ``gt``'s sequences, validates ``video_id`` matches the
+owning sequence id when present, and populates ``sequence_names``,
+``sequence_ids``, and 1-based ``frame_ids``.
+
+Raises ``FileNotFoundError`` for missing files and ``ValueError`` for malformed
+JSON, non-finite scores or boxes, missing geometry, invalid masks, unknown
+``image_id``, or mismatched ``video_id``."]
+#[pyfunction]
+#[pyo3(signature = (pred_json, *, gt=None))]
+fn load_tao_predictions(
+    py: Python<'_>,
+    pred_json: PathBuf,
+    gt: Option<&Bound<'_, PyDataset>>,
+) -> PyResult<PyPredictions> {
+    let gt_arc = gt.map(|g| g.get().dataset());
+    let pred = py
+        .detach(|| hotcoco_core::io::load_tao_predictions(&pred_json, gt_arc.as_deref()))
+        .map_err(to_pyerr)?;
+    PyPredictions::loaded(py, pred)
+}
+
 pub fn register(py: Python<'_>) -> PyResult<Bound<'_, PyModule>> {
     let m = PyModule::new(py, "io")?;
     m.add_function(wrap_pyfunction!(load_mot, &m)?)?;
     m.add_function(wrap_pyfunction!(load_mot_predictions, &m)?)?;
     m.add_function(wrap_pyfunction!(load_mots, &m)?)?;
     m.add_function(wrap_pyfunction!(load_mots_predictions, &m)?)?;
+    m.add_function(wrap_pyfunction!(load_tao, &m)?)?;
+    m.add_function(wrap_pyfunction!(load_tao_predictions, &m)?)?;
     Ok(m)
 }

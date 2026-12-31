@@ -9,6 +9,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- **TAO and BURST tracking (`TrackingEval("TAO")`, `io.load_tao`, `io.load_tao_predictions`).**
+  Evaluates federated COCO-video boxes (`geometry="box"`) and BURST RLE masks (`geometry="mask"`)
+  against TrackEval, adding `TrackAP`, `TrackAP50`, `TrackAP75`, and `TrackAPr`/`c`/`f`
+  with `MAX_DETECTIONS = 300` and `CLR_Frames` summed across classes (`"parity_verified"`).
+- **Federated metadata on `Sequence`.** Adds keyword-only `neg_category_ids` and
+  `not_exhaustive_category_ids` (lists, tuples, or 1-D integer numpy arrays) and read-only
+  `list[int]` properties.
 - **MOTS mask tracking (`TrackingEval("MOTS")` and `geometry="mask"`).** Evaluates
   MOTS RLE mask folders and in-memory sequences against TrackEval `MOTSChallenge`
   (class-10 ignore merging, pre-filter disjointness and unique-id checks, strict
@@ -22,11 +29,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - **`Dataset.save()` and `Predictions.save()` warn (`DatasetWarning`) about tracking data**
   the file leaves out: `sequences`, `track_ids`, `frame_ids`, and `sequence_names`.
 - **`hotcoco.io` tracking loaders.** `load_mot`, `load_mot_predictions`, `load_mots`,
-  and `load_mots_predictions` return static `Dataset` and `Predictions` types.
+  `load_mots_predictions`, `load_tao`, and `load_tao_predictions` return static `Dataset`
+  and `Predictions` types.
 - **Rust: Seam 1 column store and tracking additions.** Adds `hotcoco::io`,
   `hotcoco::data::{ColumnStore, ColumnTable, ColumnData, ColumnEntry, ChildTable,
   GroupIndex, GroupKey, Sequence}`, `Masks::{from_rle_strings,to_bboxes}`,
-  `TrackingGeometry`, `Benchmark::Mots`, and
+  `metrics::track_map`, `TrackingGeometry`, `Benchmark::{Mots,Tao}`, and
   `TrackingEval::{with_geometry,update_sequence,update_dataset,per_class_results,has_sequence}`.
 - **`hotcoco.compare_html` and `coco compare --html`** write a self-contained Cyanotype
   HTML diff comparing two detection evaluations using inline SVG, minimal vanilla JS,

@@ -101,7 +101,7 @@ impl PartialEq for Image {
 
 impl Image {
     /// The image of `record`, read with the keys `given`.
-    pub(super) fn of(record: types::Image, given: ImageKeys) -> Self {
+    pub(crate) fn of(record: types::Image, given: ImageKeys) -> Self {
         Image { record, given }
     }
 
@@ -837,11 +837,13 @@ impl Dataset {
 
     /// The dataset of `sequences` as they are: every frame keeps its image
     /// id, and every sequence its class list.
-    pub(super) fn from_numbered_sequences(
+    pub(crate) fn from_numbered_sequences(
         classes: Classes,
         sequences: Vec<Sequence>,
     ) -> Result<Self> {
         let mut seen_names = FxHashSet::default();
+        let mut seen_seq_ids = FxHashSet::default();
+        let mut seen_image_ids = FxHashSet::default();
         let mut total_anns = 0usize;
         let mut total_frames = 0usize;
         for seq in &sequences {
@@ -850,6 +852,22 @@ impl Dataset {
                     "duplicate sequence name {:?}",
                     seq.name()
                 )));
+            }
+            if !seen_seq_ids.insert(seq.id()) {
+                return Err(Error::InvalidInput(format!(
+                    "duplicate sequence id {} in sequence {:?}",
+                    seq.id(),
+                    seq.name()
+                )));
+            }
+            for frame in seq.frames() {
+                if !seen_image_ids.insert(frame.id()) {
+                    return Err(Error::InvalidInput(format!(
+                        "duplicate image id {} in sequence {:?}",
+                        frame.id(),
+                        seq.name()
+                    )));
+                }
             }
             total_anns = total_anns.saturating_add(seq.annotations().len());
             total_frames = total_frames.saturating_add(seq.num_frames());
@@ -1950,8 +1968,37 @@ impl Serialize for Dataset {
                 .annotations
                 .sequence_ids()
                 .is_none_or(<[u64]>::is_sorted);
+        // `Sequence` serializes its annotations as records, which omits any
+        // optional column that is missing on every row of that sequence. If
+        // another sequence carries that column, `from_numbered_sequences` would
+        // reject the mismatched schemas in `concat_parts`. Fall back to `Flat`
+        // in that case.
+        let no_dropped_cols = self.sequences.iter().all(|seq| {
+            let anns = seq.annotations();
+            if anns.is_empty() {
+                return true;
+            }
+            let table = anns.table();
+            [
+                cols::BBOX,
+                cols::AREA,
+                cols::MASK,
+                cols::ID,
+                cols::KEYPOINTS,
+                cols::NUM_KEYPOINTS,
+                cols::OBB,
+                cols::GROUP_OF,
+            ]
+            .into_iter()
+            .all(|name| {
+                table
+                    .entry(name)
+                    .is_none_or(|entry| (0..anns.len()).any(|i| !entry.is_missing(i)))
+            })
+        });
         let can_write_sequences_only = !self.sequences.is_empty()
             && in_sequence_order
+            && no_dropped_cols
             && self.info.is_none()
             && self.licenses.is_empty()
             && self.unnamed.is_empty();

@@ -1,7 +1,8 @@
 # tracking
 
-Multi-object tracking — HOTA, CLEAR (MOTA, MOTP, sMOTA), and Identity
-(IDF1) — against TrackEval, on MOTChallenge 2D boxes and MOTS pixel masks.
+Multi-object tracking — HOTA, CLEAR (MOTA, MOTP, `sMOTA`), Identity (IDF1),
+and TrackMAP (`TrackAP`) — against TrackEval, on MOTChallenge 2D boxes, MOTS
+pixel masks, and TAO/BURST federated video tracking.
 
 === "Python"
 
@@ -39,8 +40,8 @@ and return shapes.
 
     | Parameter | Description |
     |-----------|-------------|
-    | `benchmark` | `"MOT15"`, `"MOT16"`, `"MOT17"`, `"MOT20"`, or `"MOTS"`, in any case: the TrackEval clean-up to apply. `None` evaluates every row or class as given. An unknown name raises `ValueError` |
-    | `geometry` | Matching geometry: `"box"` (or `"bbox"`) or `"mask"` (or `"segm"`), in any case. `None` chooses `"mask"` for `"MOTS"` and `"box"` otherwise. An unknown name raises `ValueError` |
+    | `benchmark` | `"MOT15"`, `"MOT16"`, `"MOT17"`, `"MOT20"`, `"MOTS"`, or `"TAO"`, in any case: the TrackEval clean-up to apply. `None` evaluates every row or class as given. An unknown name raises `ValueError` |
+    | `geometry` | Matching geometry: `"box"` (or `"bbox"`) or `"mask"` (or `"segm"`), in any case. `None` chooses `"mask"` for `"MOTS"` and `"box"` otherwise (including `"TAO"`, which accepts `"mask"` for BURST). An unknown name raises `ValueError` |
     | `clear_threshold` | The IoU at which CLEAR counts a match, TrackEval's `THRESHOLD` option |
     | `identity_threshold` | The same for Identity. Either threshold outside 0 to 1 raises `ValueError` |
 
@@ -49,7 +50,7 @@ and return shapes.
     ```rust
     TrackingEval::new(benchmark: Option<Benchmark>, clear_threshold: f64, identity_threshold: f64) -> Result<TrackingEval>
     TrackingEval::with_geometry(benchmark: Option<Benchmark>, geometry: TrackingGeometry, clear_threshold: f64, identity_threshold: f64) -> Result<TrackingEval>
-    "MOTS".parse::<Benchmark>() -> Result<Benchmark>                 // any case; Mot15, Mot16, Mot17, Mot20, Mots
+    "TAO".parse::<Benchmark>() -> Result<Benchmark>                  // any case; Mot15, Mot16, Mot17, Mot20, Mots, Tao
     "mask".parse::<TrackingGeometry>() -> Result<TrackingGeometry>   // any case; Box or Mask
     ```
 
@@ -57,8 +58,8 @@ and return shapes.
 
 | Method | Returns | Description |
 |--------|---------|-------------|
-| `update(name, gt, pred, *, num_frames)` | `None` | Evaluate one sequence and keep its result. `gt` and `pred` are 2-D arrays of MOTChallenge rows, `frame, id, x, y, w, h, conf, class, visibility`, as a numpy array of any integer or float dtype or a list of rows. Ground truth needs 8 columns with a benchmark and 6 without; predictions need 6. Frames run from 1 to `num_frames`. The rows are copied and evaluated without the GIL. `ValueError`, naming the sequence, when `geometry="mask"` or `benchmark="MOTS"`, on a name already evaluated, too few columns, a frame outside `1..num_frames`, a `num_frames` too large to index, a fractional or negative frame or id, a box or confidence that is not finite, a box whose far edge or area passes the largest float, a track id twice in one frame, or a benchmark's class rule; nothing is kept then. `TypeError` for an array that is not 2-D |
-| `update_folders(gt_folder, pred_folder, *, seqmap=None)` | `int` | Evaluate every sequence of a benchmark in TrackEval's layout, in parallel; returns how many. Sequence `s` is `{gt_folder}/{s}/gt/gt.txt` with the `seqLength` of `{gt_folder}/{s}/seqinfo.ini`, against `{pred_folder}/{s}.txt`. For `"MOTS"`, reads space-delimited 6-column RLE mask files (`frame id class_id h w rle`); `geometry="mask"` requires `benchmark="MOTS"` (MOT15–20 folders hold boxes only), and `"MOTS"` with `geometry="box"` evaluates boxes derived via [`Masks.to_bboxes`](data.md#masks). The sequences are those `seqmap` names after its header line, or every folder in `gt_folder` not starting with a dot. `FileNotFoundError` naming a missing folder or file; `ValueError` for a line that is not numbers, invalid RLE counts, overlapping or mismatched-size masks in MOTS, a `seqinfo.ini` with no `seqLength`, a sequence already evaluated, or anything `update` refuses. Nothing is kept then |
+| `update(name, gt, pred, *, num_frames)` | `None` | Evaluate one sequence and keep its result. `gt` and `pred` are 2-D arrays of MOTChallenge rows, `frame, id, x, y, w, h, conf, class, visibility`, as a numpy array of any integer or float dtype or a list of rows. Ground truth needs 8 columns with a benchmark and 6 without; predictions need 6. Frames run from 1 to `num_frames`. The rows are copied and evaluated without the GIL. `ValueError`, naming the sequence, when `geometry="mask"`, `benchmark="MOTS"`, or `benchmark="TAO"`, on a name already evaluated, too few columns, a frame outside `1..num_frames`, a `num_frames` too large to index, a fractional or negative frame or id, a box or confidence that is not finite, a box whose far edge or area passes the largest float, a track id twice in one frame, or a benchmark's class rule; nothing is kept then. `TypeError` for an array that is not 2-D |
+| `update_folders(gt_folder, pred_folder, *, seqmap=None)` | `int` | Evaluate every sequence of a benchmark in TrackEval's layout, in parallel; returns how many. Sequence `s` is `{gt_folder}/{s}/gt/gt.txt` with the `seqLength` of `{gt_folder}/{s}/seqinfo.ini`, against `{pred_folder}/{s}.txt`. For `"MOTS"`, reads space-delimited 6-column RLE mask files (`frame id class_id h w rle`); `geometry="mask"` requires `benchmark="MOTS"` (MOT15–20 folders hold boxes only), and `"MOTS"` with `geometry="box"` evaluates boxes derived via [`Masks.to_bboxes`](data.md#masks). `"TAO"` raises `ValueError` (use [`io.load_tao`](io.md#load_tao) with `update_dataset` or `update_sequence`). The sequences are those `seqmap` names after its header line, or every folder in `gt_folder` not starting with a dot. `FileNotFoundError` naming a missing folder or file; `ValueError` for a line that is not numbers, invalid RLE counts, overlapping or mismatched-size masks in MOTS, a `seqinfo.ini` with no `seqLength`, a sequence already evaluated, or anything `update` refuses. Nothing is kept then |
 | `update_sequence(gt, pred)` | `None` | Evaluate one [`Sequence`](data.md#sequence) against [`Predictions`](data.md#predictions), without the GIL. Predictions match `gt` by `frame_ids` (`1..=gt.num_frames`) or `image_ids` mapped via `gt.frames`; if `pred.sequence_names` is present, every entry must equal `gt.name`. `TypeError` for wrong argument types; `ValueError` for an already-evaluated sequence, missing geometry or tracking columns, or frame, mask, or track validation failures. Nothing is kept then |
 | `update_dataset(gt, pred)` | `None` | Evaluate every sequence in a sequence-backed [`Dataset`](data.md#dataset) in parallel, without the GIL. Atomic: either every sequence commits or none does. Predictions route by `(sequence_names, frame_ids)` (rows whose sequence name is absent from `gt` are ignored) or by `image_ids`. `TypeError` for wrong argument types; `ValueError` when `gt.sequences` is empty, a sequence was already evaluated, routing columns are missing or inconsistent, or any sequence fails validation |
 | `merge(other)` | `None` | Add another evaluator's sequences — the shards of a distributed run. The result is that of one evaluator over all of the sequences, multi-class runs included. `ValueError` if the two differ in benchmark, geometry, or thresholds, share a sequence, or are the same evaluator |
@@ -89,12 +90,12 @@ sequence's; and `summarize_lines()` is the printed tables.
 
 | Attribute | Contents |
 |-----|----------|
-| `metrics` | The combined run: for single-class runs, TrackEval's `COMBINED_SEQ` (the 44 `METRIC_NAMES` values, every one a float, counts included). For multi-class runs, rate and score metrics are macro-averaged across classes, object and ID counts are summed across classes, and `CLR_Frames` holds the combined frame count |
+| `metrics` | The combined run: for single-class runs, TrackEval's `COMBINED_SEQ` (the 44 `METRIC_NAMES` values, every one a float, counts included). For multi-class runs, rate and score metrics are macro-averaged across classes, object and ID counts are summed across classes, and `CLR_Frames` holds the combined frame count (summed across classes for `"TAO"`). `"TAO"` also adds `TrackAP`, `TrackAP50`, `TrackAP75`, and — when classes carry `"r"`, `"c"`, or `"f"` frequency buckets — `TrackAPr`, `TrackAPc`, and `TrackAPf` |
 | `per_group` | Sequence name → its 44 values and `Frames`, its frame count (macro-averaged rates and summed object/ID counts across all classes on multi-class runs) |
-| `per_class` | Empty for array `update()` and MOT15–20 folder runs; class name → its combined 44 values for `"MOTS"` (`"pedestrian"`) and `update_sequence` / `update_dataset` runs. Duplicate class display names are disambiguated as `"{name} (id={id})"` with a `DatasetWarning` |
+| `per_class` | Empty for array `update()` and MOT15–20 folder runs; class name → its combined 44 values for `"MOTS"` (`"pedestrian"`) and `update_sequence` / `update_dataset` runs (plus `TrackAP`, `TrackAP50`, and `TrackAP75` for `"TAO"`). Duplicate class display names are disambiguated as `"{name} (id={id})"` with a `DatasetWarning` |
 | `curves` | HOTA's per-threshold values for the combined run: `alphas`, then `HOTA`, `DetA`, `AssA`, `DetRe`, `DetPr`, `AssRe`, `AssPr`, `LocA`, `OWTA`, `HOTA_TP`, `HOTA_FN`, `HOTA_FP` (macro-averaged rates and summed counts across classes on multi-class runs) |
 | `params` | `benchmark`, `clear_threshold`, `identity_threshold`, `n_sequences`, `num_alphas`, plus `geometry` (when `"mask"`, `"MOTS"`, or multi-class) and `n_classes` (on multi-class runs) |
-| `provenance`, `deviations` | `"parity_verified"`, or `"extension"` with one entry per deviation: `benchmark` is `None` with `conf == 0` ground-truth rows, `"MOTS"` run with `geometry="box"`, `"MOT15"`–`"MOT20"` run with `geometry="mask"`, or multi-class aggregation (where TrackEval evaluates each class independently) |
+| `provenance`, `deviations` | `"parity_verified"` (including `"TAO"` with `geometry="box"` or `geometry="mask"`), or `"extension"` with one entry per deviation: `benchmark` is `None` with `conf == 0` ground-truth rows, `"MOTS"` run with `geometry="box"`, `"MOT15"`–`"MOT20"` run with `geometry="mask"`, or non-TAO multi-class aggregation (where TrackEval evaluates each class independently) |
 | `print(report)` | TrackEval's HOTA, CLEAR, Identity, and Count tables: a row per sequence and a `COMBINED` row, scores in percent. Multi-class runs emit one `[class_name]` block per class |
 
 ```python

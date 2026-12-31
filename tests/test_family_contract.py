@@ -320,9 +320,11 @@ def test_not_computed_is_none_in_a_report_and_minus_one_in_report():
     assert report.metrics["PQ_th"] is not None
 
 
-@pytest.mark.parametrize("mode", ["mots-sequence", "mots-dataset", "mot17-sequence", "mot17-dataset"])
+@pytest.mark.parametrize(
+    "mode", ["mots-sequence", "mots-dataset", "mot17-sequence", "mot17-dataset", "tao-sequence", "tao-dataset"]
+)
 def test_tracking_mots_and_typed_paths_follow_the_report_contract(mode):
-    """MOTS and typed `update_sequence`/`update_dataset` tracking runs raise
+    """MOTS, TAO, and typed `update_sequence`/`update_dataset` tracking runs raise
     `RuntimeError` before update and emit a standard `Report` afterward."""
     if mode.startswith("mots"):
         ev = tracking.TrackingEval("MOTS")
@@ -335,6 +337,15 @@ def test_tracking_mots_and_typed_paths_follow_the_report_contract(mode):
             classes=[{"id": 2, "name": "pedestrian"}],
         )
         pred = Predictions(labels=[2], masks=mask, track_ids=[5], frame_ids=[1], scores=[0.9])
+    elif mode.startswith("tao"):
+        ev = tracking.TrackingEval("TAO")
+        gt_seq = hotcoco.Sequence(
+            hotcoco.Annotations(labels=[1], xywh=[[0, 0, 10, 10]], track_ids=[1], frame_ids=[1]),
+            name="seq",
+            num_frames=1,
+            classes=[{"id": 1, "name": "car", "frequency": "r"}],
+        )
+        pred = Predictions(labels=[1], xywh=[[0, 0, 10, 10]], track_ids=[5], frame_ids=[1], scores=[0.9])
     else:
         ev = tracking.TrackingEval("MOT17")
         gt_seq = hotcoco.Sequence(
@@ -371,6 +382,8 @@ def test_tracking_mots_and_typed_paths_follow_the_report_contract(mode):
     assert report.hotcoco_version == __version__
     assert report.provenance == "parity_verified"
     assert report.deviations == []
+    if mode.startswith("tao"):
+        assert {"TrackAP", "TrackAP50", "TrackAP75", "TrackAPr"} <= set(report.metrics)
     assert len(ev.sequence_curves("seq")["HOTA"]) == 19
 
 

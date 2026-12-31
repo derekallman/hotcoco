@@ -35,7 +35,7 @@ ready for [`TrackingEval`](tracking.md).
 
 Each loader returns a single static type (`Dataset` for ground truth,
 `Predictions` for model outputs). The [tracking guide](../guide/tracking.md)
-covers the folder layouts, columns, and benchmark clean-up rules.
+covers the folder and JSON layouts, columns, and benchmark clean-up rules.
 
 ---
 
@@ -183,3 +183,66 @@ mask upfront. Sets `scores` to `1.0` and populates `masks`, `labels`,
 Raises `FileNotFoundError` for missing files or folders and `ValueError` for
 wrong column counts, malformed RLE strings, an invalid `seqmap`, or
 out-of-range frames.
+
+---
+
+## `load_tao`
+
+=== "Python"
+
+    ```python
+    io.load_tao(gt_json: str | os.PathLike[str]) -> Dataset
+    ```
+
+    | Parameter | Description |
+    |---|---|
+    | `gt_json` | Path to a TAO or BURST COCO-video ground-truth JSON file |
+
+=== "Rust"
+
+    ```rust
+    io::load_tao(gt_json: &Path) -> Result<Dataset>
+    ```
+
+Reads a TAO or BURST ground-truth JSON file into a sequence-backed
+[`Dataset`](data.md#dataset). Preserves real video ids (`Sequence.id`), real
+image ids (`Image.id`), federated `neg_category_ids` and
+`not_exhaustive_category_ids` on sequences and frames, and category `frequency`
+buckets (`"r"`, `"c"`, `"f"`). Supports `bbox` and `segmentation` (compressed
+RLE, uncompressed RLE, and polygons).
+
+Raises `FileNotFoundError` for a missing file and `ValueError` for malformed
+JSON, missing required keys, duplicate ids, unknown references, non-finite
+values, or invalid masks.
+
+---
+
+## `load_tao_predictions`
+
+=== "Python"
+
+    ```python
+    io.load_tao_predictions(
+        pred_json: str | os.PathLike[str],
+        *,
+        gt: Dataset | None = None,
+    ) -> Predictions
+    ```
+
+    | Parameter | Description |
+    |---|---|
+    | `pred_json` | Path to a TAO or BURST prediction JSON array |
+    | `gt` | Optional ground-truth `Dataset`. When provided, resolves each `image_id` across `gt`'s sequences, checks that `video_id` matches the owning sequence id when present, and populates `sequence_names` and 1-based `frame_ids` |
+
+=== "Rust"
+
+    ```rust
+    io::load_tao_predictions(pred_json: &Path, gt: Option<&Dataset>) -> Result<Predictions>
+    ```
+
+Reads a JSON array of `{image_id, category_id, track_id, score, bbox?,
+segmentation?, video_id?}` records into [`Predictions`](data.md#predictions).
+
+Raises `FileNotFoundError` for a missing file and `ValueError` for malformed
+JSON, non-finite scores or boxes, missing score or geometry, invalid masks,
+unknown `image_id`, or mismatched `video_id`.

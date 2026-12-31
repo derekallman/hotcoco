@@ -159,6 +159,8 @@ Sequence(
     height: int | None = None,
     frame_rate: float | None = None,
     classes: Classes | list[dict] | None = None,
+    neg_category_ids: Sequence[int] | NDArray[integer] | None = None,
+    not_exhaustive_category_ids: Sequence[int] | NDArray[integer] | None = None,
 )
 ```
 
@@ -170,6 +172,8 @@ Sequence(
 | `width`, `height` | Optional frame size in pixels; must be positive when given |
 | `frame_rate` | Optional frame rate in Hz; must be finite and positive when given |
 | `classes` | Optional [`Classes`](#classes) or list of category dicts |
+| `neg_category_ids` | Federated evaluation: category ids confirmed absent in this sequence. Accepts lists, tuples, or 1-D integer numpy arrays; rejects bools, floats, and negatives |
+| `not_exhaustive_category_ids` | Federated evaluation: category ids not exhaustively annotated in this sequence. Same validation rules as `neg_category_ids` |
 
 | Member | Type | Description |
 |---|---|---|
@@ -181,12 +185,15 @@ Sequence(
 | `frame_rate` | `float \| None` | Frame rate in Hz, or `None` |
 | `annotations` | `Annotations` | The object annotations in this sequence |
 | `classes` | `Classes` | The class list associated with this sequence |
+| `neg_category_ids` | `list[int]` | Federated category ids confirmed absent in this sequence |
+| `not_exhaustive_category_ids` | `list[int]` | Federated category ids not exhaustively annotated in this sequence |
 | `frames` | `list[Image]` | Synthesized frame `Image` entries, of length `num_frames` |
 
 Two sequences compare equal with `==` on their metadata, classes, frames, and
 annotations. In Rust, `Sequence::new` builds one with `with_dims`,
-`with_frame_rate`, and `with_classes` builders and `frame_index()` returning
-the `&GroupIndex<u64>` mapping 1-based `frame_id` to annotation rows.
+`with_frame_rate`, `with_classes`, `with_neg_category_ids`, and
+`with_not_exhaustive_category_ids` builders and `frame_index()` returning the
+`&GroupIndex<u64>` mapping 1-based `frame_id` to annotation rows.
 
 ---
 

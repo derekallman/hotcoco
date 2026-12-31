@@ -1,20 +1,28 @@
-//! Sequence and dataset loaders for MOTChallenge (2D boxes) and MOTS (masks).
+//! Sequence and dataset loaders for MOTChallenge (2D boxes), MOTS (masks),
+//! and TAO / BURST (COCO-video federated tracking).
 //!
 //! All loaders produce Seam 1 native types ([`Dataset`], [`Sequence`],
 //! [`Predictions`]) and validate coordinates, integer ids, frame bounds, and
-//! compressed RLE masks upfront.
+//! masks upfront.
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
+use rustc_hash::{FxHashMap, FxHashSet};
+use serde::Deserialize;
+
 use crate::data::sequence::validate_frame_count;
 use crate::data::store::cols;
 use crate::data::{
-    Annotations, Classes, ColumnData, ColumnTable, Dataset, Masks, Predictions, Sequence,
+    Annotations, Classes, ColumnData, ColumnEntry, ColumnTable, Dataset, Image, ImageKeys, Masks,
+    Predictions, Sequence,
 };
 use crate::error::{Error, Result};
 use crate::primitives::sim::corner_area;
-use crate::types::{Category, id_from_f64};
+use crate::types::{
+    self, Category, Extra, Segmentation, deserialize_flag, deserialize_opt_uint, deserialize_uint,
+    deserialize_uint_vec, id_from_f64,
+};
 
 /// Metadata read from a sequence's `seqinfo.ini` `[Sequence]` section.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -743,6 +751,7 @@ pub fn load_mot_predictions(
     Ok(Predictions::from_table(table))
 }
 
+// ---------------------------------------------------------------------------
 fn mots_classes(seen_classes: &BTreeSet<u64>) -> Result<Classes> {
     let mut categories = Vec::with_capacity(seen_classes.len());
     for &id in seen_classes {
@@ -900,6 +909,740 @@ pub fn load_mots_predictions(
     }
     if let Some(seq_ids) = sequence_ids {
         table.insert_full(cols::SEQUENCE_ID, ColumnData::U64(seq_ids))?;
+    }
+    Ok(Predictions::from_table(table))
+}
+
+// ---------------------------------------------------------------------------
+// TAO / BURST (COCO-video JSON)
+// ---------------------------------------------------------------------------
+
+#[derive(Deserialize)]
+struct TaoDatasetRaw {
+    videos: Vec<TaoVideoRaw>,
+    images: Vec<TaoImageRaw>,
+    #[serde(default)]
+    tracks: Option<Vec<TaoTrackRaw>>,
+    annotations: Vec<TaoAnnotationRaw>,
+    categories: Vec<Category>,
+}
+
+#[derive(Deserialize)]
+struct TaoVideoRaw {
+    #[serde(deserialize_with = "deserialize_uint")]
+    id: u64,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_opt_uint")]
+    width: Option<u32>,
+    #[serde(default, deserialize_with = "deserialize_opt_uint")]
+    height: Option<u32>,
+    #[serde(default)]
+    frame_rate: Option<f64>,
+    #[serde(default, deserialize_with = "deserialize_uint_vec")]
+    neg_category_ids: Vec<u64>,
+    #[serde(default, deserialize_with = "deserialize_uint_vec")]
+    not_exhaustive_category_ids: Vec<u64>,
+}
+
+#[derive(Deserialize)]
+struct TaoImageRaw {
+    #[serde(deserialize_with = "deserialize_uint")]
+    id: u64,
+    #[serde(deserialize_with = "deserialize_uint")]
+    video_id: u64,
+    #[serde(default)]
+    file_name: String,
+    #[serde(default, deserialize_with = "deserialize_uint")]
+    height: u32,
+    #[serde(default, deserialize_with = "deserialize_uint")]
+    width: u32,
+    #[serde(default, deserialize_with = "deserialize_opt_uint")]
+    frame_index: Option<u64>,
+    #[serde(default, deserialize_with = "deserialize_opt_uint")]
+    license: Option<u64>,
+    #[serde(default)]
+    coco_url: Option<String>,
+    #[serde(default)]
+    flickr_url: Option<String>,
+    #[serde(default)]
+    date_captured: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_uint_vec")]
+    neg_category_ids: Vec<u64>,
+    #[serde(default, deserialize_with = "deserialize_uint_vec")]
+    not_exhaustive_category_ids: Vec<u64>,
+    #[serde(flatten)]
+    extra: Extra,
+}
+
+#[derive(Deserialize)]
+struct TaoTrackRaw {
+    #[serde(deserialize_with = "deserialize_uint")]
+    id: u64,
+    #[serde(default, deserialize_with = "deserialize_opt_uint")]
+    video_id: Option<u64>,
+    #[serde(default, deserialize_with = "deserialize_opt_uint")]
+    category_id: Option<u64>,
+}
+
+#[derive(Deserialize)]
+struct TaoAnnotationRaw {
+    #[serde(default, deserialize_with = "deserialize_opt_uint")]
+    id: Option<u64>,
+    #[serde(deserialize_with = "deserialize_uint")]
+    image_id: u64,
+    #[serde(deserialize_with = "deserialize_uint")]
+    category_id: u64,
+    #[serde(default, deserialize_with = "deserialize_opt_uint")]
+    track_id: Option<u64>,
+    #[serde(default, deserialize_with = "deserialize_opt_uint")]
+    video_id: Option<u64>,
+    #[serde(default)]
+    bbox: Option<[f64; 4]>,
+    #[serde(default)]
+    area: Option<f64>,
+    #[serde(default)]
+    segmentation: Option<Segmentation>,
+    #[serde(default, deserialize_with = "deserialize_flag")]
+    iscrowd: bool,
+}
+
+#[derive(Deserialize)]
+struct TaoPredictionRaw {
+    #[serde(deserialize_with = "deserialize_uint")]
+    image_id: u64,
+    #[serde(deserialize_with = "deserialize_uint")]
+    category_id: u64,
+    #[serde(deserialize_with = "deserialize_uint")]
+    track_id: u64,
+    score: f64,
+    #[serde(default, deserialize_with = "deserialize_opt_uint")]
+    video_id: Option<u64>,
+    #[serde(default)]
+    bbox: Option<[f64; 4]>,
+    #[serde(default)]
+    segmentation: Option<Segmentation>,
+}
+
+#[derive(Clone, Copy)]
+struct RowCtx(&'static str, usize);
+
+impl std::fmt::Display for RowCtx {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}[{}]", self.0, self.1)
+    }
+}
+
+fn push_sparse<T>(
+    vals: &mut Vec<T>,
+    missing: &mut Vec<bool>,
+    val: Option<T>,
+    default: impl FnOnce() -> T,
+) {
+    match val {
+        Some(v) => {
+            vals.push(v);
+            missing.push(false);
+        }
+        None => {
+            vals.push(default());
+            missing.push(true);
+        }
+    }
+}
+
+fn check_i64_id(val: u64, what: impl std::fmt::Display) -> Result<()> {
+    i64::try_from(val)
+        .map_err(|_| Error::InvalidInput(format!("{what} {val} exceeds i64::MAX")))?;
+    Ok(())
+}
+
+fn validate_bbox_finite(bbox: [f64; 4], what: impl std::fmt::Display) -> Result<()> {
+    if let Some(v) = bbox.iter().find(|v| !v.is_finite()) {
+        return Err(Error::InvalidInput(format!(
+            "{what}: box value {v} is not a finite number"
+        )));
+    }
+    if !corner_area(bbox).is_finite() {
+        return Err(Error::InvalidInput(format!(
+            "{what}: box {bbox:?} reaches past the largest float, so its IoU is not a number"
+        )));
+    }
+    Ok(())
+}
+
+fn seg_canvas_size(seg: &Segmentation, img_h: u32, img_w: u32) -> (u32, u32) {
+    if img_h > 0 && img_w > 0 {
+        (img_h, img_w)
+    } else {
+        match seg {
+            Segmentation::CompressedRle { size, .. }
+            | Segmentation::UncompressedRle { size, .. } => (size[0], size[1]),
+            Segmentation::Polygon(_) | Segmentation::PolygonText(_) | Segmentation::Rect(_) => {
+                (img_h, img_w)
+            }
+        }
+    }
+}
+
+fn empty_segmentation() -> (Segmentation, u32, u32) {
+    (Segmentation::Polygon(Vec::new()), 0, 0)
+}
+
+fn common_frame_dims(frames: &[Image]) -> (Option<u32>, Option<u32>) {
+    let mut w: Option<u32> = None;
+    let mut h: Option<u32> = None;
+    let mut w_ok = true;
+    let mut h_ok = true;
+    for frame in frames {
+        if let Some(fw) = frame.width() {
+            match w {
+                None => w = Some(fw),
+                Some(prev) if prev != fw => w_ok = false,
+                _ => {}
+            }
+        }
+        if let Some(fh) = frame.height() {
+            match h {
+                None => h = Some(fh),
+                Some(prev) if prev != fh => h_ok = false,
+                _ => {}
+            }
+        }
+    }
+    (w_ok.then_some(w).flatten(), h_ok.then_some(h).flatten())
+}
+
+/// Loads a TAO / BURST COCO-video ground-truth JSON file into a
+/// sequence-backed [`Dataset`].
+///
+/// Preserves real video ids (as `Sequence::id()`), real image ids (as
+/// `Image::id()`), federated `neg_category_ids` /
+/// `not_exhaustive_category_ids` on both sequences and frames, and category
+/// `frequency` buckets (`"r"`, `"c"`, `"f"`). Images within each video are
+/// ordered by `(frame_index if present, else image id / file order)` and
+/// mapped to 1-based `frame_ids`. Supports `bbox` and/or `segmentation`
+/// (compressed RLE, uncompressed RLE, and polygons).
+///
+/// # Errors
+///
+/// Returns [`Error::Io`] on missing/unreadable files (preserving
+/// [`std::io::ErrorKind`]), [`Error::Json`] on malformed JSON or missing
+/// required top-level keys (`videos`, `images`, `annotations`, `categories`),
+/// and [`Error::InvalidInput`] on duplicate video/image/category/track ids,
+/// unknown `video_id`/`image_id`/`category_id` references, mismatched
+/// `video_id`, non-finite box/area/polygon values, or invalid masks.
+pub fn load_tao(gt_json: &Path) -> Result<Dataset> {
+    let bytes = std::fs::read(gt_json).map_err(|e| {
+        Error::io(
+            e,
+            format_args!("cannot read TAO file {}", gt_json.display()),
+        )
+    })?;
+    let raw: TaoDatasetRaw = serde_json::from_slice(&bytes).map_err(Error::Json)?;
+
+    // Validate categories (unique ids via Classes::from_categories + i64 range).
+    let mut cat_ids =
+        FxHashSet::with_capacity_and_hasher(raw.categories.len(), rustc_hash::FxBuildHasher);
+    for cat in &raw.categories {
+        check_i64_id(cat.id, "category id")?;
+        cat_ids.insert(cat.id);
+    }
+    let classes = Classes::from_categories(raw.categories)?;
+
+    // Validate videos (unique ids, positive finite frame_rate if present).
+    let mut video_idx_by_id: FxHashMap<u64, usize> =
+        FxHashMap::with_capacity_and_hasher(raw.videos.len(), rustc_hash::FxBuildHasher);
+    for (idx, video) in raw.videos.iter().enumerate() {
+        check_i64_id(video.id, "video id")?;
+        if video_idx_by_id.insert(video.id, idx).is_some() {
+            return Err(Error::InvalidInput(format!(
+                "duplicate video id {}",
+                video.id
+            )));
+        }
+        if let Some(fps) = video.frame_rate
+            && (!fps.is_finite() || fps <= 0.0)
+        {
+            return Err(Error::InvalidInput(format!(
+                "video {}: frame_rate must be finite and positive, got {fps}",
+                video.id
+            )));
+        }
+    }
+
+    // Group images by video, validating uniqueness and video_id references.
+    struct IndexedImage {
+        image: Image,
+        frame_index: Option<u64>,
+        file_order: usize,
+    }
+    let mut images_by_video: Vec<Vec<IndexedImage>> =
+        (0..raw.videos.len()).map(|_| Vec::new()).collect();
+    let mut seen_image_ids: FxHashSet<u64> =
+        FxHashSet::with_capacity_and_hasher(raw.images.len(), rustc_hash::FxBuildHasher);
+    for (file_order, img) in raw.images.into_iter().enumerate() {
+        check_i64_id(img.id, "image id")?;
+        if !seen_image_ids.insert(img.id) {
+            return Err(Error::InvalidInput(format!(
+                "duplicate image id {}",
+                img.id
+            )));
+        }
+        let &vid_idx = video_idx_by_id.get(&img.video_id).ok_or_else(|| {
+            Error::InvalidInput(format!(
+                "image {}: unknown video_id {}",
+                img.id, img.video_id
+            ))
+        })?;
+        let given = ImageKeys::default()
+            .with(ImageKeys::FILE_NAME, !img.file_name.is_empty())
+            .with(ImageKeys::WIDTH, img.width != 0)
+            .with(ImageKeys::HEIGHT, img.height != 0)
+            .with(
+                ImageKeys::NEG_CATEGORY_IDS,
+                !img.neg_category_ids.is_empty(),
+            )
+            .with(
+                ImageKeys::NOT_EXHAUSTIVE_CATEGORY_IDS,
+                !img.not_exhaustive_category_ids.is_empty(),
+            );
+        let record = types::Image {
+            id: img.id,
+            file_name: img.file_name,
+            height: img.height,
+            width: img.width,
+            license: img.license,
+            coco_url: img.coco_url,
+            flickr_url: img.flickr_url,
+            date_captured: img.date_captured,
+            neg_category_ids: img.neg_category_ids,
+            not_exhaustive_category_ids: img.not_exhaustive_category_ids,
+            extra: img.extra,
+        };
+        images_by_video[vid_idx].push(IndexedImage {
+            image: Image::of(record, given),
+            frame_index: img.frame_index,
+            file_order,
+        });
+    }
+
+    // Order images within each video and build image_id -> (vid_idx, frame_id_1based, h, w).
+    let mut frames_by_video: Vec<Vec<Image>> = Vec::with_capacity(raw.videos.len());
+    let mut image_lookup: FxHashMap<u64, (usize, u64, u32, u32)> =
+        FxHashMap::with_capacity_and_hasher(seen_image_ids.len(), rustc_hash::FxBuildHasher);
+    for (vid_idx, mut imgs) in images_by_video.into_iter().enumerate() {
+        imgs.sort_by_key(|item| {
+            (
+                item.frame_index.is_none(),
+                item.frame_index.unwrap_or(0),
+                item.image.id(),
+                item.file_order,
+            )
+        });
+        let vid_h = raw.videos[vid_idx].height.filter(|&h| h > 0);
+        let vid_w = raw.videos[vid_idx].width.filter(|&w| w > 0);
+        let mut frames = Vec::with_capacity(imgs.len());
+        for (pos, item) in imgs.into_iter().enumerate() {
+            let fid = pos as u64 + 1;
+            let h = item.image.height().or(vid_h).unwrap_or(0);
+            let w = item.image.width().or(vid_w).unwrap_or(0);
+            image_lookup.insert(item.image.id(), (vid_idx, fid, h, w));
+            frames.push(item.image);
+        }
+        frames_by_video.push(frames);
+    }
+
+    // Validate optional tracks table.
+    if let Some(tracks) = &raw.tracks {
+        let mut seen_track_ids: FxHashSet<u64> =
+            FxHashSet::with_capacity_and_hasher(tracks.len(), rustc_hash::FxBuildHasher);
+        for (i, track) in tracks.iter().enumerate() {
+            check_i64_id(track.id, format_args!("{}.id", RowCtx("tracks", i)))?;
+            if !seen_track_ids.insert(track.id) {
+                return Err(Error::InvalidInput(format!(
+                    "duplicate track id {}",
+                    track.id
+                )));
+            }
+            if let Some(vid) = track.video_id
+                && !video_idx_by_id.contains_key(&vid)
+            {
+                return Err(Error::InvalidInput(format!(
+                    "track {}: unknown video_id {vid}",
+                    track.id
+                )));
+            }
+            if let Some(cid) = track.category_id
+                && !cat_ids.contains(&cid)
+            {
+                return Err(Error::InvalidInput(format!(
+                    "track {}: unknown category_id {cid}",
+                    track.id
+                )));
+            }
+        }
+    }
+
+    // Dataset-wide optional column presence so `concat_parts` sees identical schemas.
+    let any_id = raw.annotations.iter().any(|a| a.id.is_some());
+    let any_bbox = raw.annotations.iter().any(|a| a.bbox.is_some());
+    let any_area = raw.annotations.iter().any(|a| a.area.is_some());
+    let any_seg = raw.annotations.iter().any(|a| a.segmentation.is_some());
+
+    struct SeqAnnsBuilder {
+        ids: Vec<u64>,
+        id_missing: Vec<bool>,
+        category_ids: Vec<u64>,
+        iscrowd: Vec<bool>,
+        frame_ids: Vec<u64>,
+        track_ids: Vec<u64>,
+        track_id_missing: Vec<bool>,
+        boxes: Vec<[f64; 4]>,
+        bbox_missing: Vec<bool>,
+        areas: Vec<f64>,
+        area_missing: Vec<bool>,
+        segs: Vec<(Segmentation, u32, u32)>,
+        seg_missing: Vec<bool>,
+    }
+    impl SeqAnnsBuilder {
+        fn new() -> Self {
+            Self {
+                ids: Vec::new(),
+                id_missing: Vec::new(),
+                category_ids: Vec::new(),
+                iscrowd: Vec::new(),
+                frame_ids: Vec::new(),
+                track_ids: Vec::new(),
+                track_id_missing: Vec::new(),
+                boxes: Vec::new(),
+                bbox_missing: Vec::new(),
+                areas: Vec::new(),
+                area_missing: Vec::new(),
+                segs: Vec::new(),
+                seg_missing: Vec::new(),
+            }
+        }
+    }
+
+    let mut builders: Vec<SeqAnnsBuilder> = (0..raw.videos.len())
+        .map(|_| SeqAnnsBuilder::new())
+        .collect();
+
+    for (i, ann) in raw.annotations.into_iter().enumerate() {
+        let what = RowCtx("annotations", i);
+        let &(vid_idx, fid, img_h, img_w) = image_lookup.get(&ann.image_id).ok_or_else(|| {
+            Error::InvalidInput(format!("{what}: unknown image_id {}", ann.image_id))
+        })?;
+        let owning_vid = raw.videos[vid_idx].id;
+        if let Some(vid) = ann.video_id
+            && vid != owning_vid
+        {
+            return Err(Error::InvalidInput(format!(
+                "{what}: video_id {vid} does not match owning video id {owning_vid} for image_id {}",
+                ann.image_id
+            )));
+        }
+        if !cat_ids.contains(&ann.category_id) {
+            return Err(Error::InvalidInput(format!(
+                "{what}: unknown category_id {}",
+                ann.category_id
+            )));
+        }
+        if let Some(id) = ann.id {
+            check_i64_id(id, format_args!("{what}.id"))?;
+        }
+        let (track_id, tid_missing) = match ann.track_id {
+            Some(tid) => {
+                check_i64_id(tid, format_args!("{what}.track_id"))?;
+                (tid, false)
+            }
+            None if ann.iscrowd => (0, true),
+            None => {
+                return Err(Error::InvalidInput(format!(
+                    "{what}: non-crowd annotation requires track_id"
+                )));
+            }
+        };
+        if let Some(bbox) = ann.bbox {
+            validate_bbox_finite(bbox, what)?;
+        }
+        if let Some(area) = ann.area
+            && !area.is_finite()
+        {
+            return Err(Error::InvalidInput(format!(
+                "{what}: area {area} is not a finite number"
+            )));
+        }
+
+        let b = &mut builders[vid_idx];
+        b.category_ids.push(ann.category_id);
+        b.iscrowd.push(ann.iscrowd);
+        b.frame_ids.push(fid);
+        b.track_ids.push(track_id);
+        b.track_id_missing.push(tid_missing);
+        if any_id {
+            push_sparse(&mut b.ids, &mut b.id_missing, ann.id, || 0);
+        }
+        if any_bbox {
+            push_sparse(&mut b.boxes, &mut b.bbox_missing, ann.bbox, || [0.0; 4]);
+        }
+        if any_area {
+            push_sparse(&mut b.areas, &mut b.area_missing, ann.area, || 0.0);
+        }
+        if any_seg {
+            let seg = ann.segmentation.map(|s| {
+                let (h, w) = seg_canvas_size(&s, img_h, img_w);
+                (s, h, w)
+            });
+            push_sparse(&mut b.segs, &mut b.seg_missing, seg, empty_segmentation);
+        }
+    }
+
+    let mut sequences = Vec::with_capacity(raw.videos.len());
+    for ((video, frames), b) in raw.videos.into_iter().zip(frames_by_video).zip(builders) {
+        let seq_name = video
+            .name
+            .filter(|n| !n.is_empty())
+            .unwrap_or_else(|| video.id.to_string());
+        let (frame_w, frame_h) = common_frame_dims(&frames);
+        let width = video.width.filter(|&w| w > 0).or(frame_w);
+        let height = video.height.filter(|&h| h > 0).or(frame_h);
+
+        let n = b.category_ids.len();
+        let annotations = if n == 0 {
+            Annotations::default()
+        } else {
+            let mut table = ColumnTable::new(n);
+            table.insert_full(cols::CATEGORY_ID, ColumnData::U64(b.category_ids))?;
+            table.insert_full(cols::ISCROWD, ColumnData::Bool(b.iscrowd))?;
+            table.insert_full(cols::FRAME_ID, ColumnData::U64(b.frame_ids))?;
+            table.insert(
+                cols::TRACK_ID,
+                ColumnEntry::sparse(ColumnData::U64(b.track_ids), Some(b.track_id_missing)),
+            )?;
+            if any_id {
+                table.insert(
+                    cols::ID,
+                    ColumnEntry::sparse(ColumnData::U64(b.ids), Some(b.id_missing)),
+                )?;
+            }
+            if any_bbox {
+                table.insert(
+                    cols::BBOX,
+                    ColumnEntry::sparse(ColumnData::Boxes(b.boxes), Some(b.bbox_missing)),
+                )?;
+            }
+            if any_area {
+                table.insert(
+                    cols::AREA,
+                    ColumnEntry::sparse(ColumnData::F64(b.areas), Some(b.area_missing)),
+                )?;
+            }
+            if any_seg {
+                let masks = Masks::from_segmentations(b.segs).map_err(|e| match e {
+                    Error::InvalidInput(msg) => {
+                        Error::InvalidInput(format!("video {seq_name:?}: {msg}"))
+                    }
+                    other => other,
+                })?;
+                table.insert(
+                    cols::MASK,
+                    ColumnEntry::sparse(ColumnData::Masks(masks), Some(b.seg_missing)),
+                )?;
+            }
+            Annotations::from_table(table)
+        };
+
+        let seq = Sequence::from_frames(video.id, seq_name, frames, annotations)?
+            .with_sequence_dims(width, height)
+            .with_frame_rate(video.frame_rate)
+            .with_classes(classes.clone())
+            .with_neg_category_ids(video.neg_category_ids)
+            .with_not_exhaustive_category_ids(video.not_exhaustive_category_ids);
+        sequences.push(seq);
+    }
+
+    Dataset::from_numbered_sequences(classes, sequences)
+}
+
+/// Loads TAO / BURST prediction JSON (`[{image_id, category_id, track_id, score,
+/// bbox?, segmentation?, video_id?}]`) into [`Predictions`].
+///
+/// Requires a finite `score`, valid non-negative integer `image_id`,
+/// `category_id`, and `track_id`, and at least one of `bbox` or
+/// `segmentation` on every row. When `gt` is provided, resolves every
+/// `image_id` across `gt`'s sequences, checks `video_id` matches the owning
+/// sequence id when present, and populates `sequence_names`, `sequence_ids`,
+/// and 1-based `frame_ids`.
+///
+/// # Errors
+///
+/// Returns [`Error::Io`] on missing/unreadable files (preserving
+/// [`std::io::ErrorKind`]), [`Error::Json`] on malformed JSON or wrong field
+/// types, and [`Error::InvalidInput`] on non-finite scores or boxes, missing
+/// geometry, invalid masks, unknown `image_id`, or mismatched `video_id`.
+pub fn load_tao_predictions(pred_json: &Path, gt: Option<&Dataset>) -> Result<Predictions> {
+    let bytes = std::fs::read(pred_json).map_err(|e| {
+        Error::io(
+            e,
+            format_args!("cannot read TAO predictions file {}", pred_json.display()),
+        )
+    })?;
+    let rows: Vec<TaoPredictionRaw> = serde_json::from_slice(&bytes).map_err(Error::Json)?;
+
+    let gt_lookup = if let Some(gt) = gt {
+        let sequences = gt.sequences();
+        if sequences.is_empty() {
+            return Err(Error::InvalidInput(
+                "ground-truth dataset has no sequences".into(),
+            ));
+        }
+        let total_frames: usize = sequences.iter().map(|s| s.frames().len()).sum();
+        let mut map: FxHashMap<u64, (u64, &str, u64, u32, u32)> =
+            FxHashMap::with_capacity_and_hasher(total_frames, rustc_hash::FxBuildHasher);
+        for seq in sequences {
+            let sid = seq.id();
+            let sname = seq.name();
+            let seq_h = seq.height().filter(|&h| h > 0);
+            let seq_w = seq.width().filter(|&w| w > 0);
+            for (pos, frame) in seq.frames().iter().enumerate() {
+                let h = frame.height().or(seq_h).unwrap_or(0);
+                let w = frame.width().or(seq_w).unwrap_or(0);
+                map.insert(frame.id(), (sid, sname, pos as u64 + 1, h, w));
+            }
+        }
+        Some(map)
+    } else {
+        None
+    };
+
+    let n = rows.len();
+    let any_bbox = rows.iter().any(|r| r.bbox.is_some());
+    let any_seg = rows.iter().any(|r| r.segmentation.is_some());
+
+    let mut image_ids = Vec::with_capacity(n);
+    let mut labels = Vec::with_capacity(n);
+    let mut track_ids = Vec::with_capacity(n);
+    let mut scores = Vec::with_capacity(n);
+    let mut boxes = if any_bbox {
+        Vec::with_capacity(n)
+    } else {
+        Vec::new()
+    };
+    let mut bbox_missing = if any_bbox {
+        Vec::with_capacity(n)
+    } else {
+        Vec::new()
+    };
+    let mut segs = if any_seg {
+        Vec::with_capacity(n)
+    } else {
+        Vec::new()
+    };
+    let mut seg_missing = if any_seg {
+        Vec::with_capacity(n)
+    } else {
+        Vec::new()
+    };
+    struct GtCols {
+        sequence_names: Vec<String>,
+        sequence_ids: Vec<u64>,
+        frame_ids: Vec<u64>,
+    }
+    let mut gt_cols = gt_lookup.as_ref().map(|_| GtCols {
+        sequence_names: Vec::with_capacity(n),
+        sequence_ids: Vec::with_capacity(n),
+        frame_ids: Vec::with_capacity(n),
+    });
+
+    for (i, row) in rows.into_iter().enumerate() {
+        let what = RowCtx("predictions", i);
+        check_i64_id(row.image_id, format_args!("{what}.image_id"))?;
+        check_i64_id(row.category_id, format_args!("{what}.category_id"))?;
+        check_i64_id(row.track_id, format_args!("{what}.track_id"))?;
+        if !row.score.is_finite() {
+            return Err(Error::InvalidInput(format!(
+                "{what}: score {} is not a finite number",
+                row.score
+            )));
+        }
+        if row.bbox.is_none() && row.segmentation.is_none() {
+            return Err(Error::InvalidInput(format!(
+                "{what}: prediction must provide bbox and/or segmentation"
+            )));
+        }
+        if let Some(bbox) = row.bbox {
+            validate_bbox_finite(bbox, what)?;
+        }
+
+        let (img_h, img_w) = if let Some(lookup) = &gt_lookup {
+            let &(sid, sname, fid, h, w) = lookup.get(&row.image_id).ok_or_else(|| {
+                Error::InvalidInput(format!("{what}: unknown image_id {}", row.image_id))
+            })?;
+            if let Some(vid) = row.video_id
+                && vid != sid
+            {
+                return Err(Error::InvalidInput(format!(
+                    "{what}: video_id {vid} does not match sequence id {sid} for image_id {}",
+                    row.image_id
+                )));
+            }
+            if let Some(cols_out) = gt_cols.as_mut() {
+                cols_out.sequence_names.push(sname.to_owned());
+                cols_out.sequence_ids.push(sid);
+                cols_out.frame_ids.push(fid);
+            }
+            (h, w)
+        } else {
+            (0, 0)
+        };
+
+        image_ids.push(row.image_id);
+        labels.push(row.category_id);
+        track_ids.push(row.track_id);
+        scores.push(row.score);
+        if any_bbox {
+            push_sparse(&mut boxes, &mut bbox_missing, row.bbox, || [0.0; 4]);
+        }
+        if any_seg {
+            let seg = row.segmentation.map(|s| {
+                let (h, w) = seg_canvas_size(&s, img_h, img_w);
+                (s, h, w)
+            });
+            push_sparse(&mut segs, &mut seg_missing, seg, empty_segmentation);
+        }
+    }
+
+    let mut table = ColumnTable::new(n);
+    table.insert_full(cols::IMAGE_ID, ColumnData::U64(image_ids))?;
+    table.insert_full(cols::CATEGORY_ID, ColumnData::U64(labels))?;
+    table.insert_full(cols::ISCROWD, ColumnData::Bool(vec![false; n]))?;
+    table.insert_full(cols::SCORE, ColumnData::F64(scores))?;
+    table.insert_full(cols::TRACK_ID, ColumnData::U64(track_ids))?;
+    if any_bbox {
+        table.insert(
+            cols::BBOX,
+            ColumnEntry::sparse(ColumnData::Boxes(boxes), Some(bbox_missing)),
+        )?;
+    }
+    if any_seg {
+        let masks = Masks::from_segmentations(segs).map_err(|e| match e {
+            Error::InvalidInput(msg) => Error::InvalidInput(format!("predictions: {msg}")),
+            other => other,
+        })?;
+        table.insert(
+            cols::MASK,
+            ColumnEntry::sparse(ColumnData::Masks(masks), Some(seg_missing)),
+        )?;
+    }
+    if let Some(cols_out) = gt_cols {
+        table.insert_full(
+            cols::SEQUENCE_NAME,
+            ColumnData::Strings(cols_out.sequence_names),
+        )?;
+        table.insert_full(cols::SEQUENCE_ID, ColumnData::U64(cols_out.sequence_ids))?;
+        table.insert_full(cols::FRAME_ID, ColumnData::U64(cols_out.frame_ids))?;
     }
     Ok(Predictions::from_table(table))
 }

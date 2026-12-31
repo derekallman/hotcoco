@@ -180,8 +180,8 @@ it. That covers more than geometry:
 - tracking with no `benchmark` that keeps a ground-truth row of confidence 0,
   which TrackEval drops even with its clean-up off; `"MOTS"` with
   `geometry="box"` (deriving boxes from masks); `"MOT15"`–`"MOT20"` with
-  `geometry="mask"`; and multi-class tracking macro-averaging across classes —
-  see [What each benchmark setting cleans up](tracking.md#what-each-benchmark-setting-cleans-up)
+  `geometry="mask"`; and non-TAO multi-class tracking macro-averaging across
+  classes — see [What each benchmark setting cleans up](tracking.md#what-each-benchmark-setting-cleans-up)
 - any run with non-default `iou_thrs`, `rec_thrs`, `max_dets`, area-range labels
   or bounds, `use_cats=False`, or custom `kpt_oks_sigmas` — the metric is real,
   but nobody checked *that* configuration against a reference. The default

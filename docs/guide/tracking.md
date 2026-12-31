@@ -3,18 +3,20 @@
 Multi-object tracking (MOT) evaluation scores two things at once: whether each
 object was found in each frame, and whether it kept one identity from frame to
 frame. Three metric families divide that up — **HOTA**, **CLEAR** (MOTA,
-MOTP), and **Identity** (IDF1) — and the reference implementation published
-numbers come from is [TrackEval](https://github.com/JonathonLuiten/TrackEval).
-hotcoco computes all three from MOTChallenge rows, MOTS RLE mask files,
-in-memory folders, or [`Sequence`](../api/data.md#sequence) and
+MOTP), and **Identity** (IDF1) — plus **TrackMAP** (`TrackAP`) for federated
+video tracking — and the reference implementation published numbers come from is
+[TrackEval](https://github.com/JonathonLuiten/TrackEval).
+hotcoco computes them from MOTChallenge rows, MOTS RLE mask files, TAO/BURST
+JSON files, in-memory folders, or [`Sequence`](../api/data.md#sequence) and
 [`Dataset`](../api/data.md#dataset) objects, under TrackEval's field names, and
 reports them in the same [`EvalReport`](results.md#the-evaluation-report) shape
 as the other families.
 
 This release covers MOTChallenge 2D boxes (`MOT15`, `MOT16`, `MOT17`, `MOT20`),
-MOTS pixel masks (`MOTS`), and custom single-class or multi-class runs over
-boxes or masks. [What is not covered yet](#what-is-not-covered-yet) lists the
-rest.
+MOTS pixel masks (`MOTS`), TAO/BURST federated video tracking (`TAO` with
+`geometry="box"` or `geometry="mask"`), and custom single-class or multi-class
+runs over boxes or masks. [What is not covered yet](#what-is-not-covered-yet)
+lists the rest.
 
 ## What the metrics measure
 
@@ -188,6 +190,57 @@ bounding boxes from the masks with [`Masks.to_bboxes`](../api/data.md#masks);
 that run marks `provenance` as `"extension"` because TrackEval's MOTS
 benchmark evaluates pixel masks.
 
+## Evaluate TAO and BURST JSON
+
+TAO (bounding boxes) and BURST (RLE masks) use federated COCO-video JSON files
+with `videos`, `images`, `categories`, and `annotations`. Load them through
+[`hotcoco.io`](../api/io.md#load_tao) and pass the sequence-backed `Dataset`
+and `Predictions` to `TrackingEval("TAO")`:
+
+```python
+from hotcoco import io
+from hotcoco.tracking import TrackingEval
+
+gt = io.load_tao("tao_val.json")
+pred = io.load_tao_predictions("tao_predictions.json", gt=gt)
+
+# TAO bounding boxes (default geometry="box")
+ev = TrackingEval("TAO")
+ev.update_dataset(gt, pred)
+report = ev.compute()
+report.metrics["TrackAP"]
+
+# BURST pixel masks
+ev_mask = TrackingEval("TAO", geometry="mask")
+ev_mask.update_dataset(gt, pred)
+mask_report = ev_mask.compute()
+```
+
+`TrackingEval("TAO")` rejects array `update()` and folder `update_folders()`
+with `ValueError`; feed sequences via `update_dataset` or `update_sequence`
+(combined with `merge()`). For in-memory construction, pass
+`neg_category_ids` and `not_exhaustive_category_ids` to
+[`Sequence`](../api/data.md#sequence).
+
+`report.metrics` adds `TrackAP`, `TrackAP50`, and `TrackAP75` — and when
+classes carry `"r"`, `"c"`, or `"f"` frequency buckets, `TrackAPr`, `TrackAPc`,
+and `TrackAPf` derived from TrackEval's per-class `AP_all`. `report.provenance`
+is `"parity_verified"` for both box and mask geometry.
+
+Key TrackEval TAO details matched by hotcoco:
+
+- **Per-image detection cap.** Keeps the top `MAX_DETECTIONS = 300` detections
+  per frame by score before building tracks.
+- **Federated class handling.** Uses each video's `neg_category_ids` and
+  `not_exhaustive_category_ids` during evaluation.
+- **Empty ground-truth frames.** Frames with no ground-truth boxes or masks for
+  a class are dropped from HOTA, CLEAR, and Identity, and kept for TrackMAP.
+- **Frame count aggregation.** `CLR_Frames` is summed across classes, matching
+  TrackEval's TAO combined output.
+- **TrackMAP precision.** Matches TrackEval's `np.spacing(1)` precision epsilon.
+- **Per-track validation.** Duplicate `track_id` values within one frame and
+  missing prediction scores raise `ValueError`.
+
 ## Evaluate `Sequence` and `Dataset` objects
 
 For in-memory masks or boxes, build a [`Sequence`](../api/data.md#sequence)
@@ -270,6 +323,7 @@ clean-up for that benchmark before matching:
 | `"MOT16"`, `"MOT17"` | rows whose `conf` is not 0 and whose class is 1, pedestrian | a prediction matched to a distractor: a person on a vehicle (2), a static person (7), a distractor (8), or a reflection (12) | a prediction class above 1; a ground-truth class outside 1 to 13 in a frame with predictions |
 | `"MOT20"` | as MOT17 | as MOT17, and a prediction matched to a non-motorized vehicle (6) | as MOT17 |
 | `"MOTS"` | class 2 (`pedestrian`); class 10 (`ignore`) masks merge per frame into an ignore region | unmatched predictions with `IoA > 0.5` against the merged ignore region | overlapping masks in any frame (same class, cross-class, or ground truth overlapping ignore), duplicate `track_id` across non-ignore classes in one frame, mismatched mask sizes in one frame, invalid RLE counts, or frames outside `1..num_frames` |
+| `"TAO"` | federated per-video classes using `neg_category_ids` and `not_exhaustive_category_ids` (defaulting to `[]` when omitted); GT-empty frames dropped for HOTA/CLEAR/Identity and kept for TrackMAP | detections beyond top `300` per frame by score | missing prediction score, duplicate `track_id` in one frame, invalid masks, or array/folder `update()` / `update_folders()` calls |
 
 `conf` is truncated toward zero first, as TrackEval reads it, so `0.5` also
 means "do not evaluate". In a [`Sequence`](../api/data.md#sequence), `crowd=True`
@@ -352,14 +406,14 @@ a.compute()
 
 ## What is not covered yet
 
-The tracking family covers MOTChallenge 2D boxes and MOTS pixel masks. Not in
-it yet:
+The tracking family covers MOTChallenge 2D boxes, MOTS pixel masks, and
+TAO/BURST federated video tracking (loader-only — `Dataset.save()` and
+`Predictions.save()` warn and omit tracking metadata). Not in it yet:
 
-- **TAO and YouTube-VIS JSON** — TrackMAP, federated video classes, and
-  COCO-video JSON loaders.
+- **YouTube-VIS JSON.**
 - **KITTI (`KittiMOTS` 0-based frames), BDD100K, and the other TrackEval
   datasets**, each of which has its own clean-up rules.
-- **TrackMAP, VACE, IDEucl, and J&F.**
+- **VACE, IDEucl, and J&F.**
 - **A CLI subcommand.** `coco` and `coco-eval` have none for tracking.
 
 The [roadmap](https://github.com/derekallman/hotcoco/blob/main/ROADMAP.md)
@@ -367,9 +421,10 @@ has what comes next.
 
 ## Verification
 
-Every field TrackEval's HOTA, CLEAR, Identity, and Count metrics report — per
-threshold, per sequence, and combined — is compared with TrackEval's own
-output on synthetic MOTChallenge box sequences and synthetic MOTS mask
-sequences built to exercise each rule on this page, and every number matches
-to the bit. There is no run on real MOT17 or MOTSChallenge data yet.
+Every field TrackEval's HOTA, CLEAR, Identity, Count, and TrackMAP metrics
+report — per threshold, per sequence, and combined — is compared with
+TrackEval's own output on synthetic MOTChallenge box sequences, MOTS mask
+sequences, and TAO/BURST video sequences built to exercise each rule on this
+page, and every number matches to the bit. There is no run on real MOT17,
+MOTSChallenge, or TAO/BURST data yet.
 [Tracking parity](../benchmarks.md#tracking) has what is compared and how.

@@ -2386,6 +2386,10 @@ frame_rate : float or None, default None
     Frame rate in Hz (must be finite and positive if provided).
 classes : Classes, list of dict, or None, default None
     Class list associated with this sequence.
+neg_category_ids : sequence of int or None, default None
+    Federated evaluation: category ids confirmed absent in this sequence.
+not_exhaustive_category_ids : sequence of int or None, default None
+    Federated evaluation: category ids not exhaustively annotated in this sequence.
 "]
 #[pyclass(name = "Sequence", module = "hotcoco", frozen)]
 pub(crate) struct PySequence {
@@ -2412,20 +2416,185 @@ impl PySequence {
     }
 }
 
+/// Extract an optional list of non-negative integer category IDs for
+/// `Sequence`'s federated metadata kwargs (`neg_category_ids`,
+/// `not_exhaustive_category_ids`), rejecting bools, negatives, and floats.
+fn extract_category_id_list(obj: &Bound<'_, PyAny>, field: &str) -> PyResult<Vec<u64>> {
+    let py = obj.py();
+    if let Ok(arr) = obj.cast::<PyUntypedArray>() {
+        if arr.ndim() != 1 {
+            return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                "{field} must be 1-D, got shape {:?}",
+                arr.shape()
+            )));
+        }
+        match arr.dtype().kind() {
+            b'u' => {
+                if let Some(vals) = numpy_array::<u64, numpy::Ix1>(obj, field, b"u", Layout::Any)? {
+                    return Ok(vals.as_array().to_vec());
+                }
+            }
+            b'i' => {
+                if let Some(vals) = numpy_array::<i64, numpy::Ix1>(obj, field, b"i", Layout::Any)? {
+                    return vals
+                        .as_array()
+                        .iter()
+                        .enumerate()
+                        .map(|(i, &val)| {
+                            u64::try_from(val).map_err(|_| {
+                                pyo3::exceptions::PyValueError::new_err(format!(
+                                    "{field}[{i}]: expected a non-negative integer in 0..=2**64 - 1, got {val}"
+                                ))
+                            })
+                        })
+                        .collect();
+                }
+            }
+            b'O' => {}
+            b'b' | b'f' => {
+                return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                    "{field} must contain non-negative integers, not {}",
+                    arr.dtype()
+                )));
+            }
+            _ => {
+                return Err(pyo3::exceptions::PyTypeError::new_err(format!(
+                    "{field} must be a sequence of non-negative integers, got {} array",
+                    arr.dtype()
+                )));
+            }
+        }
+    } else if obj.is_instance_of::<PyString>()
+        || obj.is_instance_of::<PyBytes>()
+        || obj.is_instance_of::<PyByteArray>()
+        || obj.is_instance_of::<PyMemoryView>()
+        || obj.is_instance_of::<PyDict>()
+        || obj.cast::<pyo3::types::PySequence>().is_err()
+    {
+        return Err(pyo3::exceptions::PyTypeError::new_err(format!(
+            "{field} must be a sequence of non-negative integers, got {}",
+            type_name(obj)
+        )));
+    }
+
+    let mut out = Vec::with_capacity(obj.len().unwrap_or(0).min(1024));
+    for (i, item) in obj.try_iter()?.enumerate() {
+        let item = item?;
+        if item.is_exact_instance_of::<pyo3::types::PyInt>() {
+            let val: i128 = item.extract::<i128>().map_err(|_| {
+                pyo3::exceptions::PyValueError::new_err(format!(
+                    "{field}[{i}]: integer is out of range 0..=2**64 - 1"
+                ))
+            })?;
+            let id = u64::try_from(val).map_err(|_| {
+                pyo3::exceptions::PyValueError::new_err(format!(
+                    "{field}[{i}]: expected a non-negative integer in 0..=2**64 - 1, got {val}"
+                ))
+            })?;
+            out.push(id);
+            continue;
+        }
+        if is_bool(&item) {
+            return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                "{field}[{i}]: expected a non-negative integer, got bool"
+            )));
+        }
+        if item.is_instance_of::<pyo3::types::PyFloat>() {
+            return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                "{field}[{i}]: expected a non-negative integer, got float"
+            )));
+        }
+        if let Ok(arr) = item.cast::<PyUntypedArray>()
+            && arr.dtype().kind() == b'f'
+        {
+            return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                "{field}[{i}]: expected a non-negative integer, got {}",
+                arr.dtype()
+            )));
+        }
+        if item
+            .getattr(pyo3::intern!(py, "dtype"))
+            .ok()
+            .and_then(|dt| dt.getattr(pyo3::intern!(py, "kind")).ok())
+            .and_then(|k| k.extract::<String>().ok())
+            .is_some_and(|k| k == "f")
+        {
+            return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                "{field}[{i}]: expected a non-negative integer, got {}",
+                type_name(&item)
+            )));
+        }
+        let int_obj = if item.is_instance_of::<pyo3::types::PyInt>() {
+            item.clone()
+        } else {
+            let indexed = item
+                .call_method0(pyo3::intern!(py, "__index__"))
+                .map_err(|_| {
+                    pyo3::exceptions::PyTypeError::new_err(format!(
+                        "{field}[{i}]: expected a non-negative integer, got {}",
+                        type_name(&item)
+                    ))
+                })?;
+            if !indexed.is_instance_of::<pyo3::types::PyInt>() {
+                return Err(pyo3::exceptions::PyTypeError::new_err(format!(
+                    "{field}[{i}]: expected a non-negative integer, got {}",
+                    type_name(&item)
+                )));
+            }
+            indexed
+        };
+        let val: i128 = match int_obj.extract::<i128>() {
+            Ok(val) => val,
+            Err(err) if err.is_instance_of::<pyo3::exceptions::PyOverflowError>(py) => {
+                return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                    "{field}[{i}]: integer is out of range 0..=2**64 - 1"
+                )));
+            }
+            Err(_) => {
+                return Err(pyo3::exceptions::PyTypeError::new_err(format!(
+                    "{field}[{i}]: expected a non-negative integer, got {}",
+                    type_name(&item)
+                )));
+            }
+        };
+        let id = u64::try_from(val).map_err(|_| {
+            pyo3::exceptions::PyValueError::new_err(format!(
+                "{field}[{i}]: expected a non-negative integer in 0..=2**64 - 1, got {val}"
+            ))
+        })?;
+        out.push(id);
+    }
+    Ok(out)
+}
+
 #[pymethods]
 impl PySequence {
     #[new]
-    #[pyo3(signature = (annotations, *, name="", num_frames, width=None, height=None, frame_rate=None, classes=None))]
-    fn new(
-        annotations: &PyAnnotations,
-        name: &str,
-        num_frames: &Bound<'_, PyAny>,
-        width: Option<&Bound<'_, PyAny>>,
-        height: Option<&Bound<'_, PyAny>>,
-        frame_rate: Option<&Bound<'_, PyAny>>,
-        classes: Option<&Bound<'_, PyAny>>,
-    ) -> PyResult<Self> {
-        let py = num_frames.py();
+    #[pyo3(
+        signature = (annotations, **kwargs),
+        text_signature = "(annotations, *, name=\"\", num_frames, width=None, height=None, \
+                          frame_rate=None, classes=None, neg_category_ids=None, \
+                          not_exhaustive_category_ids=None)"
+    )]
+    fn new(annotations: &PyAnnotations, kwargs: Option<&Bound<'_, PyDict>>) -> PyResult<Self> {
+        const ARGS: &[&str] = &[
+            "name",
+            "num_frames",
+            "width",
+            "height",
+            "frame_rate",
+            "classes",
+            "neg_category_ids",
+            "not_exhaustive_category_ids",
+        ];
+        let given = Keywords::read("Sequence", ARGS, kwargs)?;
+        let num_frames_obj = given.required("num_frames")?;
+        let py = num_frames_obj.py();
+        let name: String = given
+            .get("name")
+            .map(PyAnyMethods::extract)
+            .transpose()?
+            .unwrap_or_default();
         let overflow_to_value = |e: PyErr, field: &str, range: &str| {
             let e = if e.is_instance_of::<pyo3::exceptions::PyOverflowError>(py) {
                 pyo3::exceptions::PyValueError::new_err(format!("integer is out of range {range}"))
@@ -2434,7 +2603,7 @@ impl PySequence {
             };
             with_context(py, field, e)
         };
-        let num_frames: usize = extract_int(num_frames)
+        let num_frames: usize = extract_int(num_frames_obj)
             .map_err(|e| overflow_to_value(e, "num_frames", "0..=usize::MAX"))?;
         let parse_dim = |val: Option<&Bound<'_, PyAny>>, field: &str| -> PyResult<Option<u32>> {
             val.map(|v| {
@@ -2449,9 +2618,10 @@ impl PySequence {
             })
             .transpose()
         };
-        let width = parse_dim(width, "width")?;
-        let height = parse_dim(height, "height")?;
-        let frame_rate = frame_rate
+        let width = parse_dim(given.get("width"), "width")?;
+        let height = parse_dim(given.get("height"), "height")?;
+        let frame_rate = given
+            .get("frame_rate")
             .map(|v| {
                 if is_bool(v) {
                     return Err(pyo3::exceptions::PyTypeError::new_err(format!(
@@ -2468,12 +2638,24 @@ impl PySequence {
                 Ok(fps)
             })
             .transpose()?;
-        let classes = classes.map(classes_from_py).transpose()?;
+        let classes = given.get("classes").map(classes_from_py).transpose()?;
+        let neg_category_ids = given
+            .get("neg_category_ids")
+            .map(|v| extract_category_id_list(v, "neg_category_ids"))
+            .transpose()?
+            .unwrap_or_default();
+        let not_exhaustive_category_ids = given
+            .get("not_exhaustive_category_ids")
+            .map(|v| extract_category_id_list(v, "not_exhaustive_category_ids"))
+            .transpose()?
+            .unwrap_or_default();
 
         let mut seq = Sequence::new(name, num_frames, annotations.inner.as_ref().clone())
             .map_err(to_pyerr)?
             .with_dims(width, height)
-            .with_frame_rate(frame_rate);
+            .with_frame_rate(frame_rate)
+            .with_neg_category_ids(neg_category_ids)
+            .with_not_exhaustive_category_ids(not_exhaustive_category_ids);
         if let Some(classes) = classes {
             seq = seq.with_classes(classes);
         }
@@ -2528,6 +2710,19 @@ impl PySequence {
         PyClasses {
             inner: Arc::new(self.inner.classes().clone()),
         }
+    }
+
+    /// Federated evaluation: category ids confirmed absent in this sequence.
+    #[getter]
+    fn neg_category_ids(&self) -> Vec<u64> {
+        self.inner.neg_category_ids().to_vec()
+    }
+
+    /// Federated evaluation: category ids not exhaustively annotated in this
+    /// sequence.
+    #[getter]
+    fn not_exhaustive_category_ids(&self) -> Vec<u64> {
+        self.inner.not_exhaustive_category_ids().to_vec()
     }
 
     /// Synthesized frame ``Image`` entries, of length ``num_frames``.

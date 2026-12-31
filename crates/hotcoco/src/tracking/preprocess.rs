@@ -48,6 +48,9 @@ pub(super) const MOTS_PEDESTRIAN: i64 = 2;
 /// The ignore-region class in MOTSChallenge (`class_id == 10`).
 pub(super) const MOTS_IGNORE: i64 = 10;
 
+/// TrackEval `TAO`'s default per-image detection cap (`MAX_DETECTIONS`).
+pub(super) const TAO_MAX_DETECTIONS: usize = 300;
+
 /// The ground-truth classes MOTChallenge defines: 1 (pedestrian) to 13 (crowd).
 const VALID_GT_CLASSES: std::ops::RangeInclusive<i64> = 1..=13;
 
@@ -577,6 +580,122 @@ pub(super) fn suppress_ignore_unmatched(
         }
     }
 
+    let next_rles = pred_rles
+        .as_ref()
+        .map(|rles| filter_rles(&pred, rles, &keep_pred));
+    (pred.filter(&keep_pred), next_rles)
+}
+
+/// Limits detections per image/frame to `max_dets`, matching TrackEval's
+/// `TAO._limit_dets_per_image`: groups rows by frame preserving first-seen
+/// insertion order; when a frame exceeds `max_dets`, sorts descending by score
+/// (stable) and truncates to `max_dets`.
+pub(super) fn limit_dets_per_image(
+    pred_indices: &[usize],
+    pred_frames: &[usize],
+    scores: &[f64],
+    max_dets: usize,
+) -> (Vec<usize>, Vec<usize>) {
+    if max_dets == 0 || pred_indices.is_empty() {
+        return (pred_indices.to_vec(), pred_frames.to_vec());
+    }
+    let mut order: Vec<usize> = Vec::new();
+    let mut by_frame: rustc_hash::FxHashMap<usize, Vec<usize>> = rustc_hash::FxHashMap::default();
+    for (pos, &f) in pred_frames.iter().enumerate() {
+        let entry = by_frame.entry(f).or_insert_with(|| {
+            order.push(f);
+            Vec::new()
+        });
+        entry.push(pos);
+    }
+    let mut out_indices = Vec::with_capacity(pred_indices.len());
+    let mut out_frames = Vec::with_capacity(pred_frames.len());
+    for f in order {
+        let mut group = by_frame.remove(&f).expect("frame present");
+        if group.len() > max_dets {
+            group.sort_by(|&a, &b| {
+                scores[pred_indices[b]]
+                    .partial_cmp(&scores[pred_indices[a]])
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            });
+            group.truncate(max_dets);
+        }
+        for pos in group {
+            out_indices.push(pred_indices[pos]);
+            out_frames.push(pred_frames[pos]);
+        }
+    }
+    (out_indices, out_frames)
+}
+
+/// Applies TrackEval `TAO.get_preprocessed_seq_data` unmatched-detection removal
+/// for a single `(sequence, class)`:
+/// - In any frame with `g.is_empty()` and `!is_neg`, drops all DT dets.
+/// - In any frame when `is_nel`, runs Hungarian matching on raw IoU zeroed
+///   below `0.5 - EPS` and drops unmatched DT dets.
+/// - Otherwise keeps all DT dets.
+pub(super) fn suppress_tao_unmatched(
+    gt: &TrackTable,
+    gt_rles: Option<&[Rle]>,
+    pred: TrackTable,
+    pred_rles: Option<Vec<Rle>>,
+    geometry: TrackingGeometry,
+    is_neg: bool,
+    is_nel: bool,
+) -> (TrackTable, Option<Vec<Rle>>) {
+    if pred.is_empty() {
+        return (pred, pred_rles);
+    }
+    let mut keep_pred = vec![true; pred.len()];
+    let mut mask_batch = MaskBatch::default();
+    let mut crowd_buf = Vec::new();
+    for f in 0..gt.num_frames() {
+        let (g, p) = (gt.frame(f), pred.frame(f));
+        if p.is_empty() {
+            continue;
+        }
+        if g.is_empty() {
+            if !is_neg || is_nel {
+                for i in p {
+                    keep_pred[i] = false;
+                }
+            }
+            continue;
+        }
+        if !is_nel {
+            continue;
+        }
+        let mut score = match geometry {
+            TrackingGeometry::Box => {
+                bbox_iou_corners_flat(gt.boxes(g.clone()), pred.boxes(p.clone()))
+            }
+            TrackingGeometry::Mask => {
+                let g_r = &gt_rles.expect("gt_rles")[g.clone()];
+                let p_r = &pred_rles.as_ref().expect("pred_rles")[p.clone()];
+                crowd_buf.clear();
+                crowd_buf.resize(p_r.len(), false);
+                mask_iou_with_batch(&mut mask_batch, g_r, p_r, &crowd_buf)
+            }
+        };
+        for s in &mut score {
+            if *s < 0.5 - EPS {
+                *s = 0.0;
+            }
+        }
+        let nc = p.len();
+        let (rows, cols) = lsap(&score, g.len(), nc, true);
+        let mut matched = vec![false; nc];
+        for (r, c) in rows.into_iter().zip(cols) {
+            if score[r * nc + c] > EPS {
+                matched[c] = true;
+            }
+        }
+        for (c, &is_matched) in matched.iter().enumerate() {
+            if !is_matched {
+                keep_pred[p.start + c] = false;
+            }
+        }
+    }
     let next_rles = pred_rles
         .as_ref()
         .map(|rles| filter_rles(&pred, rles, &keep_pred));

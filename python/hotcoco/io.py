@@ -20,5 +20,7 @@ load_mot = _io.load_mot
 load_mot_predictions = _io.load_mot_predictions
 load_mots = _io.load_mots
 load_mots_predictions = _io.load_mots_predictions
+load_tao = _io.load_tao
+load_tao_predictions = _io.load_tao_predictions
 
-__all__ = ["load_mot", "load_mot_predictions", "load_mots", "load_mots_predictions"]
+__all__ = ["load_mot", "load_mot_predictions", "load_mots", "load_mots_predictions", "load_tao", "load_tao_predictions"]

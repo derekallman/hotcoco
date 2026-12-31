@@ -41,9 +41,9 @@ Parameters
 ----------
 benchmark : str or None, default None
     The benchmark clean-up to apply: ``\"MOT15\"``, ``\"MOT16\"``,
-    ``\"MOT17\"``, ``\"MOT20\"``, or ``\"MOTS\"``, in any case. ``None``
-    evaluates every row as given, which is what a dataset of your own wants.
-    An unknown name raises ``ValueError``.
+    ``\"MOT17\"``, ``\"MOT20\"``, ``\"MOTS\"``, or ``\"TAO\"``, in any case.
+    ``None`` evaluates every row as given, which is what a dataset of your own
+    wants. An unknown name raises ``ValueError``.
 geometry : str or None, default None
     Matching geometry: ``\"box\"`` (or ``\"bbox\"``) or ``\"mask\"`` (or
     ``\"segm\"``). ``None`` chooses ``\"mask\"`` for ``\"MOTS\"`` and

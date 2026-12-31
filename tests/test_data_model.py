@@ -2140,3 +2140,133 @@ def test_saving_as_coco_json_warns_about_the_tracking_columns_it_leaves_out(tmp_
         pred_plain = Predictions(labels=[1], xywh=[[0, 0, 10, 10]], scores=[0.5], image_ids=[1])
         pred_plain.save(tmp_path / "plain.json")
         Dataset.load(tmp_path / "gt.json").save(tmp_path / "again.json")
+
+
+def test_sequence_federated_category_ids_validation_and_pickle():
+    anns = Annotations(labels=[1], xywh=[[0, 0, 10, 10]], track_ids=[1], frame_ids=[1])
+    base = Sequence(anns, name="v0", num_frames=1)
+    assert base.neg_category_ids == []
+    assert base.not_exhaustive_category_ids == []
+
+    fed = Sequence(anns, name="v0", num_frames=1, neg_category_ids=[3, 7], not_exhaustive_category_ids=(2,))
+    assert fed.neg_category_ids == [3, 7]
+    assert fed.not_exhaustive_category_ids == [2]
+    assert isinstance(fed.neg_category_ids, list)
+    assert isinstance(fed.not_exhaustive_category_ids, list)
+    assert fed != base
+
+    restored = pickle.loads(pickle.dumps(fed))
+    assert restored == fed
+    assert restored.neg_category_ids == [3, 7]
+    assert restored.not_exhaustive_category_ids == [2]
+
+    # Accepts 1-D integer numpy arrays.
+    from_np = Sequence(anns, name="v0", num_frames=1, neg_category_ids=np.array([3, 7], dtype=np.int64))
+    assert from_np.neg_category_ids == [3, 7]
+
+    # Rejects bools, negatives, floats, and bad container types.
+    for kw in ("neg_category_ids", "not_exhaustive_category_ids"):
+        for bad in ([True], [np.bool_(True)], [-1], [1.0], [1.5], np.array([1.0]), np.array([[1]])):
+            with pytest.raises(ValueError):
+                Sequence(anns, name="v0", num_frames=1, **{kw: bad})
+        for bad_type in ("12", 12, {1: 2}, ["1"]):
+            with pytest.raises(TypeError):
+                Sequence(anns, name="v0", num_frames=1, **{kw: bad_type})
+
+
+def test_io_load_tao_and_predictions(tmp_path):
+    from hotcoco import io
+
+    rle = mask.encode(np.asfortranarray(np.ones((4, 4), dtype=np.uint8)))["counts"].decode("ascii")
+    gt_file = tmp_path / "tao_gt.json"
+    gt_file.write_text(
+        json.dumps(
+            {
+                "videos": [
+                    {
+                        "id": 42,
+                        "name": "seq_a",
+                        "width": 4,
+                        "height": 4,
+                        "neg_category_ids": [3],
+                        "not_exhaustive_category_ids": [2],
+                    }
+                ],
+                "images": [
+                    {"id": 5002, "video_id": 42, "file_name": "f2.png", "width": 4, "height": 4, "frame_index": 2},
+                    {"id": 5001, "video_id": 42, "file_name": "f1.png", "width": 4, "height": 4, "frame_index": 1},
+                ],
+                "categories": [
+                    {"id": 1, "name": "dog", "frequency": "f"},
+                    {"id": 2, "name": "fox", "frequency": "c"},
+                    {"id": 3, "name": "lynx", "frequency": "r"},
+                ],
+                "annotations": [
+                    {
+                        "id": 1,
+                        "image_id": 5001,
+                        "video_id": 42,
+                        "category_id": 1,
+                        "track_id": 9,
+                        "bbox": [0.0, 0.0, 4.0, 4.0],
+                        "segmentation": {"size": [4, 4], "counts": rle},
+                    }
+                ],
+            }
+        )
+    )
+
+    gt = io.load_tao(gt_file)
+    assert [s.id for s in gt.sequences] == [42]
+    seq = gt.sequence("seq_a")
+    assert seq.neg_category_ids == [3]
+    assert seq.not_exhaustive_category_ids == [2]
+    assert [f.id for f in seq.frames] == [5001, 5002]
+    assert gt.classes[3].frequency == "r"
+    assert gt.annotations.image_ids.tolist() == [5001]
+    assert gt.annotations.masks is not None and len(gt.annotations.masks) == 1
+
+    restored = pickle.loads(pickle.dumps(gt))
+    assert restored == gt
+    assert restored.sequence("seq_a").neg_category_ids == [3]
+
+    pred_file = tmp_path / "tao_pred.json"
+    pred_file.write_text(
+        json.dumps(
+            [
+                {
+                    "image_id": 5002,
+                    "video_id": 42,
+                    "category_id": 1,
+                    "track_id": 9,
+                    "score": 0.95,
+                    "bbox": [0.0, 0.0, 4.0, 4.0],
+                    "segmentation": {"size": [4, 4], "counts": rle},
+                }
+            ]
+        )
+    )
+    preds = io.load_tao_predictions(pred_file, gt=gt)
+    assert preds.sequence_names == ["seq_a"]
+    assert preds.frame_ids.tolist() == [2]
+    assert preds.track_ids.tolist() == [9]
+    assert preds.image_ids.tolist() == [5002]
+
+    preds_no_gt = io.load_tao_predictions(pred_file)
+    assert preds_no_gt.image_ids.tolist() == [5002]
+    assert preds_no_gt.sequence_names is None
+    assert preds_no_gt.frame_ids is None
+
+    bad_pred = tmp_path / "bad_pred.json"
+    bad_pred.write_text(
+        json.dumps(
+            [{"image_id": 5002, "video_id": 999, "category_id": 1, "track_id": 9, "score": 0.5, "bbox": [0, 0, 1, 1]}]
+        )
+    )
+    with pytest.raises(ValueError, match="video_id"):
+        io.load_tao_predictions(bad_pred, gt=gt)
+
+    with pytest.raises(FileNotFoundError):
+        io.load_tao(tmp_path / "missing.json")
+    with pytest.raises(FileNotFoundError):
+        io.load_tao_predictions(tmp_path / "missing.json")

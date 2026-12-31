@@ -7,7 +7,10 @@ use hotcoco::data::{
     GroupIndex, Masks, ObjectColumns, ObjectFilter, Predictions, Sequence, cols,
 };
 use hotcoco::error::Error;
-use hotcoco::io::{load_mot, load_mot_predictions, load_mots, load_mots_predictions};
+use hotcoco::io::{
+    load_mot, load_mot_predictions, load_mots, load_mots_predictions, load_tao,
+    load_tao_predictions,
+};
 use hotcoco::types::Category;
 use hotcoco::{BoxFormat, COCOeval, DetectionEval, EvalMode, IouType};
 
@@ -922,4 +925,432 @@ fn track_id_at_preserves_missing_ignore_row_and_deserializers_validate() {
     let dup = ds_json["sequences"][0].clone();
     ds_json["sequences"].as_array_mut().expect("seqs").push(dup);
     assert!(serde_json::from_value::<Dataset>(ds_json).is_err());
+}
+
+#[test]
+fn sequence_federated_metadata_round_trips_and_compares() {
+    let anns = Annotations::default();
+    let base = Sequence::new("vid-1", 2, anns.clone()).expect("seq");
+    assert_eq!(base.neg_category_ids(), [0u64; 0]);
+    assert_eq!(base.not_exhaustive_category_ids(), [0u64; 0]);
+
+    let fed = base
+        .clone()
+        .with_neg_category_ids(vec![3, 7])
+        .with_not_exhaustive_category_ids(vec![2]);
+    assert_eq!(fed.neg_category_ids(), &[3, 7]);
+    assert_eq!(fed.not_exhaustive_category_ids(), &[2]);
+    assert_ne!(base, fed);
+
+    // Serde round-trip preserves federated lists.
+    let json = serde_json::to_value(&fed).expect("serialize fed seq");
+    let back: Sequence = serde_json::from_value(json.clone()).expect("deserialize fed seq");
+    assert_eq!(back, fed);
+    assert_eq!(back.neg_category_ids(), &[3, 7]);
+    assert_eq!(back.not_exhaustive_category_ids(), &[2]);
+
+    // Older serialized JSON omitting federated keys defaults to empty vecs.
+    let mut legacy = json;
+    let obj = legacy.as_object_mut().expect("seq object");
+    obj.remove("neg_category_ids");
+    obj.remove("not_exhaustive_category_ids");
+    let legacy_back: Sequence = serde_json::from_value(legacy).expect("deserialize legacy seq");
+    assert_eq!(legacy_back.neg_category_ids(), [0u64; 0]);
+    assert_eq!(legacy_back.not_exhaustive_category_ids(), [0u64; 0]);
+}
+
+#[test]
+fn load_tao_box_preserves_ids_order_federated_meta_and_frequencies() {
+    let dir = temp_dir("tao-box");
+    let gt_path = dir.path().join("tao_gt.json");
+    let payload = serde_json::json!({
+        "videos": [
+            {
+                "id": 100,
+                "name": "city/walk",
+                "width": 640,
+                "height": 480,
+                "frame_rate": 10.0,
+                "neg_category_ids": [3],
+                "not_exhaustive_category_ids": [2]
+            },
+            {
+                "id": 200,
+                "neg_category_ids": [],
+                "not_exhaustive_category_ids": [1]
+            }
+        ],
+        "images": [
+            // Out of frame_index order on purpose.
+            {"id": 5002, "video_id": 100, "file_name": "f2.jpg", "width": 640, "height": 480, "frame_index": 5},
+            {"id": 5001, "video_id": 100, "file_name": "f1.jpg", "width": 640, "height": 480, "frame_index": 1},
+            // No frame_index: falls back to id order.
+            {"id": 9002, "video_id": 200, "file_name": "g2.jpg", "width": 320, "height": 240},
+            {"id": 9001, "video_id": 200, "file_name": "g1.jpg", "width": 320, "height": 240}
+        ],
+        "tracks": [
+            {"id": 11, "video_id": 100, "category_id": 1},
+            {"id": 22, "video_id": 200, "category_id": 2}
+        ],
+        "categories": [
+            {"id": 1, "name": "person", "frequency": "f"},
+            {"id": 2, "name": "cat", "frequency": "c"},
+            {"id": 3, "name": "lynx", "frequency": "r"}
+        ],
+        "annotations": [
+            {"id": 1, "image_id": 5001, "video_id": 100, "category_id": 1, "track_id": 11, "bbox": [10.0, 20.0, 30.0, 40.0], "area": 1200.0},
+            {"id": 2, "image_id": 5002, "video_id": 100, "category_id": 1, "track_id": 11, "bbox": [12.0, 20.0, 30.0, 40.0]},
+            // Whole float ID spelling accepted via id_from_f64.
+            {"id": 3.0, "image_id": 9001.0, "category_id": 2.0, "track_id": 22.0, "bbox": [0.0, 0.0, 10.0, 10.0], "iscrowd": 0}
+        ]
+    });
+    fs::write(&gt_path, serde_json::to_string(&payload).expect("json")).expect("write gt");
+
+    let ds = load_tao(&gt_path).expect("load_tao box");
+    assert_eq!(ds.sequences().len(), 2);
+    assert_eq!(ds.len(), 4);
+    assert_eq!(ds.annotations().len(), 3);
+
+    // Real video IDs and fallback video name.
+    let s1 = &ds.sequences()[0];
+    let s2 = &ds.sequences()[1];
+    assert_eq!(s1.id(), 100);
+    assert_eq!(s1.name(), "city/walk");
+    assert_eq!(s1.neg_category_ids(), &[3]);
+    assert_eq!(s1.not_exhaustive_category_ids(), &[2]);
+    assert_eq!(s1.frame_rate(), Some(10.0));
+    assert_eq!(
+        s1.frames()
+            .iter()
+            .map(hotcoco::data::Image::id)
+            .collect::<Vec<_>>(),
+        vec![5001, 5002]
+    );
+    assert_eq!(s1.annotations().frame_ids(), Some(&[1u64, 2][..]));
+
+    assert_eq!(s2.id(), 200);
+    assert_eq!(s2.name(), "200");
+    assert_eq!(s2.not_exhaustive_category_ids(), &[1]);
+    assert_eq!(
+        s2.frames()
+            .iter()
+            .map(hotcoco::data::Image::id)
+            .collect::<Vec<_>>(),
+        vec![9001, 9002]
+    );
+    assert_eq!(s2.annotations().frame_ids(), Some(&[1u64][..]));
+
+    // Real image IDs preserved on Dataset annotations.
+    assert_eq!(
+        ds.annotations().image_ids(),
+        Some(&[5001u64, 5002, 9001][..])
+    );
+    assert_eq!(
+        ds.annotations().sequence_ids(),
+        Some(&[100u64, 100, 200][..])
+    );
+
+    // Category frequency buckets preserved.
+    assert_eq!(ds.classes().get(1).and_then(|c| c.frequency()), Some("f"));
+    assert_eq!(ds.classes().get(2).and_then(|c| c.frequency()), Some("c"));
+    assert_eq!(ds.classes().get(3).and_then(|c| c.frequency()), Some("r"));
+
+    // Filter preserves sequence federated metadata.
+    let filtered = ds.filter(&ObjectFilter::new().labels([2]));
+    assert_eq!(
+        filtered
+            .sequence("city/walk")
+            .expect("s1")
+            .neg_category_ids(),
+        &[3]
+    );
+    assert_eq!(
+        filtered
+            .sequence("200")
+            .expect("s2")
+            .not_exhaustive_category_ids(),
+        &[1]
+    );
+
+    // Serde round-trip preserves real image IDs and sequence IDs.
+    let round: Dataset =
+        serde_json::from_value(serde_json::to_value(&ds).expect("ser")).expect("de");
+    assert_eq!(round, ds);
+
+    // Predictions with and without gt.
+    let pred_path = dir.path().join("tao_pred.json");
+    let preds_json = serde_json::json!([
+        {"image_id": 5002, "video_id": 100, "category_id": 1, "track_id": 7, "score": 0.9, "bbox": [11.0, 20.0, 30.0, 40.0]},
+        {"image_id": 9001, "category_id": 2, "track_id": 8, "score": 0.5, "bbox": [1.0, 1.0, 8.0, 8.0]}
+    ]);
+    fs::write(
+        &pred_path,
+        serde_json::to_string(&preds_json).expect("json"),
+    )
+    .expect("write pred");
+
+    let p_no_gt = load_tao_predictions(&pred_path, None).expect("pred without gt");
+    assert_eq!(p_no_gt.len(), 2);
+    assert_eq!(p_no_gt.image_ids(), Some(&[5002u64, 9001][..]));
+    assert_eq!(p_no_gt.sequence_ids(), None);
+    assert_eq!(p_no_gt.frame_ids(), None);
+
+    let p_with_gt = load_tao_predictions(&pred_path, Some(&ds)).expect("pred with gt");
+    assert_eq!(p_with_gt.sequence_ids(), Some(&[100u64, 200][..]));
+    assert_eq!(
+        p_with_gt.sequence_names(),
+        Some(&["city/walk".to_owned(), "200".to_owned()][..])
+    );
+    assert_eq!(p_with_gt.frame_ids(), Some(&[2u64, 1][..]));
+    assert_eq!(p_with_gt.track_ids(), Some(&[7u64, 8][..]));
+
+    // Mismatched video_id rejected.
+    let bad_vid_path = dir.path().join("bad_vid.json");
+    fs::write(
+        &bad_vid_path,
+        r#"[{"image_id": 5002, "video_id": 200, "category_id": 1, "track_id": 7, "score": 0.9, "bbox": [0, 0, 1, 1]}]"#,
+    )
+    .expect("write bad vid");
+    assert!(matches!(
+        load_tao_predictions(&bad_vid_path, Some(&ds)),
+        Err(Error::InvalidInput(_))
+    ));
+
+    // Unknown image_id rejected.
+    let bad_img_path = dir.path().join("bad_img.json");
+    fs::write(
+        &bad_img_path,
+        r#"[{"image_id": 99999, "category_id": 1, "track_id": 7, "score": 0.9, "bbox": [0, 0, 1, 1]}]"#,
+    )
+    .expect("write bad img");
+    assert!(matches!(
+        load_tao_predictions(&bad_img_path, Some(&ds)),
+        Err(Error::InvalidInput(_))
+    ));
+
+    // Empty predictions list works.
+    let empty_path = dir.path().join("empty.json");
+    fs::write(&empty_path, "[]").expect("write empty");
+    let empty = load_tao_predictions(&empty_path, Some(&ds)).expect("empty preds");
+    assert!(empty.is_empty());
+}
+
+#[test]
+fn load_tao_burst_masks_rle_and_polygons_mixed_across_videos() {
+    let dir = temp_dir("tao-burst");
+    let rle_box = encode_rle_leb128(&[5, 2, 2, 2, 5]);
+    let gt_path = dir.path().join("burst_gt.json");
+    let payload = serde_json::json!({
+        "videos": [
+            {"id": 10, "name": "v1", "width": 4, "height": 4},
+            {"id": 20, "name": "v2", "width": 4, "height": 4}
+        ],
+        "images": [
+            {"id": 101, "video_id": 10, "file_name": "a.png", "width": 4, "height": 4},
+            {"id": 201, "video_id": 20, "file_name": "b.png", "width": 4, "height": 4}
+        ],
+        "categories": [{"id": 1, "name": "cat", "frequency": "r"}],
+        "annotations": [
+            // Compressed RLE with bbox.
+            {"id": 1, "image_id": 101, "category_id": 1, "track_id": 1, "bbox": [1.0, 1.0, 2.0, 2.0], "segmentation": {"size": [4, 4], "counts": rle_box}},
+            // Uncompressed RLE without bbox, crowd without track_id.
+            {"id": 2, "image_id": 101, "category_id": 1, "iscrowd": 1, "segmentation": {"size": [4, 4], "counts": [5, 2, 2, 2, 5]}},
+            // Polygon in video 2, plus a bbox-only row in video 2.
+            {"id": 3, "image_id": 201, "category_id": 1, "track_id": 2, "segmentation": [[1.0, 1.0, 3.0, 1.0, 3.0, 3.0, 1.0, 3.0]]},
+            {"id": 4, "image_id": 201, "category_id": 1, "track_id": 3, "bbox": [0.0, 0.0, 1.0, 1.0]}
+        ]
+    });
+    fs::write(&gt_path, serde_json::to_string(&payload).expect("json")).expect("write burst gt");
+
+    let ds = load_tao(&gt_path).expect("load_tao burst");
+    assert_eq!(ds.annotations().len(), 4);
+    let masks = ds.annotations().masks().expect("masks column");
+    assert_eq!(masks.len(), 4);
+    assert_eq!(
+        ds.annotations().mask_missing(),
+        Some(&[false, false, false, true][..])
+    );
+    assert_eq!(ds.annotations().track_id_at(0), Some(1));
+    assert_eq!(ds.annotations().track_id_at(1), None);
+
+    let pred_path = dir.path().join("burst_pred.json");
+    let pred_json = serde_json::json!([
+        {"image_id": 101, "category_id": 1, "track_id": 1, "score": 0.8, "segmentation": {"size": [4, 4], "counts": rle_box}},
+        {"image_id": 201, "category_id": 1, "track_id": 2, "score": 0.7, "segmentation": [[1.0, 1.0, 3.0, 1.0, 3.0, 3.0, 1.0, 3.0]]}
+    ]);
+    fs::write(&pred_path, serde_json::to_string(&pred_json).expect("json")).expect("write pred");
+    let preds = load_tao_predictions(&pred_path, Some(&ds)).expect("burst preds");
+    assert_eq!(preds.masks().expect("pred masks").len(), 2);
+    assert_eq!(preds.sequence_ids(), Some(&[10u64, 20][..]));
+}
+
+#[test]
+fn load_tao_validation_errors_preserve_error_kinds() {
+    let dir = temp_dir("tao-errors");
+
+    // Missing file -> Error::Io(NotFound).
+    let missing = dir.path().join("does_not_exist.json");
+    assert!(matches!(
+        load_tao(&missing),
+        Err(Error::Io(ref source)) if source.kind() == std::io::ErrorKind::NotFound
+    ));
+    assert!(matches!(
+        load_tao_predictions(&missing, None),
+        Err(Error::Io(ref source)) if source.kind() == std::io::ErrorKind::NotFound
+    ));
+
+    let write = |name: &str, content: &str| {
+        let p = dir.path().join(name);
+        fs::write(&p, content).expect("write fixture");
+        p
+    };
+
+    // Malformed JSON -> Error::Json.
+    assert!(matches!(
+        load_tao(&write("bad.json", "{not json")),
+        Err(Error::Json(_))
+    ));
+
+    // Missing required top-level key.
+    assert!(matches!(
+        load_tao(&write(
+            "no_videos.json",
+            r#"{"images":[],"annotations":[],"categories":[]}"#
+        )),
+        Err(Error::Json(_))
+    ));
+    assert!(matches!(
+        load_tao(&write(
+            "no_cats.json",
+            r#"{"videos":[],"images":[],"annotations":[]}"#
+        )),
+        Err(Error::Json(_))
+    ));
+
+    // Duplicate video / image / category / track IDs.
+    assert!(matches!(
+        load_tao(&write(
+            "dup_vid.json",
+            r#"{"videos":[{"id":1},{"id":1}],"images":[],"annotations":[],"categories":[]}"#
+        )),
+        Err(Error::InvalidInput(_))
+    ));
+    assert!(matches!(
+        load_tao(&write(
+            "dup_img.json",
+            r#"{"videos":[{"id":1}],"images":[{"id":5,"video_id":1},{"id":5,"video_id":1}],"annotations":[],"categories":[]}"#
+        )),
+        Err(Error::InvalidInput(_))
+    ));
+    assert!(matches!(
+        load_tao(&write(
+            "dup_cat.json",
+            r#"{"videos":[],"images":[],"annotations":[],"categories":[{"id":1,"name":"a"},{"id":1,"name":"b"}]}"#
+        )),
+        Err(Error::InvalidInput(_))
+    ));
+    assert!(matches!(
+        load_tao(&write(
+            "dup_track.json",
+            r#"{"videos":[{"id":1}],"images":[],"tracks":[{"id":9},{"id":9}],"annotations":[],"categories":[]}"#
+        )),
+        Err(Error::InvalidInput(_))
+    ));
+
+    // Unknown references.
+    assert!(matches!(
+        load_tao(&write(
+            "unk_vid.json",
+            r#"{"videos":[{"id":1}],"images":[{"id":2,"video_id":99}],"annotations":[],"categories":[]}"#
+        )),
+        Err(Error::InvalidInput(_))
+    ));
+    assert!(matches!(
+        load_tao(&write(
+            "unk_img.json",
+            r#"{"videos":[{"id":1}],"images":[{"id":2,"video_id":1}],"annotations":[{"image_id":99,"category_id":1,"track_id":1}],"categories":[{"id":1,"name":"a"}]}"#
+        )),
+        Err(Error::InvalidInput(_))
+    ));
+    assert!(matches!(
+        load_tao(&write(
+            "unk_cat.json",
+            r#"{"videos":[{"id":1}],"images":[{"id":2,"video_id":1}],"annotations":[{"image_id":2,"category_id":99,"track_id":1}],"categories":[{"id":1,"name":"a"}]}"#
+        )),
+        Err(Error::InvalidInput(_))
+    ));
+
+    // Invalid mask RLE size mismatch.
+    let rle_4x4 = encode_rle_leb128(&[16]);
+    assert!(matches!(
+        load_tao(&write(
+            "bad_mask.json",
+            &format!(
+                r#"{{"videos":[{{"id":1}}],"images":[{{"id":2,"video_id":1,"width":4,"height":4}}],"annotations":[{{"image_id":2,"category_id":1,"track_id":1,"segmentation":{{"size":[5,5],"counts":"{rle_4x4}"}}}}],"categories":[{{"id":1,"name":"a"}}]}}"#
+            )
+        )),
+        Err(Error::InvalidInput(_))
+    ));
+
+    // Prediction missing both bbox and segmentation.
+    assert!(matches!(
+        load_tao_predictions(
+            &write(
+                "no_geom.json",
+                r#"[{"image_id": 1, "category_id": 1, "track_id": 1, "score": 0.5}]"#
+            ),
+            None
+        ),
+        Err(Error::InvalidInput(_))
+    ));
+
+    // Duplicate image ID across sequences refused by Dataset::from_numbered_sequences.
+    let s1 = Sequence::new("a", 2, Annotations::default()).expect("s1");
+    let s2 = Sequence::new("b", 2, Annotations::default()).expect("s2");
+    assert!(Dataset::from_sequences(Classes::default(), vec![s1.clone(), s2.clone()]).is_ok());
+    // Verify via serde Deserialize (which calls from_numbered_sequences directly).
+    let ds = Dataset::from_sequences(Classes::default(), vec![s1, s2]).expect("ds");
+    let mut raw = serde_json::to_value(&ds).expect("ser");
+    raw["sequences"][1]["frames"][0]["id"] = serde_json::json!(1);
+    assert!(serde_json::from_value::<Dataset>(raw).is_err());
+
+    // Duplicate sequence id across sequences with distinct names refused.
+    let mut raw_sid = serde_json::to_value(&ds).expect("ser");
+    raw_sid["sequences"][1]["id"] = serde_json::json!(1);
+    assert!(serde_json::from_value::<Dataset>(raw_sid).is_err());
+
+    // Polygon segmentation with dims only on video (omitted on images) uses
+    // the video's positive dimensions in both load_tao and load_tao_predictions.
+    let gt_poly = load_tao(&write(
+        "tao_vid_dims_poly.json",
+        r#"{
+            "videos": [{"id": 10, "name": "v_poly", "width": 10, "height": 8}],
+            "images": [{"id": 100, "video_id": 10, "frame_index": 0}],
+            "annotations": [{
+                "id": 1, "image_id": 100, "category_id": 1, "track_id": 1,
+                "segmentation": [[1.0, 1.0, 5.0, 1.0, 5.0, 5.0, 1.0, 5.0]]
+            }],
+            "categories": [{"id": 1, "name": "cat"}]
+        }"#,
+    ))
+    .expect("load_tao video-level dims");
+    assert_eq!(
+        gt_poly.annotations().masks().expect("gt masks").sizes(),
+        vec![(8, 10)]
+    );
+    let pred_poly = load_tao_predictions(
+        &write(
+            "tao_vid_dims_poly_pred.json",
+            r#"[{
+                "image_id": 100, "category_id": 1, "track_id": 1, "score": 0.9,
+                "segmentation": [[1.0, 1.0, 5.0, 1.0, 5.0, 5.0, 1.0, 5.0]]
+            }]"#,
+        ),
+        Some(&gt_poly),
+    )
+    .expect("load_tao_predictions video-level dims");
+    assert_eq!(
+        pred_poly.masks().expect("pred masks").sizes(),
+        vec![(8, 10)]
+    );
 }

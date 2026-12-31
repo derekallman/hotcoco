@@ -782,3 +782,89 @@ def test_update_folders_reads_only_the_frame_count(tmp_path, line):
     if not line.startswith("seqLength"):
         with pytest.raises(ValueError, match=line.split("=")[0]):
             io.load_mot(gt_root)
+
+
+# ---------------------------------------------------------------------------
+# TAO / BURST native tracking evaluator
+# ---------------------------------------------------------------------------
+
+
+TAO_FIXTURE = json.loads((FIXTURES_DIR / "tao_expected.json").read_text())
+TAO_CASES = TAO_FIXTURE["cases"]
+
+
+def test_tao_case_insensitive_and_defaults():
+    ev = TrackingEval("tao")
+    assert ev.benchmark == "TAO"
+    assert ev.geometry == "box"
+    ev_mask = TrackingEval("TAO", geometry="segm")
+    assert ev_mask.benchmark == "TAO"
+    assert ev_mask.geometry == "mask"
+
+
+@pytest.mark.parametrize(
+    "case_name", ["federated_neg_categories", "burst_mask_3d_iou", "empty_pred_and_multi_video_merge"]
+)
+def test_tao_reverse_merge_and_pickle_roundtrip(tmp_path, case_name):
+    case = TAO_CASES[case_name]
+    geometry = case["geometry"]
+    gt_path = tmp_path / "gt.json"
+    pred_path = tmp_path / "pred.json"
+    gt_path.write_text(json.dumps(case["gt"]))
+    pred_path.write_text(json.dumps(case["pred"]))
+
+    gt = io.load_tao(gt_path)
+    pred = io.load_tao_predictions(pred_path, gt=gt)
+
+    ev_ds = TrackingEval("TAO", geometry=geometry)
+    ev_ds.update_dataset(gt, pred)
+    want = ev_ds.compute().to_dict()
+    assert want["provenance"] == "parity_verified"
+    assert want["deviations"] == []
+
+    # Merge shards in reverse sequence order.
+    ev_rev = TrackingEval("TAO", geometry=geometry)
+    seq_names = pred.sequence_names or []
+    for seq in reversed(gt.sequences):
+        mask = [name == seq.name for name in seq_names]
+        if any(mask):
+            seq_pred = pred.filter(mask)
+        elif geometry == "mask":
+            seq_pred = Predictions(labels=[], masks=[], track_ids=[], frame_ids=[], scores=[])
+        else:
+            seq_pred = Predictions(labels=[], xywh=[], track_ids=[], frame_ids=[], scores=[])
+        shard = TrackingEval("TAO", geometry=geometry)
+        shard.update_sequence(seq, seq_pred)
+        ev_rev.merge(shard)
+    assert ev_rev.compute().to_dict() == want
+
+    # Pickle round-trip preserves full TrackMAP & BURST mask state.
+    restored = pickle.loads(pickle.dumps(ev_ds))
+    assert restored.compute().to_dict() == want
+
+
+def test_tao_frequency_buckets_and_gt_empty_frame():
+    seq = Sequence(
+        Annotations(labels=[1], xywh=[[0.0, 0.0, 10.0, 10.0]], track_ids=[1], frame_ids=[1]),
+        name="v1",
+        num_frames=2,
+        classes=[{"id": 1, "name": "rare_cat", "frequency": "r"}],
+    )
+    # Track 1 matches GT on frame 1; Track 2 appears only on GT-empty frame 2.
+    pred = Predictions(
+        labels=[1, 1],
+        xywh=[[0.0, 0.0, 10.0, 10.0], [50.0, 50.0, 10.0, 10.0]],
+        track_ids=[1, 2],
+        frame_ids=[1, 2],
+        scores=[0.9, 0.99],
+    )
+    ev = TrackingEval("TAO")
+    ev.update_sequence(seq, pred)
+    rep = ev.compute()
+    assert rep.provenance == "parity_verified"
+    assert rep.metrics["CLR_FP"] == 0.0
+    assert rep.metrics["HOTA"] == 1.0
+    assert rep.metrics["TrackAP50"] == pytest.approx(0.5, abs=1e-15)
+    assert "TrackAPr" in rep.metrics
+    assert "TrackAPc" not in rep.metrics
+    assert "TrackAPf" not in rep.metrics

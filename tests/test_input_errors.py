@@ -1671,3 +1671,123 @@ class TestTrackingAndSequenceInputErrors:
             io.load_mot_predictions(mot_dir / "pred", seqmap=absent_seqmap, gt=gt_mot)
         with pytest.raises(ValueError):
             io.load_mots_predictions(mots_dir / "pred", seqmap=absent_seqmap, gt=gt_mots)
+
+    def test_tao_io_and_evaluator_errors(self, tmp_path):
+        missing = tmp_path / "missing_tao.json"
+        with pytest.raises(FileNotFoundError):
+            io.load_tao(missing)
+        with pytest.raises(FileNotFoundError):
+            io.load_tao_predictions(missing)
+
+        bad_json = tmp_path / "bad.json"
+        bad_json.write_text("{not json")
+        with pytest.raises(ValueError):
+            io.load_tao(bad_json)
+        with pytest.raises(ValueError):
+            io.load_tao_predictions(bad_json)
+
+        valid_gt = {
+            "videos": [{"id": 1, "name": "v1", "neg_category_ids": [], "not_exhaustive_category_ids": []}],
+            "images": [{"id": 10, "video_id": 1, "frame_index": 1, "width": 100, "height": 100}],
+            "categories": [{"id": 1, "name": "car"}],
+            "annotations": [
+                {"id": 1, "image_id": 10, "video_id": 1, "category_id": 1, "track_id": 1, "bbox": [0, 0, 10, 10]}
+            ],
+        }
+        gt_path = tmp_path / "tao_gt.json"
+        gt_path.write_text(json.dumps(valid_gt))
+        gt = io.load_tao(gt_path)
+
+        # Omitting neg_category_ids defaults to [] under the Slice 5B contract
+        no_neg_path = tmp_path / "no_neg_tao_gt.json"
+        no_neg_gt = copy.deepcopy(valid_gt)
+        no_neg_gt["videos"][0].pop("neg_category_ids")
+        no_neg_path.write_text(json.dumps(no_neg_gt))
+        assert io.load_tao(no_neg_path).sequences[0].neg_category_ids == []
+
+        # Missing required top-level key raises ValueError
+        bad_gt_path = tmp_path / "bad_tao_gt.json"
+        bad_gt = copy.deepcopy(valid_gt)
+        bad_gt.pop("videos")
+        bad_gt_path.write_text(json.dumps(bad_gt))
+        with pytest.raises(ValueError):
+            io.load_tao(bad_gt_path)
+
+        pred_path = tmp_path / "tao_pred.json"
+        # Unknown image_id when gt is provided
+        pred_path.write_text(
+            json.dumps([{"image_id": 999, "category_id": 1, "track_id": 1, "score": 0.9, "bbox": [0, 0, 10, 10]}])
+        )
+        with pytest.raises(ValueError):
+            io.load_tao_predictions(pred_path, gt=gt)
+
+        # Mismatched video_id when gt is provided
+        pred_path.write_text(
+            json.dumps(
+                [{"image_id": 10, "video_id": 2, "category_id": 1, "track_id": 1, "score": 0.9, "bbox": [0, 0, 10, 10]}]
+            )
+        )
+        with pytest.raises(ValueError):
+            io.load_tao_predictions(pred_path, gt=gt)
+
+        # Missing score
+        pred_path.write_text(json.dumps([{"image_id": 10, "category_id": 1, "track_id": 1, "bbox": [0, 0, 10, 10]}]))
+        with pytest.raises(ValueError):
+            io.load_tao_predictions(pred_path, gt=gt)
+
+        # Wrong argument types
+        with pytest.raises(TypeError):
+            io.load_tao(42)
+        with pytest.raises(TypeError):
+            io.load_tao_predictions(pred_path, gt="not-a-dataset")
+
+        # TrackingEval("TAO") rejects array update() and folder update_folders()
+        row = [[1, 1, 0, 0, 10, 10, 1, 1, 1]]
+        with pytest.raises(ValueError, match="TAO"):
+            TrackingEval("TAO").update("v1", row, row, num_frames=1)
+        with pytest.raises(ValueError, match="TAO"):
+            TrackingEval("TAO").update_folders(tmp_path, tmp_path)
+
+    @pytest.mark.parametrize("field", ["neg_category_ids", "not_exhaustive_category_ids"])
+    def test_sequence_federated_category_ids_errors(self, field):
+        anns = Annotations(labels=[1], xywh=[[0, 0, 10, 10]], track_ids=[1], frame_ids=[1])
+        for bad in (
+            [True],
+            [1.0],
+            [1.5],
+            [-1],
+            np.array([True], dtype=np.bool_),
+            np.array([1.0], dtype=np.float64),
+            np.array([[1, 2]], dtype=np.int64),
+            np.array([-1], dtype=np.int64),
+        ):
+            with pytest.raises(ValueError):
+                Sequence(anns, name="s", num_frames=1, **{field: bad})
+        for bad_type in ("123", b"123", {1: 2}, 42, ["a"]):
+            with pytest.raises(TypeError):
+                Sequence(anns, name="s", num_frames=1, **{field: bad_type})
+
+        class SmallIndex:
+            def __index__(self):
+                return 5
+
+        assert getattr(Sequence(anns, name="s", num_frames=1, **{field: [SmallIndex()]}), field) == [5]
+
+        class HugeIndex:
+            def __index__(self):
+                return 1 << 128
+
+        with pytest.raises(ValueError):
+            Sequence(anns, name="s", num_frames=1, **{field: [HugeIndex()]})
+
+        import collections.abc
+
+        class HugeLazyBadSeq(collections.abc.Sequence):
+            def __len__(self):
+                return 10**12
+
+            def __getitem__(self, idx):
+                return "bad"
+
+        with pytest.raises(TypeError):
+            Sequence(anns, name="s", num_frames=1, **{field: HugeLazyBadSeq()})

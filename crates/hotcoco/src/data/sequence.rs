@@ -30,6 +30,10 @@ pub struct Sequence {
     annotations: Annotations,
     classes: Classes,
     frames: Vec<Image>,
+    #[serde(default)]
+    neg_category_ids: Vec<u64>,
+    #[serde(default)]
+    not_exhaustive_category_ids: Vec<u64>,
     #[serde(skip)]
     frame_index: GroupIndex<u64>,
     #[serde(skip)]
@@ -121,6 +125,8 @@ impl PartialEq for Sequence {
             && self.annotations == other.annotations
             && self.classes == other.classes
             && self.frames == other.frames
+            && self.neg_category_ids == other.neg_category_ids
+            && self.not_exhaustive_category_ids == other.not_exhaustive_category_ids
     }
 }
 
@@ -158,9 +164,66 @@ impl Sequence {
             annotations,
             classes: Classes::default(),
             frames,
+            neg_category_ids: Vec::new(),
+            not_exhaustive_category_ids: Vec::new(),
             frame_index,
             store: OnceLock::new(),
         })
+    }
+
+    /// Builds a sequence preserving explicit frame [`Image`] entries (their
+    /// real image ids, file names, dimensions, and federated lists) and an
+    /// explicit sequence `id`.
+    ///
+    /// Used by COCO-video / TAO / BURST loaders that must not renumber frame
+    /// ids from 1.
+    pub(crate) fn from_frames(
+        id: u64,
+        name: impl Into<String>,
+        frames: Vec<Image>,
+        annotations: Annotations,
+    ) -> Result<Self> {
+        let name = name.into();
+        validate_sequence_invariants(&name, frames.len(), &annotations)?;
+        let mut seen_ids = rustc_hash::FxHashSet::with_capacity_and_hasher(
+            frames.len(),
+            rustc_hash::FxBuildHasher,
+        );
+        for frame in &frames {
+            if !seen_ids.insert(frame.id()) {
+                return Err(Error::InvalidInput(format!(
+                    "sequence {name:?}: duplicate frame image id {}",
+                    frame.id()
+                )));
+            }
+        }
+        let frame_index = build_frame_index(&annotations);
+        let num_frames = frames.len();
+        Ok(Self {
+            id,
+            name,
+            num_frames,
+            width: None,
+            height: None,
+            frame_rate: None,
+            annotations,
+            classes: Classes::default(),
+            frames,
+            neg_category_ids: Vec::new(),
+            not_exhaustive_category_ids: Vec::new(),
+            frame_index,
+            store: OnceLock::new(),
+        })
+    }
+
+    /// Sets the sequence-level `width` and `height` without altering per-frame
+    /// [`Image`] records.
+    #[must_use]
+    pub(crate) fn with_sequence_dims(mut self, width: Option<u32>, height: Option<u32>) -> Self {
+        self.width = width;
+        self.height = height;
+        self.store.take();
+        self
     }
 
     /// Sets the sequence's frame dimensions (`width`, `height`) and updates its frame images.
@@ -191,6 +254,22 @@ impl Sequence {
     #[must_use]
     pub fn with_classes(mut self, classes: Classes) -> Self {
         self.classes = classes;
+        self
+    }
+
+    /// Sets the federated `neg_category_ids` (categories confirmed absent in
+    /// this sequence).
+    #[must_use]
+    pub fn with_neg_category_ids(mut self, ids: Vec<u64>) -> Self {
+        self.neg_category_ids = ids;
+        self
+    }
+
+    /// Sets the federated `not_exhaustive_category_ids` (categories not
+    /// exhaustively annotated in this sequence).
+    #[must_use]
+    pub fn with_not_exhaustive_category_ids(mut self, ids: Vec<u64>) -> Self {
+        self.not_exhaustive_category_ids = ids;
         self
     }
 
@@ -232,6 +311,16 @@ impl Sequence {
     /// The class list associated with this sequence.
     pub fn classes(&self) -> &Classes {
         &self.classes
+    }
+
+    /// Federated evaluation: categories confirmed absent in this sequence.
+    pub fn neg_category_ids(&self) -> &[u64] {
+        &self.neg_category_ids
+    }
+
+    /// Federated evaluation: categories not exhaustively annotated in this sequence.
+    pub fn not_exhaustive_category_ids(&self) -> &[u64] {
+        &self.not_exhaustive_category_ids
     }
 
     /// Synthesized frame [`Image`] entries, always of length `num_frames`.
@@ -352,6 +441,8 @@ impl Sequence {
             annotations,
             classes,
             frames: self.frames.clone(),
+            neg_category_ids: self.neg_category_ids.clone(),
+            not_exhaustive_category_ids: self.not_exhaustive_category_ids.clone(),
             frame_index,
             store: OnceLock::new(),
         }
@@ -438,6 +529,10 @@ struct SequenceRepr {
     annotations: Annotations,
     classes: Classes,
     frames: Vec<Image>,
+    #[serde(default)]
+    neg_category_ids: Vec<u64>,
+    #[serde(default)]
+    not_exhaustive_category_ids: Vec<u64>,
 }
 
 impl<'de> Deserialize<'de> for Sequence {
@@ -470,6 +565,8 @@ impl<'de> Deserialize<'de> for Sequence {
             annotations: repr.annotations,
             classes: repr.classes,
             frames: repr.frames,
+            neg_category_ids: repr.neg_category_ids,
+            not_exhaustive_category_ids: repr.not_exhaustive_category_ids,
             frame_index,
             store: OnceLock::new(),
         })

@@ -66,6 +66,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use rayon::iter::MinLen;
 use rayon::prelude::*;
 
+use crate::error::Error;
 use crate::geometry::{obb_intersection_area, obb_to_corners};
 use crate::mask::{RleRef, area, intersection_area};
 use crate::types::Rle;
@@ -951,6 +952,169 @@ pub(crate) fn oks_matrix_flat(
             *out = oks(p);
         }
     })
+}
+
+/// Computes 3D trajectory IoU between a predicted box track and a ground-truth
+/// box track (`sum_t inter(d_t, g_t) / sum_t union(d_t, g_t)` over the union of
+/// frames `T_d ∪ T_g`), matching TrackEval's `TrackMAP._compute_bb_track_iou`.
+///
+/// Uses clamped corner-derived box areas (matching [`bbox_iou_corners`]) so
+/// `inter_t <= area_d` and `inter_t <= area_g` hold under IEEE-754 rounding,
+/// and computes `union_t = (area_d - inter_t) + area_g` to avoid intermediate
+/// overflow on large boxes.
+///
+/// Both slices must be sorted by frame/image id ascending with unique ids.
+///
+/// # Errors
+///
+/// Returns [`Error::InvalidInput`] if accumulated intersection exceeds union.
+pub(crate) fn box_track_iou_3d(
+    dt: &[(u64, [f64; 4])],
+    gt: &[(u64, [f64; 4])],
+) -> crate::error::Result<f64> {
+    #[inline]
+    fn clamped_corner_area(b: [f64; 4]) -> f64 {
+        ((b[0] + b[2]) - b[0]).max(0.0) * ((b[1] + b[3]) - b[1]).max(0.0)
+    }
+
+    let (mut i, mut j) = (0usize, 0usize);
+    let (mut inter, mut union) = (0.0f64, 0.0f64);
+    while i < dt.len() && j < gt.len() {
+        match dt[i].0.cmp(&gt[j].0) {
+            std::cmp::Ordering::Less => {
+                union += clamped_corner_area(dt[i].1);
+                i += 1;
+            }
+            std::cmp::Ordering::Greater => {
+                union += clamped_corner_area(gt[j].1);
+                j += 1;
+            }
+            std::cmp::Ordering::Equal => {
+                let d = dt[i].1;
+                let g = gt[j].1;
+                let area_d = clamped_corner_area(d);
+                let area_g = clamped_corner_area(g);
+                let w = ((d[0] + d[2]).min(g[0] + g[2]) - d[0].max(g[0])).max(0.0);
+                let h = ((d[1] + d[3]).min(g[1] + g[3]) - d[1].max(g[1])).max(0.0);
+                let inter_t = w * h;
+                let union_t = (area_d - inter_t) + area_g;
+                inter += inter_t;
+                union += union_t;
+                i += 1;
+                j += 1;
+            }
+        }
+    }
+    while i < dt.len() {
+        union += clamped_corner_area(dt[i].1);
+        i += 1;
+    }
+    while j < gt.len() {
+        union += clamped_corner_area(gt[j].1);
+        j += 1;
+    }
+    if inter > union {
+        return Err(Error::InvalidInput(
+            "intersection value exceeds union value in 3D box track IoU".into(),
+        ));
+    }
+    Ok(if union > 0.0 { inter / union } else { 0.0 })
+}
+
+/// Computes a row-major `dt.len() × gt.len()` matrix of 3D trajectory IoUs over
+/// `[x, y, w, h]` tracks. Each track must be sorted by frame/image id ascending.
+pub(crate) fn box_track_iou_3d_matrix(
+    dt: &[&[(u64, [f64; 4])]],
+    gt: &[&[(u64, [f64; 4])]],
+) -> crate::error::Result<Vec<f64>> {
+    let mut out = Vec::with_capacity(dt.len() * gt.len());
+    for d in dt {
+        for g in gt {
+            out.push(box_track_iou_3d(d, g)?);
+        }
+    }
+    Ok(out)
+}
+
+/// Computes 3D trajectory IoU between a predicted mask track and a ground-truth
+/// mask track (`sum_t inter(d_t, g_t) / sum_t union(d_t, g_t)` over the union of
+/// frames `T_d ∪ T_g`), matching TrackEval's `TrackMAP._compute_mask_track_iou`.
+///
+/// Both slices must be sorted by frame/image id ascending with unique ids.
+///
+/// # Errors
+///
+/// Returns [`Error::InvalidInput`] if two masks on the same frame have
+/// different dimensions, if union is negative, or if intersection exceeds union.
+pub(crate) fn mask_track_iou_3d(dt: &[(u64, Rle)], gt: &[(u64, Rle)]) -> crate::error::Result<f64> {
+    let (mut i, mut j) = (0usize, 0usize);
+    let (mut inter, mut union) = (0.0f64, 0.0f64);
+    while i < dt.len() && j < gt.len() {
+        match dt[i].0.cmp(&gt[j].0) {
+            std::cmp::Ordering::Less => {
+                union += area(&dt[i].1) as f64;
+                i += 1;
+            }
+            std::cmp::Ordering::Greater => {
+                union += area(&gt[j].1) as f64;
+                j += 1;
+            }
+            std::cmp::Ordering::Equal => {
+                let d = &dt[i].1;
+                let g = &gt[j].1;
+                if (d.h, d.w) != (g.h, g.w) {
+                    return Err(Error::InvalidInput(format!(
+                        "image {}: mask dimensions mismatch in 3D track IoU ({}x{} vs {}x{})",
+                        dt[i].0, d.h, d.w, g.h, g.w
+                    )));
+                }
+                let inter_t = intersection_area(d, g);
+                let union_t = area(d) + area(g) - inter_t;
+                inter += inter_t as f64;
+                union += union_t as f64;
+                i += 1;
+                j += 1;
+            }
+        }
+    }
+    while i < dt.len() {
+        union += area(&dt[i].1) as f64;
+        i += 1;
+    }
+    while j < gt.len() {
+        union += area(&gt[j].1) as f64;
+        j += 1;
+    }
+    if union < -f64::EPSILON {
+        return Err(Error::InvalidInput(
+            "union value is negative in 3D mask track IoU".into(),
+        ));
+    }
+    if inter > union {
+        return Err(Error::InvalidInput(
+            "intersection value exceeds union value in 3D mask track IoU".into(),
+        ));
+    }
+    Ok(if union > f64::EPSILON {
+        inter / union
+    } else {
+        0.0
+    })
+}
+
+/// Computes a row-major `dt.len() × gt.len()` matrix of 3D trajectory IoUs over
+/// RLE mask tracks. Each track must be sorted by frame/image id ascending.
+pub(crate) fn mask_track_iou_3d_matrix(
+    dt: &[&[(u64, Rle)]],
+    gt: &[&[(u64, Rle)]],
+) -> crate::error::Result<Vec<f64>> {
+    let mut out = Vec::with_capacity(dt.len() * gt.len());
+    for d in dt {
+        for g in gt {
+            out.push(mask_track_iou_3d(d, g)?);
+        }
+    }
+    Ok(out)
 }
 
 #[cfg(test)]

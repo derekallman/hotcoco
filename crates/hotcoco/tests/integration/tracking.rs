@@ -1362,3 +1362,544 @@ fn custom_mask_tracking_rejects_overlapping_masks() {
         Err(Error::InvalidInput(ref m)) if m.contains("overlapping masks")
     ));
 }
+
+#[test]
+fn tao_fixture_all_cases_match_serde_and_merge_order() {
+    use hotcoco::io::{load_tao, load_tao_predictions};
+    use hotcoco::report::Provenance;
+    use hotcoco::tracking::TrackingGeometry;
+    use std::path::Path;
+
+    let fixture_path =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/tao_expected.json");
+    let raw: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&fixture_path).expect("read fixture"))
+            .expect("parse fixture");
+    let cases = raw["cases"].as_object().expect("cases map");
+    let dir = tempfile::tempdir().expect("tempdir");
+
+    for (case_name, case) in cases {
+        let gt_path = dir.path().join(format!("{case_name}_gt.json"));
+        let pred_path = dir.path().join(format!("{case_name}_pred.json"));
+        std::fs::write(
+            &gt_path,
+            serde_json::to_string(&case["gt"]).expect("ser gt"),
+        )
+        .expect("write gt");
+        std::fs::write(
+            &pred_path,
+            serde_json::to_string(&case["pred"]).expect("ser pred"),
+        )
+        .expect("write pred");
+
+        let geometry = match case["geometry"].as_str().expect("geometry") {
+            "mask" => TrackingGeometry::Mask,
+            "box" => TrackingGeometry::Box,
+            other => panic!("unexpected geometry {other}"),
+        };
+        let gt = load_tao(&gt_path).expect("load_tao");
+        let pred = load_tao_predictions(&pred_path, Some(&gt)).expect("load_tao_predictions");
+
+        let mut ev = TrackingEval::with_geometry(Some(Benchmark::Tao), geometry, 0.5, 0.5)
+            .expect("TrackingEval::with_geometry");
+        ev.update_dataset(&gt, &pred).expect("update_dataset");
+        let report = ev.report().expect("report");
+
+        assert_eq!(report.provenance, Provenance::ParityVerified, "{case_name}");
+        assert!(report.deviations.is_empty(), "{case_name}");
+
+        let want = case["combined_cls_av"].as_object().expect("combined");
+        for key in [
+            "TrackAP",
+            "TrackAP50",
+            "TrackAP75",
+            "TrackAPr",
+            "TrackAPc",
+            "TrackAPf",
+            "CLR_Frames",
+            "CLR_TP",
+            "CLR_FP",
+            "CLR_FN",
+            "MOTP_sum",
+            "MOTA",
+            "IDF1",
+        ] {
+            if let Some(w) = want.get(key).and_then(serde_json::Value::as_f64) {
+                let got = report.metrics.get(key).copied().flatten();
+                assert_eq!(got, Some(w), "{case_name} metric {key}");
+            } else {
+                assert!(
+                    !report.metrics.contains_key(key),
+                    "{case_name} unexpected {key}"
+                );
+            }
+        }
+
+        // serde_json round-trip preserves exact report including TrackMAP state.
+        let encoded = serde_json::to_vec(&ev).expect("serialize");
+        let decoded: TrackingEval = serde_json::from_slice(&encoded).expect("deserialize");
+        let rt_report = decoded.report().expect("rt report");
+        assert_eq!(
+            rt_report.metrics, report.metrics,
+            "{case_name} serde metrics"
+        );
+        assert_eq!(
+            rt_report.per_class, report.per_class,
+            "{case_name} serde per_class"
+        );
+
+        // Merge in reverse sequence order produces bit-identical metrics.
+        let mut merged = TrackingEval::with_geometry(Some(Benchmark::Tao), geometry, 0.5, 0.5)
+            .expect("merged ev");
+        let seqs = gt.sequences();
+        let seq_names = pred.sequence_names().unwrap_or(&[]);
+        for seq in seqs.iter().rev() {
+            let keep: Vec<bool> = seq_names.iter().map(|n| n == seq.name()).collect();
+            let seq_pred = if keep.iter().any(|&k| k) {
+                pred.filter_rows(&keep).expect("filter pred")
+            } else {
+                hotcoco::data::Predictions::from_columns(match geometry {
+                    TrackingGeometry::Mask => hotcoco::data::ObjectColumns::new(vec![])
+                        .masks(hotcoco::data::Masks::new())
+                        .frame_ids(vec![])
+                        .track_ids(vec![])
+                        .scores(vec![]),
+                    TrackingGeometry::Box => hotcoco::data::ObjectColumns::new(vec![])
+                        .boxes(vec![], hotcoco::BoxFormat::Xywh)
+                        .frame_ids(vec![])
+                        .track_ids(vec![])
+                        .scores(vec![]),
+                    other => panic!("unexpected geometry {other}"),
+                })
+                .expect("empty pred")
+            };
+            let mut shard = TrackingEval::with_geometry(Some(Benchmark::Tao), geometry, 0.5, 0.5)
+                .expect("shard");
+            shard
+                .update_sequence(seq, &seq_pred)
+                .expect("update_sequence");
+            merged.merge(&shard).expect("merge");
+        }
+        let merged_report = merged.report().expect("merged report");
+        assert_eq!(
+            merged_report.metrics, report.metrics,
+            "{case_name} reverse merge metrics"
+        );
+        assert_eq!(
+            merged_report.per_class, report.per_class,
+            "{case_name} reverse merge per_class"
+        );
+    }
+}
+
+#[test]
+fn tao_rejects_update_and_update_folders() {
+    let mut ev = TrackingEval::new(Some(Benchmark::Tao), 0.5, 0.5).expect("new");
+    assert!(matches!(
+        ev.update("s1", &[], 0, &[], 0, 1),
+        Err(Error::InvalidInput(_))
+    ));
+    let dir = tempfile::tempdir().expect("tempdir");
+    assert!(matches!(
+        ev.update_folders(dir.path(), dir.path(), None),
+        Err(Error::InvalidInput(_))
+    ));
+}
+
+#[test]
+fn tao_gt_empty_frame_dropped_from_hota_but_kept_for_trackmap() {
+    use hotcoco::BoxFormat;
+    use hotcoco::data::{Annotations, Classes, ObjectColumns, Predictions, Sequence};
+    use hotcoco::types::Category;
+
+    let classes = Classes::from_categories(vec![Category {
+        id: 1,
+        name: "cat".to_owned(),
+        ..Default::default()
+    }])
+    .expect("classes");
+    // 2 frames: frame 1 has GT, frame 2 has NO GT.
+    let seq = Sequence::new(
+        "v1",
+        2,
+        Annotations::from_columns(
+            ObjectColumns::new(vec![1])
+                .boxes(vec![[0.0, 0.0, 10.0, 10.0]], BoxFormat::Xywh)
+                .frame_ids(vec![1])
+                .track_ids(vec![1]),
+        )
+        .expect("anns"),
+    )
+    .expect("seq")
+    .with_classes(classes);
+    // Track 1 matches GT on frame 1; Track 2 appears ONLY on GT-empty frame 2.
+    let pred = Predictions::from_columns(
+        ObjectColumns::new(vec![1, 1])
+            .boxes(
+                vec![[0.0, 0.0, 10.0, 10.0], [50.0, 50.0, 10.0, 10.0]],
+                BoxFormat::Xywh,
+            )
+            .frame_ids(vec![1, 2])
+            .track_ids(vec![1, 2])
+            .scores(vec![0.9, 0.99]),
+    )
+    .expect("pred");
+
+    let mut ev = TrackingEval::new(Some(Benchmark::Tao), 0.5, 0.5).expect("ev");
+    ev.update_sequence(&seq, &pred).expect("update_sequence");
+    let report = ev.report().expect("report");
+
+    // In HOTA/CLEAR/Identity, Track 2 on GT-empty frame 2 is dropped: 0 FPs, HOTA=1.0.
+    assert_eq!(report.metrics["CLR_FP"], Some(0.0));
+    assert_eq!(report.metrics["HOTA"], Some(1.0));
+    // In TrackMAP, Track 2 is retained as a higher-scoring FP before Track 1:
+    // precisions = [0, 1/2], AP50 = 0.5 / (1 + eps).
+    let expected_ap50 = 1.0 / (2.0 + f64::EPSILON);
+    assert_eq!(report.metrics["TrackAP50"], Some(expected_ap50));
+}
+
+#[test]
+fn tao_float_rounding_and_large_box_areas() {
+    use hotcoco::BoxFormat;
+    use hotcoco::data::{Annotations, Classes, ObjectColumns, Predictions, Sequence};
+    use hotcoco::types::Category;
+
+    let classes = Classes::from_categories(vec![Category {
+        id: 1,
+        name: "cat".to_owned(),
+        ..Default::default()
+    }])
+    .expect("classes");
+
+    // Ordinary IEEE-754 rounding box: [0.1, 0.1, 0.3, 0.3] previously failed
+    // `inter > union` in `report()`.
+    let seq_fp = Sequence::new(
+        "fp",
+        1,
+        Annotations::from_columns(
+            ObjectColumns::new(vec![1])
+                .boxes(vec![[0.1, 0.1, 0.3, 0.3]], BoxFormat::Xywh)
+                .frame_ids(vec![1])
+                .track_ids(vec![1]),
+        )
+        .expect("anns"),
+    )
+    .expect("seq")
+    .with_classes(classes.clone());
+    let pred_fp = Predictions::from_columns(
+        ObjectColumns::new(vec![1])
+            .boxes(vec![[0.1, 0.1, 0.3, 0.3]], BoxFormat::Xywh)
+            .frame_ids(vec![1])
+            .track_ids(vec![1])
+            .scores(vec![0.9]),
+    )
+    .expect("pred");
+    let mut ev_fp = TrackingEval::new(Some(Benchmark::Tao), 0.5, 0.5).expect("ev");
+    ev_fp.update_sequence(&seq_fp, &pred_fp).expect("update");
+    let rep_fp = ev_fp.report().expect("report must not fail on 0.1/0.3");
+    assert!(rep_fp.metrics["TrackAP50"].expect("TrackAP50") > 0.99);
+
+    // Huge identical box [0, 0, 1e154, 1e154]: area_d + area_g would overflow f64.
+    let seq_big = Sequence::new(
+        "big",
+        1,
+        Annotations::from_columns(
+            ObjectColumns::new(vec![1])
+                .boxes(vec![[0.0, 0.0, 1e154, 1e154]], BoxFormat::Xywh)
+                .frame_ids(vec![1])
+                .track_ids(vec![1]),
+        )
+        .expect("anns"),
+    )
+    .expect("seq")
+    .with_classes(classes.clone());
+    let pred_big = Predictions::from_columns(
+        ObjectColumns::new(vec![1])
+            .boxes(vec![[0.0, 0.0, 1e154, 1e154]], BoxFormat::Xywh)
+            .frame_ids(vec![1])
+            .track_ids(vec![1])
+            .scores(vec![0.9]),
+    )
+    .expect("pred");
+    let mut ev_big = TrackingEval::new(Some(Benchmark::Tao), 0.5, 0.5).expect("ev");
+    ev_big.update_sequence(&seq_big, &pred_big).expect("update");
+    let rep_big = ev_big.report().expect("report");
+    assert!(rep_big.metrics["TrackAP50"].expect("TrackAP50") > 0.99);
+
+    // [1e308, 0, 1e200, 1e200] has finite corner_area=0.0 but b[2]*b[3]=inf;
+    // must be rejected upfront in update_sequence before breaking pickle/serde.
+    let seq_inf = Sequence::new(
+        "inf",
+        1,
+        Annotations::from_columns(
+            ObjectColumns::new(vec![1])
+                .boxes(vec![[1e308, 0.0, 1e200, 1e200]], BoxFormat::Xywh)
+                .frame_ids(vec![1])
+                .track_ids(vec![1]),
+        )
+        .expect("anns"),
+    )
+    .expect("seq")
+    .with_classes(classes);
+    let pred_inf = Predictions::from_columns(
+        ObjectColumns::new(vec![1])
+            .boxes(vec![[0.0, 0.0, 1.0, 1.0]], BoxFormat::Xywh)
+            .frame_ids(vec![1])
+            .track_ids(vec![1])
+            .scores(vec![0.9]),
+    )
+    .expect("pred");
+    let mut ev_inf = TrackingEval::new(Some(Benchmark::Tao), 0.5, 0.5).expect("ev");
+    assert!(matches!(
+        ev_inf.update_sequence(&seq_inf, &pred_inf),
+        Err(Error::InvalidInput(_))
+    ));
+}
+
+#[test]
+fn tao_rejects_normalized_key_collisions_and_conflicting_frequencies() {
+    use hotcoco::BoxFormat;
+    use hotcoco::data::{Annotations, Classes, ObjectColumns, Predictions, Sequence};
+    use hotcoco::types::Category;
+
+    let make_seq = |name: &str, freq: &str| {
+        let classes = Classes::from_categories(vec![Category {
+            id: 1,
+            name: "cat".to_owned(),
+            frequency: Some(freq.to_owned()),
+            ..Default::default()
+        }])
+        .expect("classes");
+        Sequence::new(
+            name,
+            1,
+            Annotations::from_columns(
+                ObjectColumns::new(vec![1])
+                    .boxes(vec![[0.0, 0.0, 10.0, 10.0]], BoxFormat::Xywh)
+                    .frame_ids(vec![1])
+                    .track_ids(vec![1]),
+            )
+            .expect("anns"),
+        )
+        .expect("seq")
+        .with_classes(classes)
+    };
+    let pred = Predictions::from_columns(
+        ObjectColumns::new(vec![1])
+            .boxes(vec![[0.0, 0.0, 10.0, 10.0]], BoxFormat::Xywh)
+            .frame_ids(vec![1])
+            .track_ids(vec![1])
+            .scores(vec![0.9]),
+    )
+    .expect("pred");
+
+    // Normalized '/' -> '-' collision in update_sequence and merge().
+    let mut ev = TrackingEval::new(Some(Benchmark::Tao), 0.5, 0.5).expect("ev");
+    ev.update_sequence(&make_seq("a/b", "r"), &pred)
+        .expect("first");
+    assert!(matches!(
+        ev.update_sequence(&make_seq("a-b", "r"), &pred),
+        Err(Error::InvalidInput(msg)) if msg.contains("collides")
+    ));
+    let mut other = TrackingEval::new(Some(Benchmark::Tao), 0.5, 0.5).expect("other");
+    other
+        .update_sequence(&make_seq("a-b", "r"), &pred)
+        .expect("other seq");
+    assert!(matches!(
+        ev.merge(&other),
+        Err(Error::InvalidInput(msg)) if msg.contains("collides")
+    ));
+
+    // Conflicting frequency bucket ("r" vs "f") rejected in update_sequence and merge().
+    let mut ev_freq = TrackingEval::new(Some(Benchmark::Tao), 0.5, 0.5).expect("ev");
+    ev_freq
+        .update_sequence(&make_seq("v1", "r"), &pred)
+        .expect("first");
+    assert!(matches!(
+        ev_freq.update_sequence(&make_seq("v2", "f"), &pred),
+        Err(Error::InvalidInput(msg)) if msg.contains("conflicting class frequencies")
+    ));
+    let mut other_freq = TrackingEval::new(Some(Benchmark::Tao), 0.5, 0.5).expect("other");
+    other_freq
+        .update_sequence(&make_seq("v2", "f"), &pred)
+        .expect("other seq");
+    assert!(matches!(
+        ev_freq.merge(&other_freq),
+        Err(Error::InvalidInput(msg)) if msg.contains("conflicting class frequencies")
+    ));
+}
+
+#[test]
+fn tao_validates_mask_dims_sparse_scores_and_empty_frame_duplicates() {
+    use hotcoco::BoxFormat;
+    use hotcoco::data::{Annotations, Masks, ObjectColumns, Predictions, Sequence};
+    use hotcoco::tracking::TrackingGeometry;
+
+    // 1. Mismatched same-frame mask dims rejected upfront (evaluator stays empty).
+    let m_gt = Masks::from_rows(&[1u8; 16], 1, 4, 4).expect("m_gt");
+    let m_dt = Masks::from_rows(&[1u8; 25], 1, 5, 5).expect("m_dt");
+    let seq_m = Sequence::new(
+        "vm",
+        1,
+        Annotations::from_columns(
+            ObjectColumns::new(vec![1])
+                .masks(m_gt)
+                .frame_ids(vec![1])
+                .track_ids(vec![1]),
+        )
+        .expect("anns"),
+    )
+    .expect("seq");
+    let pred_m = Predictions::from_columns(
+        ObjectColumns::new(vec![1])
+            .masks(m_dt)
+            .frame_ids(vec![1])
+            .track_ids(vec![1])
+            .scores(vec![0.9]),
+    )
+    .expect("pred");
+    let mut ev_m =
+        TrackingEval::with_geometry(Some(Benchmark::Tao), TrackingGeometry::Mask, 0.5, 0.5)
+            .expect("ev");
+    assert!(matches!(
+        ev_m.update_sequence(&seq_m, &pred_m),
+        Err(Error::InvalidInput(msg)) if msg.contains("same frame must share dimensions")
+    ));
+    assert!(!ev_m.has_sequence("vm"));
+
+    // 2. Missing scores column rejected; non-finite score rejected; mixed
+    //    records with some scores missing already refused by Predictions.
+    let seq_s = Sequence::new(
+        "vs",
+        1,
+        Annotations::from_columns(
+            ObjectColumns::new(vec![1])
+                .boxes(vec![[0.0, 0.0, 10.0, 10.0]], BoxFormat::Xywh)
+                .frame_ids(vec![1])
+                .track_ids(vec![1]),
+        )
+        .expect("anns"),
+    )
+    .expect("seq");
+    let pred_no_score = Predictions::from_columns(
+        ObjectColumns::new(vec![1])
+            .boxes(vec![[0.0, 0.0, 10.0, 10.0]], BoxFormat::Xywh)
+            .frame_ids(vec![1])
+            .track_ids(vec![1]),
+    )
+    .expect("pred_no_score");
+    let mut ev_s = TrackingEval::new(Some(Benchmark::Tao), 0.5, 0.5).expect("ev");
+    assert!(matches!(
+        ev_s.update_sequence(&seq_s, &pred_no_score),
+        Err(Error::InvalidInput(msg)) if msg.contains("scores column")
+    ));
+    let pred_inf_score = Predictions::from_columns(
+        ObjectColumns::new(vec![1])
+            .boxes(vec![[0.0, 0.0, 10.0, 10.0]], BoxFormat::Xywh)
+            .frame_ids(vec![1])
+            .track_ids(vec![1])
+            .scores(vec![f64::INFINITY]),
+    )
+    .expect("pred_inf_score");
+    assert!(matches!(
+        ev_s.update_sequence(&seq_s, &pred_inf_score),
+        Err(Error::InvalidInput(msg)) if msg.contains("not finite")
+    ));
+    let pred_base = Predictions::from_columns(
+        ObjectColumns::new(vec![1, 1])
+            .boxes(
+                vec![[0.0, 0.0, 10.0, 10.0], [20.0, 20.0, 10.0, 10.0]],
+                BoxFormat::Xywh,
+            )
+            .frame_ids(vec![1, 1])
+            .track_ids(vec![1, 2])
+            .scores(vec![0.9, 0.5]),
+    )
+    .expect("pred_base");
+    let mut raw = serde_json::to_value(&pred_base).expect("ser pred_base");
+    raw["records"][1]
+        .as_object_mut()
+        .expect("record obj")
+        .remove("score");
+    assert!(serde_json::from_value::<Predictions>(raw).is_err());
+
+    // 3. Duplicate (track_id, frame) on a GT-empty frame rejected for a counted class.
+    let seq_d = Sequence::new(
+        "vd",
+        2,
+        Annotations::from_columns(
+            ObjectColumns::new(vec![1])
+                .boxes(vec![[0.0, 0.0, 10.0, 10.0]], BoxFormat::Xywh)
+                .frame_ids(vec![1])
+                .track_ids(vec![1]),
+        )
+        .expect("anns"),
+    )
+    .expect("seq");
+    let pred_d = Predictions::from_columns(
+        ObjectColumns::new(vec![1, 1])
+            .boxes(
+                vec![[50.0, 50.0, 5.0, 5.0], [60.0, 60.0, 5.0, 5.0]],
+                BoxFormat::Xywh,
+            )
+            .frame_ids(vec![2, 2])
+            .track_ids(vec![9, 9])
+            .scores(vec![0.8, 0.7]),
+    )
+    .expect("pred");
+    let mut ev_d = TrackingEval::new(Some(Benchmark::Tao), 0.5, 0.5).expect("ev");
+    assert!(matches!(
+        ev_d.update_sequence(&seq_d, &pred_d),
+        Err(Error::InvalidInput(msg)) if msg.contains("appear more than once")
+    ));
+}
+
+#[test]
+fn tao_unnamed_class_name_and_empty_gt_readers() {
+    use hotcoco::BoxFormat;
+    use hotcoco::data::{Annotations, ObjectColumns, Predictions, Sequence};
+
+    // Empty-GT TAO evaluator: report(), results(), and sequence_curves() all
+    // return InvalidState, and per_class_results() is empty.
+    let empty_seq = Sequence::new("empty", 2, Annotations::default()).expect("empty");
+    let empty_pred = Predictions::default();
+    let mut ev_empty = TrackingEval::new(Some(Benchmark::Tao), 0.5, 0.5).expect("ev");
+    ev_empty
+        .update_sequence(&empty_seq, &empty_pred)
+        .expect("update empty");
+    assert!(matches!(ev_empty.report(), Err(Error::InvalidState(_))));
+    assert!(matches!(ev_empty.results(), Err(Error::InvalidState(_))));
+    assert!(matches!(
+        ev_empty.sequence_curves("empty"),
+        Err(Error::InvalidState(_))
+    ));
+    assert!(ev_empty.per_class_results().is_empty());
+
+    // Unnamed TAO class falls back to `cat_7`, not `"pedestrian"`.
+    let seq = Sequence::new(
+        "unnamed",
+        1,
+        Annotations::from_columns(
+            ObjectColumns::new(vec![7])
+                .boxes(vec![[0.0, 0.0, 10.0, 10.0]], BoxFormat::Xywh)
+                .frame_ids(vec![1])
+                .track_ids(vec![1]),
+        )
+        .expect("anns"),
+    )
+    .expect("seq");
+    let pred = Predictions::from_columns(
+        ObjectColumns::new(vec![7])
+            .boxes(vec![[0.0, 0.0, 10.0, 10.0]], BoxFormat::Xywh)
+            .frame_ids(vec![1])
+            .track_ids(vec![1])
+            .scores(vec![0.9]),
+    )
+    .expect("pred");
+    let mut ev = TrackingEval::new(Some(Benchmark::Tao), 0.5, 0.5).expect("ev");
+    ev.update_sequence(&seq, &pred).expect("update");
+    let per_cls = ev.per_class_results();
+    assert_eq!(per_cls[&7].0, "cat_7");
+    let rep = ev.report().expect("report");
+    assert!(rep.per_class.contains_key("cat_7"));
+}

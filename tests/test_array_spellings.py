@@ -562,6 +562,16 @@ def test_sequence_reads_tracking_columns_the_same_in_every_spelling(dtype, layou
     assert got == want
 
 
+@pytest.mark.parametrize("field", ["neg_category_ids", "not_exhaustive_category_ids"])
+@pytest.mark.parametrize("layout", COLUMN_LAYOUTS)
+@pytest.mark.parametrize("dtype", INT_DTYPES, ids=lambda d: np.dtype(d).name)
+def test_sequence_federated_category_ids_read_the_same_in_every_spelling(dtype, layout, field):
+    ids = np.array([1, 2, 7, 15], dtype=np.int64)
+    anns = Annotations(labels=CATEGORY_IDS.tolist(), xywh=BOXES.tolist(), track_ids=TRACK_IDS, frame_ids=FRAME_IDS)
+    got = Sequence(anns, name="seq-a", num_frames=3, **{field: spelled_column(ids, dtype, layout)})
+    assert getattr(got, field) == ids.tolist()
+
+
 @pytest.mark.parametrize("cls", OBJECT_CLASSES, ids=lambda c: c.__name__)
 @pytest.mark.parametrize("layout", COLUMN_LAYOUTS)
 @pytest.mark.parametrize("dtype", INT_DTYPES + FLOAT_DTYPES, ids=lambda d: np.dtype(d).name)

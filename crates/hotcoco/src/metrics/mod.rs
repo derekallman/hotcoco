@@ -63,6 +63,7 @@ pub mod counts;
 pub mod panoptic;
 pub mod semantic;
 pub(crate) mod sum;
+pub mod track_map;
 pub mod tracking;
 
 /// Mean of `count` values summing to `sum`, or the `-1.0` "not computed" sentinel.

@@ -31,12 +31,12 @@ for surface guarantees.
   `hotcoco.plot` stays for individual publication figures, and `hotcoco.browse` remains
   frozen and experimental in `1.x`.
 
-### Step 5 — TAO, YouTube-VIS, and tracking CLI
+### Step 5 — YouTube-VIS, KittiMOTS, and tracking CLI
 
-- **Video tracking formats and CLI** — add `hotcoco.io` loaders (`io.load_tao`,
-  `io.load_ytvis`, `KittiMOTS` support, and thin wrappers delegating to existing
-  converters) along with `coco track` and `coco-eval track` CLI subcommands.
-- **Preview decision gate** — use TAO tracking and user adoption to decide whether
+- **Video tracking formats and CLI** — add `hotcoco.io` loaders (`io.load_ytvis`,
+  `KittiMOTS` support, and thin wrappers delegating to existing converters) along with
+  `coco track` and `coco-eval track` CLI subcommands.
+- **Preview decision gate** — use tracking and user adoption to decide whether
   the `1.6` native preview (`Dataset`, `Sequence`, `Annotations`, `Predictions`,
   `Masks`, `Classes`, `DetectionEval`) is promoted, reshaped on the open column
   store, or retired.
