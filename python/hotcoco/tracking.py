@@ -1,10 +1,11 @@
-"""Multi-object tracking metrics — HOTA, CLEAR (MOTA, MOTP), and Identity (IDF1).
+"""Multi-object tracking metrics — HOTA, CLEAR (MOTA, MOTP), Identity (IDF1), and TrackMAP.
 
 The fourth metric family, beside :mod:`hotcoco.detection`,
 :mod:`hotcoco.panoptic`, and :mod:`hotcoco.semantic`, on the same engine: the
 assignment is ``primitives.lsap``, the formulas live in ``metrics``, and this
-module drives them over MOTChallenge 2D box and MOTS mask sequences and reports
-a ``Report``. The numbers and the field names are TrackEval's.
+module drives them over MOTChallenge 2D boxes, MOTS masks, TAO / BURST, and
+YouTube-VIS sequences and reports a ``Report``. The numbers and the field names
+are TrackEval's.
 
 The evaluator takes one sequence per ``update`` as rows in MOTChallenge
 column order — ``frame, id, x, y, w, h, conf, class, visibility`` — with the

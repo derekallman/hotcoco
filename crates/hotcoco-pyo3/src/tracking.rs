@@ -1,5 +1,5 @@
-//! Python bindings for `hotcoco::tracking` — HOTA, CLEAR, and Identity on
-//! MOTChallenge 2D boxes and MOTS pixel masks.
+//! Python bindings for `hotcoco::tracking` — HOTA, CLEAR, Identity, and TrackMAP
+//! on MOTChallenge 2D boxes, MOTS pixel masks, TAO / BURST, and YouTube-VIS.
 //!
 //! `TrackingEval` is fed one sequence at a time or from a sequence-backed
 //! `Dataset`: each `update` evaluates its sequence and keeps only the result,
@@ -34,20 +34,23 @@ fn cast_arg<'a, 'py, T: pyo3::PyTypeInfo>(
     })
 }
 
-#[doc = "Multi-object tracking evaluation: HOTA, CLEAR (MOTA, MOTP), and Identity
-(IDF1) against TrackEval, on MOTChallenge 2D boxes and MOTS masks.
+#[doc = "Multi-object tracking evaluation: HOTA, CLEAR (MOTA, MOTP), Identity
+(IDF1), and TrackMAP against TrackEval on MOTChallenge 2D boxes, MOTS masks,
+TAO / BURST, and YouTube-VIS.
 
 Parameters
 ----------
 benchmark : str or None, default None
-    The benchmark clean-up to apply: ``\"MOT15\"``, ``\"MOT16\"``,
-    ``\"MOT17\"``, ``\"MOT20\"``, ``\"MOTS\"``, or ``\"TAO\"``, in any case.
-    ``None`` evaluates every row as given, which is what a dataset of your own
-    wants. An unknown name raises ``ValueError``.
+    The benchmark clean-up and protocol to apply: ``\"MOT15\"``, ``\"MOT16\"``,
+    ``\"MOT17\"``, ``\"MOT20\"``, ``\"MOTS\"``, ``\"TAO\"``, or
+    ``\"YouTubeVIS\"`` (also ``\"youtube_vis\"``, ``\"youtube-vis\"``,
+    ``\"ytvis\"``), in any case. ``None`` evaluates every row as given, which
+    is what a dataset of your own wants. An unknown name raises ``ValueError``.
 geometry : str or None, default None
     Matching geometry: ``\"box\"`` (or ``\"bbox\"``) or ``\"mask\"`` (or
     ``\"segm\"``). ``None`` chooses ``\"mask\"`` for ``\"MOTS\"`` and
-    ``\"box\"`` otherwise.
+    ``\"YouTubeVIS\"``, and ``\"box\"`` otherwise. ``\"YouTubeVIS\"`` supports
+    both ``\"mask\"`` (default) and ``\"box\"``.
 clear_threshold : float, default 0.5
     The IoU at which CLEAR counts a match, TrackEval's ``THRESHOLD`` option.
 identity_threshold : float, default 0.5
@@ -264,10 +267,11 @@ nothing is added then."]
     }
 
     #[doc = "The run as a ``Report``: the combined run's 44 values under TrackEval's
-field names in ``metrics``, each sequence's values and ``Frames`` under its
-name in ``per_group``, HOTA's per-threshold values in ``curves`` with their
-``alphas`` axis, and TrackEval's four tables as ``print(report)`` shows them.
-Each of the report's ``deviations`` is emitted first as a
+field names in ``metrics`` (plus ``TrackAP*`` for ``\"TAO\"``, and ``TrackAP*``
+and ``TrackAR*`` for ``\"YouTubeVIS\"``), each sequence's values and ``Frames``
+under its name in ``per_group``, HOTA's per-threshold values in ``curves`` with
+their ``alphas`` axis, and TrackEval's four tables as ``print(report)`` shows
+them. Each of the report's ``deviations`` is emitted first as a
 ``ReferenceDeviationWarning``. Raises ``RuntimeError`` before any sequence is
 added."]
     fn compute(&self, py: Python<'_>) -> PyResult<PyReport> {

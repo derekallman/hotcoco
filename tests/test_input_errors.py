@@ -1748,6 +1748,161 @@ class TestTrackingAndSequenceInputErrors:
         with pytest.raises(ValueError, match="TAO"):
             TrackingEval("TAO").update_folders(tmp_path, tmp_path)
 
+    def test_ytvis_io_and_evaluator_errors(self, tmp_path):
+        missing = tmp_path / "missing_ytvis.json"
+        with pytest.raises(FileNotFoundError):
+            io.load_ytvis(missing)
+        with pytest.raises(FileNotFoundError):
+            io.load_ytvis_predictions(missing)
+
+        bad_json = tmp_path / "bad_ytvis.json"
+        bad_json.write_text("{not json")
+        with pytest.raises(ValueError):
+            io.load_ytvis(bad_json)
+        with pytest.raises(ValueError):
+            io.load_ytvis_predictions(bad_json)
+
+        valid_gt = {
+            "videos": [{"id": 1, "width": 20, "height": 20, "file_names": ["v1/0.jpg", "v1/1.jpg"]}],
+            "categories": [{"id": 1, "name": "cat"}],
+            "annotations": [
+                {
+                    "id": 10,
+                    "video_id": 1,
+                    "category_id": 1,
+                    "iscrowd": 0,
+                    "bboxes": [[0, 0, 10, 10], None],
+                    "areas": [100.0, None],
+                    "segmentations": [[[0, 0, 10, 0, 10, 10, 0, 10]], None],
+                }
+            ],
+        }
+        gt_path = tmp_path / "ytvis_gt.json"
+        gt_path.write_text(json.dumps(valid_gt))
+        gt = io.load_ytvis(gt_path)
+
+        bad_gt_variants = []
+        for missing_key in ("videos", "categories", "annotations"):
+            d = copy.deepcopy(valid_gt)
+            d.pop(missing_key)
+            bad_gt_variants.append(d)
+
+        # Duplicate video / category / annotation IDs
+        dup_vid = copy.deepcopy(valid_gt)
+        dup_vid["videos"].append(copy.deepcopy(valid_gt["videos"][0]))
+        bad_gt_variants.append(dup_vid)
+
+        dup_cat = copy.deepcopy(valid_gt)
+        dup_cat["categories"].append(copy.deepcopy(valid_gt["categories"][0]))
+        bad_gt_variants.append(dup_cat)
+
+        dup_ann = copy.deepcopy(valid_gt)
+        dup_ann["annotations"].append(copy.deepcopy(valid_gt["annotations"][0]))
+        bad_gt_variants.append(dup_ann)
+
+        # Missing annotation id
+        no_ann_id = copy.deepcopy(valid_gt)
+        no_ann_id["annotations"][0].pop("id")
+        bad_gt_variants.append(no_ann_id)
+
+        # Unknown video_id / category_id
+        bad_vid_ref = copy.deepcopy(valid_gt)
+        bad_vid_ref["annotations"][0]["video_id"] = 999
+        bad_gt_variants.append(bad_vid_ref)
+
+        bad_cat_ref = copy.deepcopy(valid_gt)
+        bad_cat_ref["annotations"][0]["category_id"] = 999
+        bad_gt_variants.append(bad_cat_ref)
+
+        # Missing / zero / mismatched video length
+        empty_len = copy.deepcopy(valid_gt)
+        empty_len["videos"][0]["file_names"] = []
+        bad_gt_variants.append(empty_len)
+
+        mismatch_len = copy.deepcopy(valid_gt)
+        mismatch_len["videos"][0]["length"] = 5
+        bad_gt_variants.append(mismatch_len)
+
+        # Mismatched annotation list lengths & zero non-null frames
+        bad_seg_len = copy.deepcopy(valid_gt)
+        bad_seg_len["annotations"][0]["segmentations"] = [[[0, 0, 10, 0, 10, 10, 0, 10]]]
+        bad_gt_variants.append(bad_seg_len)
+
+        no_geom = copy.deepcopy(valid_gt)
+        no_geom["annotations"][0]["segmentations"] = [None, None]
+        no_geom["annotations"][0]["bboxes"] = [None, None]
+        bad_gt_variants.append(no_geom)
+
+        bad_rle = copy.deepcopy(valid_gt)
+        bad_rle["annotations"][0]["segmentations"] = [{"size": [20, 20], "counts": "not_rle"}, None]
+        bad_gt_variants.append(bad_rle)
+
+        bad_gt_file = tmp_path / "bad_ytvis_gt.json"
+        for variant in bad_gt_variants:
+            bad_gt_file.write_text(json.dumps(variant))
+            with pytest.raises(ValueError):
+                io.load_ytvis(bad_gt_file)
+
+        # Prediction errors
+        base_pred = {
+            "video_id": 1,
+            "category_id": 1,
+            "score": 0.9,
+            "bboxes": [[0, 0, 10, 10], None],
+            "segmentations": [[[0, 0, 10, 0, 10, 10, 0, 10]], None],
+        }
+        bad_pred_variants = [
+            {"not": "a list"},
+            [{k: v for k, v in base_pred.items() if k != "score"}],
+            [{k: v for k, v in base_pred.items() if k not in ("bboxes", "segmentations")}],
+            [{**base_pred, "bboxes": [None, None], "segmentations": [None, None]}],
+            [{**base_pred, "bboxes": [[0, 0, 10, 10]]}],
+            [{**base_pred, "video_id": 999}],
+            [{**base_pred, "segmentations": [{"size": [20, 20], "counts": "not_rle"}, None]}],
+        ]
+        pred_path = tmp_path / "ytvis_pred.json"
+        for variant in bad_pred_variants:
+            pred_path.write_text(json.dumps(variant))
+            with pytest.raises(ValueError):
+                io.load_ytvis_predictions(pred_path, gt=gt)
+
+        # Wrong argument types
+        with pytest.raises(TypeError):
+            io.load_ytvis(42)  # type: ignore[arg-type]
+        with pytest.raises(TypeError):
+            io.load_ytvis_predictions(42)  # type: ignore[arg-type]
+        pred_path.write_text(json.dumps([base_pred]))
+        with pytest.raises(TypeError):
+            io.load_ytvis_predictions(pred_path, gt="not-a-dataset")  # type: ignore[arg-type]
+
+        # TrackingEval("YouTubeVIS") error paths
+        row = [[1, 1, 0, 0, 10, 10, 1, 1, 1]]
+        with pytest.raises(ValueError, match="YouTubeVIS"):
+            TrackingEval("YouTubeVIS").update("v1", row, row, num_frames=1)
+        with pytest.raises(ValueError, match="YouTubeVIS"):
+            TrackingEval("YouTubeVIS").update_folders(tmp_path, tmp_path)
+
+        # Missing track_ids on manually constructed Sequence (even with crowd=True)
+        seq_no_tid = Sequence(
+            Annotations(labels=[1], xywh=[[0, 0, 10, 10]], crowd=[True], frame_ids=[1]),
+            name="v1",
+            num_frames=1,
+            classes=[{"id": 1, "name": "cat"}],
+        )
+        pred_box = Predictions(labels=[1], xywh=[[0, 0, 10, 10]], track_ids=[1], frame_ids=[1], scores=[0.9])
+        with pytest.raises(ValueError):
+            TrackingEval("YouTubeVIS", geometry="box").update_sequence(seq_no_tid, pred_box)
+
+        # Active geometry missing on dataset/predictions
+        seq_box_only = Sequence(
+            Annotations(labels=[1], xywh=[[0, 0, 10, 10]], track_ids=[1], frame_ids=[1]),
+            name="v1",
+            num_frames=1,
+            classes=[{"id": 1, "name": "cat"}],
+        )
+        with pytest.raises(ValueError):
+            TrackingEval("YouTubeVIS", geometry="mask").update_sequence(seq_box_only, pred_box)
+
     @pytest.mark.parametrize("field", ["neg_category_ids", "not_exhaustive_category_ids"])
     def test_sequence_federated_category_ids_errors(self, field):
         anns = Annotations(labels=[1], xywh=[[0, 0, 10, 10]], track_ids=[1], frame_ids=[1])

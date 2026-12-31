@@ -72,7 +72,9 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
 
 use crate::data::sequence::validate_frame_count;
-use crate::data::{Annotations, Classes, ColumnData, Dataset, Predictions, Sequence, cols};
+use crate::data::{
+    Annotations, Classes, Column, ColumnData, Dataset, Masks, Predictions, Sequence, cols,
+};
 use crate::error::{Error, Result};
 use crate::metrics::sum::pairwise_sum;
 use crate::metrics::track_map::{self, TrackMapResult, TrackMapSeqInput};
@@ -209,11 +211,14 @@ pub enum Benchmark {
     /// TAO / BURST federated multi-class video tracking (box or mask geometry).
     #[serde(rename = "TAO")]
     Tao,
+    /// YouTube-VIS video instance segmentation / tracking (mask or box geometry).
+    #[serde(rename = "YouTubeVIS")]
+    YouTubeVis,
 }
 
 impl Benchmark {
     /// The name TrackEval's `BENCHMARK` option takes, such as `"MOT17"`, `"MOTS"`,
-    /// or `"TAO"`.
+    /// `"TAO"`, or `"YouTubeVIS"`.
     pub fn as_str(self) -> &'static str {
         match self {
             Benchmark::Mot15 => "MOT15",
@@ -222,13 +227,15 @@ impl Benchmark {
             Benchmark::Mot20 => "MOT20",
             Benchmark::Mots => "MOTS",
             Benchmark::Tao => "TAO",
+            Benchmark::YouTubeVis => "YouTubeVIS",
         }
     }
 
-    /// Default geometry for this benchmark (`Mask` for `MOTS`, `Box` otherwise).
+    /// Default geometry for this benchmark (`Mask` for `MOTS` and `YouTubeVIS`,
+    /// `Box` otherwise).
     pub fn default_geometry(self) -> TrackingGeometry {
         match self {
-            Benchmark::Mots => TrackingGeometry::Mask,
+            Benchmark::Mots | Benchmark::YouTubeVis => TrackingGeometry::Mask,
             Benchmark::Mot15
             | Benchmark::Mot16
             | Benchmark::Mot17
@@ -248,7 +255,8 @@ impl FromStr for Benchmark {
     type Err = Error;
 
     /// Parse a benchmark name, in any case: `"MOT15"`, `"MOT16"`, `"MOT17"`,
-    /// `"MOT20"`, `"MOTS"`, or `"TAO"`.
+    /// `"MOT20"`, `"MOTS"`, `"TAO"`, or `"YouTubeVIS"` (`"youtube_vis"`,
+    /// `"youtube-vis"`, `"ytvis"`).
     fn from_str(s: &str) -> Result<Self> {
         match s.to_ascii_uppercase().as_str() {
             "MOT15" => Ok(Benchmark::Mot15),
@@ -257,8 +265,9 @@ impl FromStr for Benchmark {
             "MOT20" => Ok(Benchmark::Mot20),
             "MOTS" => Ok(Benchmark::Mots),
             "TAO" => Ok(Benchmark::Tao),
+            "YOUTUBEVIS" | "YOUTUBE_VIS" | "YOUTUBE-VIS" | "YTVIS" => Ok(Benchmark::YouTubeVis),
             _ => Err(Error::InvalidInput(format!(
-                "unknown benchmark {s:?}; expected MOT15, MOT16, MOT17, MOT20, MOTS, or TAO"
+                "unknown benchmark {s:?}; expected MOT15, MOT16, MOT17, MOT20, MOTS, TAO, or YouTubeVIS"
             ))),
         }
     }
@@ -431,95 +440,86 @@ impl ClassFacts {
     }
 }
 
-/// Serde adapter storing `Vec<(u64, Rle)>` in the same `{h, w, counts}` wire
-/// shape as the former `TaoRle` mirror while keeping `Rle` directly usable
-/// without per-`report()` clones.
-mod tao_rle_vec {
-    use serde::{Deserialize, Deserializer, Serialize, Serializer};
-
-    use crate::types::Rle;
-
-    #[derive(Serialize)]
-    struct TaoRleRef<'a> {
-        h: u32,
-        w: u32,
-        counts: &'a [u32],
-    }
-
-    #[derive(Deserialize)]
-    struct TaoRleOwned {
-        h: u32,
-        w: u32,
-        counts: Vec<u32>,
-    }
-
-    pub(super) fn serialize<S: Serializer>(
-        items: &[(u64, Rle)],
-        serializer: S,
-    ) -> std::result::Result<S::Ok, S::Error> {
-        use serde::ser::SerializeSeq;
-        let mut seq = serializer.serialize_seq(Some(items.len()))?;
-        for (id, rle) in items {
-            let elem = (
-                id,
-                TaoRleRef {
-                    h: rle.h,
-                    w: rle.w,
-                    counts: &rle.counts,
-                },
-            );
-            seq.serialize_element(&elem)?;
-        }
-        seq.end()
-    }
-
-    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
-        deserializer: D,
-    ) -> std::result::Result<Vec<(u64, Rle)>, D::Error> {
-        let raw: Vec<(u64, TaoRleOwned)> = Vec::deserialize(deserializer)?;
-        Ok(raw
-            .into_iter()
-            .map(|(id, r)| {
-                (
-                    id,
-                    Rle {
-                        h: r.h,
-                        w: r.w,
-                        counts: r.counts,
-                    },
-                )
-            })
-            .collect())
-    }
-}
-
-/// Geometry payload for one TAO/BURST track, keyed by ascending `image_id`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+/// Geometry payload for one TAO/BURST or YouTube-VIS track, keyed by ascending `image_id`.
 enum TaoTrackGeom {
     Box(Vec<(u64, [f64; 4])>),
-    Mask(#[serde(with = "tao_rle_vec")] Vec<(u64, Rle)>),
+    Mask(Vec<(u64, Rle)>),
 }
 
 fn tao_seq_key(name: &str) -> String {
     name.replace('/', "-")
 }
 
-/// Compact per-track record retained for cross-sequence `TrackMAP`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+/// Temporary per-track record used to compute 3D IoU overlaps at update time.
 struct TaoTrack {
     id: u64,
     area: f64,
     length: usize,
     score: f64,
+    /// A YouTube-VIS crowd track, which TrackMAP ignores.
+    crowd: bool,
     geom: TaoTrackGeom,
 }
 
-/// Per-class track records within one TAO/BURST sequence.
+/// Precomputed per-class TrackMAP inputs retained for cross-sequence aggregation.
+///
+/// Storing the `[n_dt × n_gt]` 3D IoU matrix instead of raw frame masks drops
+/// mask memory immediately after each sequence is updated and lets
+/// `update_dataset` parallelize overlap computation across sequences.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 struct TaoClassSeqData {
-    gt_tracks: Vec<TaoTrack>,
-    dt_tracks: Vec<TaoTrack>,
+    sims: Vec<f64>,
+    gt_ids: Vec<u64>,
+    gt_areas: Vec<f64>,
+    gt_lengths: Vec<usize>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    gt_crowd: Vec<bool>,
+    dt_ids: Vec<u64>,
+    dt_areas: Vec<f64>,
+    dt_lengths: Vec<usize>,
+    dt_scores: Vec<f64>,
     not_exhaustively_labeled: bool,
+}
+
+impl TaoClassSeqData {
+    fn from_tracks(
+        geometry: TrackingGeometry,
+        gt: &[TaoTrack],
+        dt: &[TaoTrack],
+        not_exhaustively_labeled: bool,
+        record_crowd: bool,
+    ) -> Result<Self> {
+        Ok(Self {
+            sims: compute_tao_iou_matrix(geometry, dt, gt)?,
+            gt_ids: gt.iter().map(|t| t.id).collect(),
+            gt_areas: gt.iter().map(|t| t.area).collect(),
+            gt_lengths: gt.iter().map(|t| t.length).collect(),
+            gt_crowd: if record_crowd {
+                gt.iter().map(|t| t.crowd).collect()
+            } else {
+                Vec::new()
+            },
+            dt_ids: dt.iter().map(|t| t.id).collect(),
+            dt_areas: dt.iter().map(|t| t.area).collect(),
+            dt_lengths: dt.iter().map(|t| t.length).collect(),
+            dt_scores: dt.iter().map(|t| t.score).collect(),
+            not_exhaustively_labeled,
+        })
+    }
+
+    fn input(&self) -> TrackMapSeqInput<'_> {
+        TrackMapSeqInput {
+            sims: &self.sims,
+            gt_ids: &self.gt_ids,
+            gt_areas: &self.gt_areas,
+            gt_lengths: &self.gt_lengths,
+            dt_ids: &self.dt_ids,
+            dt_areas: &self.dt_areas,
+            dt_lengths: &self.dt_lengths,
+            dt_scores: &self.dt_scores,
+            not_exhaustively_labeled: self.not_exhaustively_labeled,
+        }
+    }
 }
 
 /// Retained per-sequence state for cross-sequence `TrackMAP` aggregation.
@@ -788,8 +788,9 @@ pub struct TrackingEval {
     /// Whether MOTS masks were converted to boxes via `Masks::to_bboxes()`.
     #[serde(default)]
     derived_boxes_from_masks: bool,
-    /// Per-sequence track records retained for `Benchmark::Tao` cross-sequence
-    /// `TrackMAP` aggregation (preserved across `merge()` and pickling).
+    /// Per-sequence track records retained for `Benchmark::Tao` /
+    /// `Benchmark::YouTubeVis` cross-sequence `TrackMAP` aggregation
+    /// (preserved across `merge()` and pickling).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     tao_sequences: BTreeMap<String, TaoSeqData>,
 }
@@ -898,13 +899,6 @@ impl TrackingEval {
         pred_ncols: usize,
         num_frames: usize,
     ) -> Result<()> {
-        if self.config.geometry == TrackingGeometry::Mask {
-            return Err(Error::InvalidInput(
-                "update() takes 2D box arrays and cannot run with geometry='mask'; \
-                 call update_sequence(), update_dataset(), or update_folders('MOTS', ...)"
-                    .into(),
-            ));
-        }
         if self.config.benchmark == Some(Benchmark::Tao) {
             return Err(Error::InvalidInput(
                 "update() takes MOTChallenge box rows and cannot run with benchmark='TAO'; \
@@ -912,10 +906,24 @@ impl TrackingEval {
                     .into(),
             ));
         }
+        if self.config.benchmark == Some(Benchmark::YouTubeVis) {
+            return Err(Error::InvalidInput(
+                "update() takes MOTChallenge box rows and cannot run with benchmark='YouTubeVIS'; \
+                 load JSON with io.load_ytvis() and call update_sequence() or update_dataset()"
+                    .into(),
+            ));
+        }
         if self.config.benchmark == Some(Benchmark::Mots) {
             return Err(Error::InvalidInput(
                 "update() takes MOTChallenge box rows and cannot run with benchmark='MOTS'; \
                  call update_folders(), update_sequence(), or update_dataset()"
+                    .into(),
+            ));
+        }
+        if self.config.geometry == TrackingGeometry::Mask {
+            return Err(Error::InvalidInput(
+                "update() takes 2D box arrays and cannot run with geometry='mask'; \
+                 call update_sequence(), update_dataset(), or update_folders('MOTS', ...)"
                     .into(),
             ));
         }
@@ -960,6 +968,13 @@ impl TrackingEval {
             return Err(Error::InvalidInput(
                 "update_folders() does not support benchmark='TAO'; \
                  load JSON with io.load_tao() and call update_dataset() or update_sequence()"
+                    .into(),
+            ));
+        }
+        if self.config.benchmark == Some(Benchmark::YouTubeVis) {
+            return Err(Error::InvalidInput(
+                "update_folders() does not support benchmark='YouTubeVIS'; \
+                 load JSON with io.load_ytvis() and call update_dataset() or update_sequence()"
                     .into(),
             ));
         }
@@ -1334,7 +1349,7 @@ impl TrackingEval {
         let facts = self.class_facts.get(&cid);
         if let Some(name) = facts.and_then(|c| c.name.as_ref()) {
             name.clone()
-        } else if self.config.benchmark.is_some() && self.config.benchmark != Some(Benchmark::Tao) {
+        } else if fixed_class(self.config.benchmark).is_some() {
             "pedestrian".to_owned()
         } else if facts.is_some_and(|c| c.facts.iter().any(|&f| f != Fact::Unlabeled)) {
             placeholder_cat_name(cid)
@@ -1618,7 +1633,7 @@ impl TrackingEval {
                     .into(),
             );
         }
-        if self.classes.len() > 1 && self.config.benchmark != Some(Benchmark::Tao) {
+        if self.classes.len() > 1 && !has_track_map(self.config.benchmark) {
             devs.push(
                 "multi-class runs macro-average rates across classes in top-level metrics and \
                  curves; TrackEval evaluates each class independently \
@@ -1695,100 +1710,130 @@ impl TrackingEval {
         }
     }
 
-    /// Evaluates `TrackMAP` across all evaluated TAO sequences (in sorted
-    /// sequence-name order) for each counted class.
-    fn compute_tao_track_map(&self) -> Result<(BTreeMap<u64, TrackMapResult>, TrackMapResult)> {
-        struct OwnedTaoSeqMeta {
-            sims: Vec<f64>,
-            gt_ids: Vec<u64>,
-            gt_areas: Vec<f64>,
-            gt_lengths: Vec<usize>,
-            dt_ids: Vec<u64>,
-            dt_areas: Vec<f64>,
-            dt_lengths: Vec<usize>,
-            dt_scores: Vec<f64>,
-            not_exhaustively_labeled: bool,
+    /// `TrackMAP` of each counted class over `seqs`, once per cap on the
+    /// prediction tracks a sequence keeps (`0` for no cap). The order of `seqs`
+    /// decides ties between equal scores, so each benchmark gives its own.
+    fn track_map_per_class<const N: usize>(
+        &self,
+        seqs: &[&TaoSeqData],
+        use_time_ranges: bool,
+        use_crowd: bool,
+        caps: [usize; N],
+    ) -> BTreeMap<u64, [TrackMapResult; N]> {
+        let mut per_class = BTreeMap::new();
+        for &cid in self.classes.keys() {
+            let classes: Vec<&TaoClassSeqData> = seqs
+                .iter()
+                .filter_map(|seq| seq.classes.get(&cid))
+                .collect();
+            let inputs: Vec<TrackMapSeqInput<'_>> = classes.iter().map(|c| c.input()).collect();
+            let crowd: Vec<&[bool]> = if use_crowd {
+                classes.iter().map(|c| c.gt_crowd.as_slice()).collect()
+            } else {
+                Vec::new()
+            };
+            let gt_iscrowd = use_crowd.then_some(crowd.as_slice());
+            let results =
+                track_map::evaluate_class_with_caps(&inputs, gt_iscrowd, use_time_ranges, caps);
+            per_class.insert(cid, results);
         }
-        let mut ordered_seqs: Vec<(String, &TaoSeqData)> = self
+        per_class
+    }
+
+    /// Adds the benchmark's `TrackMAP` metrics to `report`, if it has any.
+    fn attach_track_map(&self, report: EvalReport, names: &BTreeMap<u64, String>) -> EvalReport {
+        match self.config.benchmark {
+            Some(Benchmark::Tao) => self.attach_tao_metrics(report, names),
+            Some(Benchmark::YouTubeVis) => self.attach_ytvis_metrics(report, names),
+            Some(
+                Benchmark::Mot15
+                | Benchmark::Mot16
+                | Benchmark::Mot17
+                | Benchmark::Mot20
+                | Benchmark::Mots,
+            )
+            | None => report,
+        }
+    }
+
+    /// Inserts YouTube-VIS `TrackAP`, `TrackAP50`, `TrackAP75`, `TrackAPs`,
+    /// `TrackAPm`, `TrackAPl`, `TrackAR1`, and `TrackAR10` into `report`.
+    /// Headline `Report.metrics` pass through [`crate::metrics::computed`] so
+    /// `-1.0` sentinels serialize as `None` / `null`; uncomputed entries are
+    /// omitted from `per_class`.
+    fn attach_ytvis_metrics(
+        &self,
+        mut report: EvalReport,
+        names: &BTreeMap<u64, String>,
+    ) -> EvalReport {
+        let values = |[ap, ar1, ar10]: &[TrackMapResult; 3]| {
+            [
+                ("TrackAP", ap.track_ap()),
+                ("TrackAP50", ap.track_ap50()),
+                ("TrackAP75", ap.track_ap75()),
+                ("TrackAPs", ap.track_ap_small()),
+                ("TrackAPm", ap.track_ap_medium()),
+                ("TrackAPl", ap.track_ap_large()),
+                ("TrackAR1", ar1.track_ar()),
+                ("TrackAR10", ar10.track_ar()),
+            ]
+        };
+
+        // The map is keyed by sequence name, so this is name order.
+        let seqs: Vec<&TaoSeqData> = self.tao_sequences.values().collect();
+        let per_class = self.track_map_per_class(&seqs, false, true, [0, 1, 10]);
+        let combined =
+            std::array::from_fn(|i| TrackMapResult::combine(per_class.values().map(|r| &r[i])));
+        report = report
+            .with_metrics(values(&combined).map(|(key, v)| (key, crate::metrics::computed(v))));
+        for (cid, results) in &per_class {
+            for (key, v) in values(results) {
+                if crate::metrics::is_computed(v) {
+                    report = report.with_class_metric(names[cid].clone(), key, v);
+                }
+            }
+        }
+        append_track_map_summary(&mut report);
+        report
+    }
+
+    /// Inserts `TrackAP`, `TrackAP50`, `TrackAP75`, and (when present)
+    /// `TrackAPr`/`TrackAPc`/`TrackAPf` into a report; uncomputed entries are
+    /// omitted from `per_class`.
+    fn attach_tao_metrics(
+        &self,
+        mut report: EvalReport,
+        names: &BTreeMap<u64, String>,
+    ) -> EvalReport {
+        let values = |map: &TrackMapResult| {
+            [
+                ("TrackAP", map.track_ap()),
+                ("TrackAP50", map.track_ap50()),
+                ("TrackAP75", map.track_ap75()),
+            ]
+        };
+
+        // TrackEval orders TAO sequences by their file names.
+        let mut by_key: Vec<(String, &TaoSeqData)> = self
             .tao_sequences
             .iter()
             .map(|(name, data)| (tao_seq_key(name), data))
             .collect();
-        ordered_seqs.sort_by(|(a, _), (b, _)| a.cmp(b));
+        by_key.sort_by(|(a, _), (b, _)| a.cmp(b));
+        let seqs: Vec<&TaoSeqData> = by_key.into_iter().map(|(_, data)| data).collect();
+        let per_class = self.track_map_per_class(&seqs, true, false, [0]);
 
-        let mut per_class = BTreeMap::new();
-        for &cid in self.classes.keys() {
-            let mut owned: Vec<OwnedTaoSeqMeta> = Vec::with_capacity(ordered_seqs.len());
-            for (_, seq_data) in &ordered_seqs {
-                let Some(cls_data) = seq_data.classes.get(&cid) else {
-                    continue;
-                };
-                let sims = compute_tao_iou_matrix(
-                    self.config.geometry,
-                    &cls_data.dt_tracks,
-                    &cls_data.gt_tracks,
-                )?;
-                owned.push(OwnedTaoSeqMeta {
-                    sims,
-                    gt_ids: cls_data.gt_tracks.iter().map(|t| t.id).collect(),
-                    gt_areas: cls_data.gt_tracks.iter().map(|t| t.area).collect(),
-                    gt_lengths: cls_data.gt_tracks.iter().map(|t| t.length).collect(),
-                    dt_ids: cls_data.dt_tracks.iter().map(|t| t.id).collect(),
-                    dt_areas: cls_data.dt_tracks.iter().map(|t| t.area).collect(),
-                    dt_lengths: cls_data.dt_tracks.iter().map(|t| t.length).collect(),
-                    dt_scores: cls_data.dt_tracks.iter().map(|t| t.score).collect(),
-                    not_exhaustively_labeled: cls_data.not_exhaustively_labeled,
-                });
+        let combined = TrackMapResult::combine(per_class.values().map(|[map]| map));
+        report = report.with_metrics(values(&combined));
+        for (cid, [map]) in &per_class {
+            for (key, v) in values(map) {
+                if crate::metrics::is_computed(v) {
+                    report = report.with_class_metric(names[cid].clone(), key, v);
+                }
             }
-
-            let seq_inputs: Vec<TrackMapSeqInput<'_>> = owned
-                .iter()
-                .map(|m| TrackMapSeqInput {
-                    sims: &m.sims,
-                    gt_ids: &m.gt_ids,
-                    gt_areas: &m.gt_areas,
-                    gt_lengths: &m.gt_lengths,
-                    dt_ids: &m.dt_ids,
-                    dt_areas: &m.dt_areas,
-                    dt_lengths: &m.dt_lengths,
-                    dt_scores: &m.dt_scores,
-                    not_exhaustively_labeled: m.not_exhaustively_labeled,
-                })
-                .collect();
-            let res = if seq_inputs.is_empty() {
-                TrackMapResult::missing()
-            } else {
-                track_map::evaluate_class(&seq_inputs)
-            };
-            per_class.insert(cid, res);
-        }
-        let combined = TrackMapResult::combine(per_class.values());
-        Ok((per_class, combined))
-    }
-
-    /// Inserts `TrackAP`, `TrackAP50`, `TrackAP75`, and (when present)
-    /// `TrackAPr`/`TrackAPc`/`TrackAPf` into a report.
-    fn attach_tao_metrics(
-        &self,
-        mut report: EvalReport,
-        per_class_map: &BTreeMap<u64, TrackMapResult>,
-        combined_map: &TrackMapResult,
-        display_names: &BTreeMap<u64, String>,
-    ) -> EvalReport {
-        report = report.with_metrics([
-            ("TrackAP", combined_map.track_ap()),
-            ("TrackAP50", combined_map.track_ap50()),
-            ("TrackAP75", combined_map.track_ap75()),
-        ]);
-        for (&cid, res) in per_class_map {
-            let cname = &display_names[&cid];
-            report = report
-                .with_class_metric(cname.clone(), "TrackAP", res.track_ap())
-                .with_class_metric(cname.clone(), "TrackAP50", res.track_ap50())
-                .with_class_metric(cname.clone(), "TrackAP75", res.track_ap75());
         }
         for (bucket, key) in [("r", "TrackAPr"), ("c", "TrackAPc"), ("f", "TrackAPf")] {
-            let vals: Vec<f64> = per_class_map
+            let vals: Vec<f64> = per_class
                 .iter()
                 .filter(|(cid, _)| {
                     self.class_facts
@@ -1796,13 +1841,14 @@ impl TrackingEval {
                         .and_then(|f| f.frequency.as_deref())
                         == Some(bucket)
                 })
-                .map(|(_, res)| res.track_ap())
+                .map(|(_, [map])| map.track_ap())
                 .collect();
             if !vals.is_empty() {
                 let mean = pairwise_sum(&vals) / vals.len() as f64;
                 report = report.with_metrics([(key, mean)]);
             }
         }
+        append_track_map_summary(&mut report);
         report
     }
 
@@ -1821,6 +1867,7 @@ impl TrackingEval {
         }
 
         let is_tao = self.config.benchmark == Some(Benchmark::Tao);
+        let has_track_map = has_track_map(self.config.benchmark);
         if is_tao && self.classes.is_empty() {
             return Err(Error::InvalidState(
                 "TAO run has no ground-truth annotations to evaluate".into(),
@@ -1828,6 +1875,13 @@ impl TrackingEval {
         }
 
         let named = |stats: [f64; 44]| METRIC_NAMES.into_iter().zip(stats);
+        let group_key = |seq: &str| {
+            if is_tao {
+                tao_seq_key(seq)
+            } else {
+                seq.to_owned()
+            }
+        };
 
         if self.classes.len() <= 1 {
             let combined = TrackingResult::combine(self.sequences.values());
@@ -1841,7 +1895,7 @@ impl TrackingEval {
             if self.config.geometry != TrackingGeometry::Box
                 || matches!(
                     self.config.benchmark,
-                    Some(Benchmark::Mots | Benchmark::Tao)
+                    Some(Benchmark::Mots | Benchmark::Tao | Benchmark::YouTubeVis)
                 )
             {
                 params["geometry"] = serde_json::json!(self.config.geometry.as_str());
@@ -1865,11 +1919,7 @@ impl TrackingEval {
                 report = report.with_curve(name, values);
             }
             for (seq, r) in &self.sequences {
-                let group_key = if is_tao {
-                    seq.replace('/', "-")
-                } else {
-                    seq.clone()
-                };
+                let group_key = group_key(seq);
                 for (metric, v) in named(r.stats()) {
                     report = report.with_group_metric(group_key.clone(), metric, v);
                 }
@@ -1877,13 +1927,7 @@ impl TrackingEval {
                     report = report.with_group_metric(group_key, "Frames", frames as f64);
                 }
             }
-            if is_tao {
-                let (per_class_map, combined_map) = self.compute_tao_track_map()?;
-                let display_names = self.class_display_names();
-                report =
-                    self.attach_tao_metrics(report, &per_class_map, &combined_map, &display_names);
-            }
-            return Ok(report);
+            return Ok(self.attach_track_map(report, &self.class_display_names()));
         }
 
         // Multi-class aggregation: macro-average rates across classes, sum
@@ -1911,7 +1955,7 @@ impl TrackingEval {
                     .values()
                     .filter_map(|results| results.get(seq))
                     .map(|r| r.clear.counts.frames);
-                let f = if is_tao {
+                let f = if has_track_map {
                     iter.sum()
                 } else {
                     iter.max().unwrap_or(0)
@@ -1922,8 +1966,9 @@ impl TrackingEval {
         let total_clr_frames: u64 = seq_clr_frames.values().sum();
         let class_refs: Vec<&TrackingResult> = per_class_combined.iter().map(|(_, r)| r).collect();
         let combined_curves = combine_curves_across_classes(&class_refs);
-        let mut top_stats = aggregate_multi_class_stats(&class_stats, total_clr_frames, is_tao);
-        if is_tao {
+        let mut top_stats =
+            aggregate_multi_class_stats(&class_stats, total_clr_frames, has_track_map);
+        if has_track_map {
             override_hota_curve_means(&mut top_stats, &combined_curves);
         }
 
@@ -1962,26 +2007,51 @@ impl TrackingEval {
             let seq_stats = aggregate_multi_class_stats(
                 &per_class_seq,
                 seq_clr_frames.get(seq.as_str()).copied().unwrap_or(0),
-                is_tao,
+                has_track_map,
             );
-            let group_key = if is_tao {
-                seq.replace('/', "-")
-            } else {
-                seq.clone()
-            };
+            let group_key = group_key(seq);
             for (metric, v) in named(seq_stats) {
                 report = report.with_group_metric(group_key.clone(), metric, v);
             }
             report = report.with_group_metric(group_key, "Frames", nf as f64);
         }
 
-        if is_tao {
-            let (per_class_map, combined_map) = self.compute_tao_track_map()?;
-            report = self.attach_tao_metrics(report, &per_class_map, &combined_map, &names);
-        }
-
-        Ok(report)
+        Ok(self.attach_track_map(report, &names))
     }
+}
+
+const TRACK_MAP_SUMMARY_KEYS: [&str; 11] = [
+    "TrackAP",
+    "TrackAP50",
+    "TrackAP75",
+    "TrackAPr",
+    "TrackAPc",
+    "TrackAPf",
+    "TrackAPs",
+    "TrackAPm",
+    "TrackAPl",
+    "TrackAR1",
+    "TrackAR10",
+];
+
+fn append_track_map_summary(report: &mut EvalReport) {
+    let rows: Vec<String> = TRACK_MAP_SUMMARY_KEYS
+        .iter()
+        .filter_map(|&k| {
+            let opt = report.metrics.get(k)?;
+            let val = match opt {
+                Some(v) if crate::metrics::is_computed(*v) => format!("{:>8.3}", 100.0 * v),
+                _ => format!("{:>8}", "n/a"),
+            };
+            Some(format!("  {k:<11}{val}"))
+        })
+        .collect();
+    if rows.is_empty() {
+        return;
+    }
+    report.summary.push(String::new());
+    report.summary.push("TrackMAP".to_owned());
+    report.summary.extend(rows);
 }
 
 /// Formats TrackEval's 4 summary tables for one sequence map and its `COMBINED` row.
@@ -2133,6 +2203,25 @@ fn combine_curves_across_classes(results: &[&TrackingResult]) -> BTreeMap<String
     out
 }
 
+/// The predictions' `sequence_id` column, when there is one. Every row must
+/// have a value.
+fn pred_sequence_ids(pred: &Predictions) -> Result<Option<&[u64]>> {
+    let Some(entry) = pred.column(cols::SEQUENCE_ID) else {
+        return Ok(None);
+    };
+    let ColumnData::U64(ids) = &entry.data else {
+        return Err(Error::InvalidInput(
+            "predictions sequence_ids column must hold unsigned integers".into(),
+        ));
+    };
+    if let Some(i) = (0..pred.len()).find(|&i| entry.is_missing(i)) {
+        return Err(Error::InvalidInput(format!(
+            "prediction row {i} is missing sequence_id"
+        )));
+    }
+    Ok(Some(ids))
+}
+
 /// Resolves 0-based frame indices for `update_sequence(gt, pred)`.
 fn resolve_sequence_pred_frames(gt: &Sequence, pred: &Predictions) -> Result<Vec<usize>> {
     if pred.is_empty() {
@@ -2143,6 +2232,15 @@ fn resolve_sequence_pred_frames(gt: &Sequence, pred: &Predictions) -> Result<Vec
     {
         return Err(Error::InvalidInput(format!(
             "prediction row {i}: sequence_name {bad:?} does not match sequence {:?}",
+            gt.name()
+        )));
+    }
+    if let Some(sids) = pred_sequence_ids(pred)?
+        && let Some((i, sid)) = sids.iter().enumerate().find(|&(_, &sid)| sid != gt.id())
+    {
+        return Err(Error::InvalidInput(format!(
+            "prediction row {i}: sequence_id {sid} does not match sequence id {} ({:?})",
+            gt.id(),
             gt.name()
         )));
     }
@@ -2267,6 +2365,7 @@ fn route_dataset_predictions(
     }
 
     let seq_names = pred.sequence_names();
+    let seq_ids = pred_sequence_ids(pred)?;
     let frame_ids = match pred.column(cols::FRAME_ID) {
         Some(entry) => {
             let ColumnData::U64(v) = &entry.data else {
@@ -2292,6 +2391,16 @@ fn route_dataset_predictions(
                 continue;
             };
             let seq = &sequences[seq_idx];
+            if let Some(sids) = seq_ids
+                && sids[i] != seq.id()
+            {
+                return Err(Error::InvalidInput(format!(
+                    "prediction row {i}: sequence_id {} disagrees with sequence_name {:?} (id {})",
+                    sids[i],
+                    sname,
+                    seq.id()
+                )));
+            }
             let f = fids[i];
             if f < 1 || f > seq.num_frames() as u64 {
                 return Err(Error::InvalidInput(format!(
@@ -2355,6 +2464,17 @@ fn route_dataset_predictions(
                     seq.name()
                 )));
             }
+            if let Some(sids) = seq_ids
+                && sids[i] != seq.id()
+            {
+                return Err(Error::InvalidInput(format!(
+                    "prediction row {i}: sequence_id {} disagrees with image_id {} (sequence {:?}, id {})",
+                    sids[i],
+                    iids[i],
+                    seq.name(),
+                    seq.id()
+                )));
+            }
             per_seq_indices[seq_idx].push(i);
             per_seq_frames[seq_idx].push(mapped_frame as usize - 1);
         }
@@ -2364,9 +2484,53 @@ fn route_dataset_predictions(
         });
     }
 
+    if let (Some(sids), Some(fids)) = (seq_ids, frame_ids) {
+        let seq_by_id: FxHashMap<u64, usize> = sequences
+            .iter()
+            .enumerate()
+            .map(|(idx, s)| (s.id(), idx))
+            .collect();
+        for i in 0..pred.len() {
+            let Some(&seq_idx) = seq_by_id.get(&sids[i]) else {
+                continue;
+            };
+            let seq = &sequences[seq_idx];
+            let f = fids[i];
+            if f < 1 || f > seq.num_frames() as u64 {
+                return Err(Error::InvalidInput(format!(
+                    "sequence {}: prediction row {i}: frame_id {f} is out of range 1..={}",
+                    seq.name(),
+                    seq.num_frames()
+                )));
+            }
+            per_seq_indices[seq_idx].push(i);
+            per_seq_frames[seq_idx].push(f as usize - 1);
+        }
+        return Ok(RoutedPredictions {
+            per_seq_indices,
+            per_seq_frames,
+        });
+    }
+
     Err(Error::InvalidInput(
-        "predictions must carry sequence_names and frame_ids, or image_ids matching gt".into(),
+        "predictions must carry sequence_names and frame_ids, image_ids, or sequence_ids and frame_ids matching gt".into(),
     ))
+}
+
+/// Whether the benchmark is a multi-class video one, which TrackEval scores
+/// with `TrackMAP` too and averages over classes itself.
+fn has_track_map(benchmark: Option<Benchmark>) -> bool {
+    match benchmark {
+        Some(Benchmark::Tao | Benchmark::YouTubeVis) => true,
+        Some(
+            Benchmark::Mot15
+            | Benchmark::Mot16
+            | Benchmark::Mot17
+            | Benchmark::Mot20
+            | Benchmark::Mots,
+        )
+        | None => false,
+    }
 }
 
 /// The one class a benchmark evaluates.
@@ -2374,7 +2538,7 @@ fn fixed_class(benchmark: Option<Benchmark>) -> Option<u64> {
     match benchmark {
         Some(Benchmark::Mots) => Some(MOTS_PEDESTRIAN as u64),
         Some(Benchmark::Mot15 | Benchmark::Mot16 | Benchmark::Mot17 | Benchmark::Mot20) => Some(1),
-        Some(Benchmark::Tao) | None => None,
+        Some(Benchmark::Tao | Benchmark::YouTubeVis) | None => None,
     }
 }
 
@@ -2470,6 +2634,28 @@ fn counted_classes(
             .map(|(&id, _)| id)
             .collect();
     }
+    if benchmark == Some(Benchmark::YouTubeVis) {
+        let ids: BTreeSet<u64> = facts
+            .iter()
+            .filter(|(_, c)| {
+                c.has(Fact::AskedFor) || c.has(Fact::GroundTruth) || c.has(Fact::IgnoreRow)
+            })
+            .map(|(&id, _)| id)
+            .collect();
+        if !ids.is_empty() {
+            return ids;
+        }
+        let pred_ids: BTreeSet<u64> = facts
+            .iter()
+            .filter(|(_, c)| c.has(Fact::Predicted))
+            .map(|(&id, _)| id)
+            .collect();
+        return if pred_ids.is_empty() {
+            BTreeSet::from([default])
+        } else {
+            pred_ids
+        };
+    }
     let rules: [fn(&ClassFacts) -> bool; 3] = [
         |c| {
             c.has(Fact::Unlabeled)
@@ -2510,6 +2696,61 @@ fn label_to_i64(seq_name: &str, side: &str, row: usize, label: u64) -> Result<i6
             "sequence {seq_name}: {side} row {row}: class id {label} exceeds i64::MAX"
         ))
     })
+}
+
+/// Ground-truth row `i`'s track id, which a row being scored must have.
+fn gt_track_id(seq_name: &str, anns: &Annotations, i: usize) -> Result<u64> {
+    anns.track_id_at(i).ok_or_else(|| {
+        if anns.column(cols::TRACK_ID).is_none() {
+            Error::InvalidInput(format!(
+                "sequence {seq_name}: annotations must carry a track_ids column"
+            ))
+        } else {
+            Error::InvalidInput(format!(
+                "sequence {seq_name}: ground-truth row {i} is missing track_id"
+            ))
+        }
+    })
+}
+
+/// The rows of `table` of class `cid`, and their masks.
+fn class_slice(
+    seq_name: &str,
+    table: &TrackTable,
+    rles: Option<&[Rle]>,
+    cid: u64,
+) -> Result<(TrackTable, Option<Vec<Rle>>)> {
+    let cid = i64::try_from(cid).map_err(|_| {
+        Error::InvalidInput(format!(
+            "sequence {seq_name}: class id {cid} exceeds i64::MAX"
+        ))
+    })?;
+    let keep: Vec<bool> = (0..table.len()).map(|i| table.class(i) == cid).collect();
+    let rles = rles.map(|r| preprocess::filter_rles(table, r, &keep));
+    Ok((table.filter(&keep), rles))
+}
+
+/// A class's result as a [`ClassOutcome`]: bad input is the class's own error,
+/// raised only if the run counts the class, and any other error stops the run.
+fn class_outcome(result: Result<TrackingResult>) -> Result<ClassOutcome> {
+    match result {
+        Ok(r) => Ok(Ok(r)),
+        Err(Error::InvalidInput(message)) => Ok(Err(message)),
+        Err(e) => Err(e),
+    }
+}
+
+/// Checks that the masks of a frame, given as `(frame, mask)`, share one size.
+fn check_frame_mask_dims<'a>(
+    seq_name: &str,
+    num_frames: usize,
+    masks: impl Iterator<Item = (usize, &'a Rle)>,
+) -> Result<()> {
+    let mut expected = vec![None; num_frames];
+    for (f, rle) in masks {
+        preprocess::check_mask_dims(seq_name, f, &mut expected[f], rle)?;
+    }
+    Ok(())
 }
 
 fn permute_rles(rles: Vec<Rle>, order: &[usize]) -> Vec<Rle> {
@@ -2704,6 +2945,17 @@ fn validate_box(seq: &str, side: &str, row: usize, xywh: [f64; 4]) -> Result<()>
     Ok(())
 }
 
+/// Checks that `width * height`, the area TrackMAP reads, is finite.
+fn validate_box_area(seq: &str, side: &str, row: usize, xywh: [f64; 4]) -> Result<()> {
+    if (xywh[2] * xywh[3]).is_finite() {
+        Ok(())
+    } else {
+        Err(Error::InvalidInput(format!(
+            "sequence {seq}: {side} row {row}: box area for {xywh:?} is not finite"
+        )))
+    }
+}
+
 fn extract_pred_track_ids(
     seq_name: &str,
     pred: &Predictions,
@@ -2825,6 +3077,9 @@ fn evaluate_typed_sequence(
 
     if config.benchmark == Some(Benchmark::Tao) {
         return evaluate_typed_tao(config, gt, pred, pred_indices, pred_frames, listed);
+    }
+    if config.benchmark == Some(Benchmark::YouTubeVis) {
+        return evaluate_typed_ytvis(config, gt, pred, pred_indices, pred_frames, listed);
     }
 
     let mut predicted = pred_indices.iter().map(|&i| pred.labels()[i]);
@@ -2997,28 +3252,9 @@ fn evaluate_typed_sequence(
     }
 
     let evaluate_class = |cid: u64| -> Result<TrackingResult> {
-        let cid_i64 = i64::try_from(cid).map_err(|_| {
-            Error::InvalidInput(format!(
-                "sequence {seq_name}: class id {cid} exceeds i64::MAX"
-            ))
-        })?;
-        let keep_gt: Vec<bool> = (0..gt_fg.len())
-            .map(|i| gt_fg.class(i) == cid_i64)
-            .collect();
-        let keep_pred: Vec<bool> = (0..pred_raw.len())
-            .map(|i| pred_raw.class(i) == cid_i64)
-            .collect();
-
-        let gt_cls_rles = gt_fg_rles
-            .as_deref()
-            .map(|r| preprocess::filter_rles(&gt_fg, r, &keep_gt));
-        let pred_cls_rles = pred_all_rles
-            .as_deref()
-            .map(|r| preprocess::filter_rles(&pred_raw, r, &keep_pred));
-
-        let gt_cls = gt_fg.filter(&keep_gt);
-        let mut pred_cls = pred_raw.filter(&keep_pred);
-        let mut pred_cls_rles = pred_cls_rles;
+        let (gt_cls, gt_cls_rles) = class_slice(seq_name, &gt_fg, gt_fg_rles.as_deref(), cid)?;
+        let (mut pred_cls, mut pred_cls_rles) =
+            class_slice(seq_name, &pred_raw, pred_all_rles.as_deref(), cid)?;
         preprocess::check_unique_ids(seq_name, &gt_cls, &pred_cls)?;
 
         if !crowd_rows.is_empty() {
@@ -3069,12 +3305,7 @@ fn evaluate_typed_sequence(
     let mut per_class = BTreeMap::new();
     for (&cid, class) in &facts {
         if class.has(Fact::GroundTruth) || class.has(Fact::Predicted) {
-            let outcome = match evaluate_class(cid) {
-                Ok(result) => Ok(result),
-                Err(Error::InvalidInput(message)) => Err(message),
-                Err(e) => return Err(e),
-            };
-            per_class.insert(cid, outcome);
+            per_class.insert(cid, class_outcome(evaluate_class(cid))?);
         }
     }
 
@@ -3146,30 +3377,101 @@ fn compute_tao_iou_matrix(
 
 struct RawTrackObs {
     image_id: u64,
+    /// The geometry's own area.
     area: f64,
+    /// The area the annotation gave.
+    given_area: Option<f64>,
+    crowd: bool,
     score: f64,
     bbox: Option<[f64; 4]>,
     rle: Option<Rle>,
+}
+
+fn mean_positive(values: impl Iterator<Item = f64>) -> f64 {
+    let pos: Vec<f64> = values.filter(|&a| a > 0.0).collect();
+    if pos.is_empty() {
+        0.0
+    } else {
+        pairwise_sum(&pos) / pos.len() as f64
+    }
+}
+
+fn extract_pred_scores<'a>(
+    seq_name: &str,
+    pred: &'a Predictions,
+    pred_indices: &[usize],
+    benchmark_name: &str,
+) -> Result<Option<&'a [f64]>> {
+    if pred_indices.is_empty() {
+        return Ok(None);
+    }
+    let entry = pred.column(cols::SCORE).ok_or_else(|| {
+        Error::InvalidInput(format!(
+            "sequence {seq_name}: predictions must carry a scores column for {benchmark_name} evaluation"
+        ))
+    })?;
+    let ColumnData::F64(s) = &entry.data else {
+        return Err(Error::InvalidInput(format!(
+            "sequence {seq_name}: predictions scores column must hold floats"
+        )));
+    };
+    for &idx in pred_indices {
+        if entry.is_missing(idx) {
+            return Err(Error::InvalidInput(format!(
+                "sequence {seq_name}: prediction row {idx} is missing score"
+            )));
+        }
+        if !s[idx].is_finite() {
+            return Err(Error::InvalidInput(format!(
+                "sequence {seq_name}: prediction row {idx}: score {} is not finite",
+                s[idx]
+            )));
+        }
+    }
+    Ok(Some(s.as_slice()))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TrackAggMode {
+    Tao,
+    YouTubeVis,
 }
 
 fn build_tao_tracks(
     geometry: TrackingGeometry,
     obs_by_track: Vec<(u64, Vec<RawTrackObs>)>,
     sort_by_score: bool,
+    mode: TrackAggMode,
 ) -> Vec<TaoTrack> {
     let mut tracks: Vec<TaoTrack> = obs_by_track
         .into_iter()
         .map(|(tid, mut obs)| {
             obs.sort_by_key(|o| o.image_id);
             let length = obs.len();
-            let areas: Vec<f64> = obs.iter().map(|o| o.area).collect();
-            let area = pairwise_sum(&areas) / length as f64;
+            let area = match mode {
+                TrackAggMode::Tao => {
+                    let areas: Vec<f64> = obs.iter().map(|o| o.area).collect();
+                    pairwise_sum(&areas) / length as f64
+                }
+                TrackAggMode::YouTubeVis if obs.iter().any(|o| o.given_area.is_some()) => {
+                    mean_positive(obs.iter().filter_map(|o| o.given_area))
+                }
+                TrackAggMode::YouTubeVis => mean_positive(obs.iter().map(|o| o.area)),
+            };
             let score = if sort_by_score {
-                let scores: Vec<f64> = obs.iter().map(|o| o.score).collect();
-                pairwise_sum(&scores) / length as f64
+                if mode == TrackAggMode::YouTubeVis
+                    && let Some(first) = obs.first().map(|o| o.score)
+                    && obs.iter().all(|o| o.score == first)
+                {
+                    first
+                } else {
+                    let scores: Vec<f64> = obs.iter().map(|o| o.score).collect();
+                    pairwise_sum(&scores) / length as f64
+                }
             } else {
                 1.0
             };
+            let crowd = obs.iter().any(|o| o.crowd);
             let geom = match geometry {
                 TrackingGeometry::Box => TaoTrackGeom::Box(
                     obs.into_iter()
@@ -3187,6 +3489,7 @@ fn build_tao_tracks(
                 area,
                 length,
                 score,
+                crowd,
                 geom,
             }
         })
@@ -3208,6 +3511,8 @@ struct TaoTrackSource<'a> {
     frames: &'a [usize],
     track_ids: &'a [u64],
     scores: Option<&'a [f64]>,
+    given_areas: Option<&'a [Option<f64>]>,
+    crowd: Option<&'a [bool]>,
     boxes: Option<&'a [[f64; 4]]>,
     rles: Option<&'a [Rle]>,
     class_ids: &'a [u64],
@@ -3217,6 +3522,7 @@ fn collect_tao_class_tracks(
     src: &TaoTrackSource<'_>,
     target_cid: u64,
     sort_by_score: bool,
+    mode: TrackAggMode,
 ) -> Vec<TaoTrack> {
     let mut order: Vec<u64> = Vec::new();
     let mut grouped: FxHashMap<u64, Vec<RawTrackObs>> = FxHashMap::default();
@@ -3244,6 +3550,8 @@ fn collect_tao_class_tracks(
         entry.push(RawTrackObs {
             image_id,
             area,
+            given_area: src.given_areas.and_then(|a| a[i]),
+            crowd: src.crowd.is_some_and(|c| c[i]),
             score,
             bbox,
             rle,
@@ -3253,7 +3561,7 @@ fn collect_tao_class_tracks(
         .into_iter()
         .map(|tid| (tid, grouped.remove(&tid).expect("track present")))
         .collect();
-    build_tao_tracks(src.geometry, obs_by_track, sort_by_score)
+    build_tao_tracks(src.geometry, obs_by_track, sort_by_score, mode)
 }
 
 /// Evaluates one `Benchmark::Tao` (or BURST mask) sequence.
@@ -3271,34 +3579,7 @@ fn evaluate_typed_tao(
     let frame_image_ids: Vec<u64> = gt.frames().iter().map(crate::data::Image::id).collect();
 
     // Validate prediction scores upfront (required by TAO), honoring sparse missing flags.
-    let pred_scores_all = if pred_indices.is_empty() {
-        None
-    } else {
-        let entry = pred.column(cols::SCORE).ok_or_else(|| {
-            Error::InvalidInput(format!(
-                "sequence {seq_name}: predictions must carry a scores column for TAO evaluation"
-            ))
-        })?;
-        let ColumnData::F64(s) = &entry.data else {
-            return Err(Error::InvalidInput(format!(
-                "sequence {seq_name}: predictions scores column must hold floats"
-            )));
-        };
-        for &idx in pred_indices {
-            if entry.is_missing(idx) {
-                return Err(Error::InvalidInput(format!(
-                    "sequence {seq_name}: prediction row {idx} is missing score"
-                )));
-            }
-            if !s[idx].is_finite() {
-                return Err(Error::InvalidInput(format!(
-                    "sequence {seq_name}: prediction row {idx}: score {} is not finite",
-                    s[idx]
-                )));
-            }
-        }
-        Some(s.as_slice())
-    };
+    let pred_scores_all = extract_pred_scores(seq_name, pred, pred_indices, "TAO")?;
 
     // Apply TAO's default per-image MAX_DETECTIONS = 300 cap BEFORE building
     // tracks and mean track scores.
@@ -3325,24 +3606,11 @@ fn evaluate_typed_tao(
         config.geometry,
     )?;
     if config.geometry == TrackingGeometry::Box {
-        if let Some(gt_boxes) = gt_geom.boxes.as_deref() {
-            for (i, &b) in gt_boxes.iter().enumerate() {
-                if !(b[2] * b[3]).is_finite() {
-                    return Err(Error::InvalidInput(format!(
-                        "sequence {seq_name}: ground truth row {i}: box area for {b:?} is not finite"
-                    )));
-                }
-            }
+        for (i, &b) in gt_geom.boxes.iter().flatten().enumerate() {
+            validate_box_area(seq_name, "ground truth", i, b)?;
         }
-        if let Some(pred_boxes) = pred_geom.boxes.as_deref() {
-            for (k, &b) in pred_boxes.iter().enumerate() {
-                if !(b[2] * b[3]).is_finite() {
-                    return Err(Error::InvalidInput(format!(
-                        "sequence {seq_name}: prediction row {}: box area for {b:?} is not finite",
-                        limited_indices[k]
-                    )));
-                }
-            }
+        for (&idx, &b) in limited_indices.iter().zip(pred_geom.boxes.iter().flatten()) {
+            validate_box_area(seq_name, "prediction", idx, b)?;
         }
     }
     let pred_track_ids = extract_pred_track_ids(seq_name, pred, &limited_indices)?;
@@ -3354,17 +3622,7 @@ fn evaluate_typed_tao(
     let mut gt_classes_i64 = Vec::with_capacity(anns.len());
     let mut gt_annotated_frames = vec![false; num_frames];
     for i in 0..anns.len() {
-        let tid = anns.track_id_at(i).ok_or_else(|| {
-            if anns.column(cols::TRACK_ID).is_none() {
-                Error::InvalidInput(format!(
-                    "sequence {seq_name}: annotations must carry a track_ids column"
-                ))
-            } else {
-                Error::InvalidInput(format!(
-                    "sequence {seq_name}: ground-truth row {i} is missing track_id"
-                ))
-            }
-        })?;
+        let tid = gt_track_id(seq_name, anns, i)?;
         let f = gt_fids[i] as usize - 1;
         gt_annotated_frames[f] = true;
         gt_frames_0.push(f);
@@ -3373,36 +3631,15 @@ fn evaluate_typed_tao(
     }
 
     if config.geometry == TrackingGeometry::Mask {
-        let mut expected_dims: Vec<Option<(u32, u32)>> = vec![None; num_frames];
-        let mut check_dim = |f: usize, r: &Rle| -> Result<()> {
-            let dims = (r.h, r.w);
-            match expected_dims[f] {
-                None => expected_dims[f] = Some(dims),
-                Some(exp) if exp != dims => {
-                    return Err(Error::InvalidInput(format!(
-                        "sequence {seq_name}, frame {}: masks in the same frame must share dimensions \
-                         ({}x{} vs {}x{})",
-                        f + 1,
-                        exp.0,
-                        exp.1,
-                        dims.0,
-                        dims.1
-                    )));
-                }
-                _ => {}
-            }
-            Ok(())
-        };
-        if let Some(gt_rles) = gt_geom.rles.as_deref() {
-            for (&f, r) in gt_frames_0.iter().zip(gt_rles) {
-                check_dim(f, r)?;
-            }
-        }
-        if let Some(pred_rles) = pred_geom.rles.as_deref() {
-            for (&f, r) in limited_frames.iter().zip(pred_rles) {
-                check_dim(f, r)?;
-            }
-        }
+        let gt_masks = gt_frames_0
+            .iter()
+            .copied()
+            .zip(gt_geom.rles.iter().flatten());
+        let pred_masks = limited_frames
+            .iter()
+            .copied()
+            .zip(pred_geom.rles.iter().flatten());
+        check_frame_mask_dims(seq_name, num_frames, gt_masks.chain(pred_masks))?;
     }
 
     let pred_scores_slice: Vec<f64> = limited_indices
@@ -3482,6 +3719,8 @@ fn evaluate_typed_tao(
         frames: &gt_frames_0,
         track_ids: &gt_track_ids,
         scores: None,
+        given_areas: None,
+        crowd: None,
         boxes: gt_geom.boxes.as_deref(),
         rles: gt_geom.rles.as_deref(),
         class_ids: gt_labels,
@@ -3492,6 +3731,8 @@ fn evaluate_typed_tao(
         frames: &limited_frames,
         track_ids: &pred_track_ids,
         scores: Some(&pred_scores_slice),
+        given_areas: None,
+        crowd: None,
         boxes: pred_geom.boxes.as_deref(),
         rles: pred_geom.rles.as_deref(),
         class_ids: &pred_labels_slice,
@@ -3507,27 +3748,12 @@ fn evaluate_typed_tao(
             continue;
         }
 
-        let cid_i64 = i64::try_from(cid).map_err(|_| {
-            Error::InvalidInput(format!(
-                "sequence {seq_name}: class id {cid} exceeds i64::MAX"
-            ))
-        })?;
-        let keep_gt: Vec<bool> = (0..gt_table.len())
-            .map(|i| gt_table.class(i) == cid_i64)
-            .collect();
-        let keep_pred: Vec<bool> = (0..pred_table.len())
-            .map(|i| pred_table.class(i) == cid_i64)
-            .collect();
-        let gt_cls_rles = gt_table_rles
-            .as_deref()
-            .map(|r| preprocess::filter_rles(&gt_table, r, &keep_gt));
-        let pred_cls_rles = pred_table_rles
-            .as_deref()
-            .map(|r| preprocess::filter_rles(&pred_table, r, &keep_pred));
-        let gt_cls = gt_table.filter(&keep_gt);
-        let pred_cls = pred_table.filter(&keep_pred);
+        let (gt_cls, gt_cls_rles) =
+            class_slice(seq_name, &gt_table, gt_table_rles.as_deref(), cid)?;
+        let (pred_cls, pred_cls_rles) =
+            class_slice(seq_name, &pred_table, pred_table_rles.as_deref(), cid)?;
 
-        let eval_outcome = (|| -> Result<TrackingResult> {
+        let result = (|| -> Result<TrackingResult> {
             preprocess::check_unique_ids(seq_name, &gt_cls, &pred_cls)?;
             // Also catch duplicate (track_id, image_id) on GT-empty frames that
             // were dropped from `pred_table` but are retained for TrackMAP.
@@ -3564,22 +3790,13 @@ fn evaluate_typed_tao(
                 config.identity_threshold,
             ))
         })();
-        let outcome = match eval_outcome {
-            Ok(r) => Ok(r),
-            Err(Error::InvalidInput(msg)) => Err(msg),
-            Err(e) => return Err(e),
-        };
-        per_class.insert(cid, outcome);
+        per_class.insert(cid, class_outcome(result)?);
 
-        let gt_tracks = collect_tao_class_tracks(&gt_src, cid, false);
-        let dt_tracks = collect_tao_class_tracks(&dt_src, cid, true);
+        let gt_tracks = collect_tao_class_tracks(&gt_src, cid, false, TrackAggMode::Tao);
+        let dt_tracks = collect_tao_class_tracks(&dt_src, cid, true, TrackAggMode::Tao);
         tao_classes.insert(
             cid,
-            TaoClassSeqData {
-                gt_tracks,
-                dt_tracks,
-                not_exhaustively_labeled: is_nel,
-            },
+            TaoClassSeqData::from_tracks(config.geometry, &gt_tracks, &dt_tracks, is_nel, false)?,
         );
     }
 
@@ -3592,6 +3809,329 @@ fn evaluate_typed_tao(
             derived_boxes_from_masks: false,
             tao_data: Some(TaoSeqData {
                 classes: tao_classes,
+            }),
+        },
+        facts,
+    ))
+}
+
+/// One side of a YouTube-VIS sequence as loaded: a row has a box, a mask, or
+/// both, and a run reads only its own geometry.
+struct YtvisRows<'a> {
+    side: Side,
+    /// Each row's index in the columns below; `frames` and `track_ids` are in
+    /// step with this list, not with the columns.
+    rows: &'a [usize],
+    frames: &'a [usize],
+    track_ids: &'a [u64],
+    labels: &'a [u64],
+    boxes: Option<Column<'a, [f64; 4]>>,
+    masks: Option<&'a Masks>,
+    mask_missing: Option<&'a [bool]>,
+    mask_unreadable: Option<&'a [bool]>,
+}
+
+impl YtvisRows<'_> {
+    fn has_box(&self, row: usize) -> bool {
+        self.boxes.is_some_and(|b| !b.is_missing(row))
+    }
+
+    fn has_mask(&self, row: usize) -> bool {
+        self.masks.is_some()
+            && !self.mask_missing.is_some_and(|m| m[row])
+            && !self.mask_unreadable.is_some_and(|u| u[row])
+    }
+
+    /// The rows that carry `geometry`. A row with only the other geometry is
+    /// skipped, never converted; a row with neither is an error, and so is a
+    /// track left with no row at all.
+    fn active(&self, seq_name: &str, geometry: TrackingGeometry) -> Result<YtvisSide> {
+        let invalid = |msg: String| Error::InvalidInput(format!("sequence {seq_name}: {msg}"));
+        let (side, subject, all_rows) = match self.side {
+            Side::GroundTruth => ("ground truth", "ground-truth", "ground-truth annotations"),
+            Side::Prediction => ("prediction", "prediction", "predictions"),
+        };
+        let mut active: Vec<usize> = Vec::with_capacity(self.rows.len());
+        let boxes = match geometry {
+            TrackingGeometry::Mask => {
+                if self.masks.is_none() && !self.rows.is_empty() {
+                    return Err(invalid(format!("{all_rows} have no masks")));
+                }
+                if let Some(unreadable) = self.mask_unreadable
+                    && let Some(bad) = self.rows.iter().find(|&&row| unreadable[row])
+                {
+                    return Err(invalid(match self.side {
+                        Side::GroundTruth => format!("{subject} row {bad} has unreadable mask"),
+                        Side::Prediction => format!("{all_rows} have unreadable masks"),
+                    }));
+                }
+                for (pos, &row) in self.rows.iter().enumerate() {
+                    if self.has_mask(row) {
+                        active.push(pos);
+                    } else if !self.has_box(row) {
+                        return Err(invalid(format!("{subject} row {row} is missing mask")));
+                    }
+                }
+                None
+            }
+            TrackingGeometry::Box => {
+                if self.boxes.is_none() && !self.rows.is_empty() {
+                    return Err(invalid(format!("{all_rows} have no boxes")));
+                }
+                let mut boxes = Vec::with_capacity(self.rows.len());
+                for (pos, &row) in self.rows.iter().enumerate() {
+                    if let Some(&b) = self.boxes.as_ref().and_then(|col| col.get(row)) {
+                        validate_box(seq_name, side, row, b)?;
+                        validate_box_area(seq_name, side, row, b)?;
+                        active.push(pos);
+                        boxes.push(b);
+                    } else if !self.has_mask(row) {
+                        return Err(invalid(format!("{subject} row {row} is missing bbox")));
+                    }
+                }
+                Some(boxes)
+            }
+        };
+
+        let rows: Vec<usize> = active.iter().map(|&pos| self.rows[pos]).collect();
+        let rles = match (geometry, self.masks) {
+            (TrackingGeometry::Mask, Some(masks)) => Some(masks.to_rles_at(&rows)?),
+            (TrackingGeometry::Mask, None) => Some(Vec::new()),
+            (TrackingGeometry::Box, _) => None,
+        };
+
+        let track = |pos: usize| (self.labels[self.rows[pos]], self.track_ids[pos]);
+        let active_tracks: FxHashSet<(u64, u64)> = active.iter().map(|&pos| track(pos)).collect();
+        if let Some((label, id)) = (0..self.rows.len())
+            .map(track)
+            .find(|key| !active_tracks.contains(key))
+        {
+            return Err(invalid(format!(
+                "{subject} track {id} (category {label}) has zero active {} rows",
+                geometry.as_str()
+            )));
+        }
+
+        Ok(YtvisSide {
+            frames: active.iter().map(|&pos| self.frames[pos]).collect(),
+            track_ids: active.iter().map(|&pos| self.track_ids[pos]).collect(),
+            labels: rows.iter().map(|&row| self.labels[row]).collect(),
+            classes: rows
+                .iter()
+                .map(|&row| label_to_i64(seq_name, side, row, self.labels[row]))
+                .collect::<Result<_>>()?,
+            rows,
+            boxes,
+            rles,
+        })
+    }
+}
+
+/// The rows of one side that a YouTube-VIS run reads, every list in step.
+struct YtvisSide {
+    rows: Vec<usize>,
+    frames: Vec<usize>,
+    track_ids: Vec<u64>,
+    labels: Vec<u64>,
+    classes: Vec<i64>,
+    boxes: Option<Vec<[f64; 4]>>,
+    rles: Option<Vec<Rle>>,
+}
+
+impl YtvisSide {
+    fn frame_rles(&self) -> impl Iterator<Item = (usize, &Rle)> {
+        self.frames.iter().copied().zip(self.rles.iter().flatten())
+    }
+
+    /// The table HOTA, CLEAR, and Identity read, and its rows' masks.
+    fn table(
+        &self,
+        seq_name: &str,
+        num_frames: usize,
+        confs: Vec<f64>,
+    ) -> Result<(TrackTable, Option<Vec<Rle>>)> {
+        let (table, order) = build_track_table(
+            seq_name,
+            num_frames,
+            TrackColumns {
+                frame_ids: self.frames.clone(),
+                track_ids: self.track_ids.clone(),
+                classes: self.classes.clone(),
+                confs,
+                boxes: self.boxes.clone(),
+            },
+        )?;
+        let rles = self.rles.clone().map(|r| permute_rles(r, &order));
+        Ok((table, rles))
+    }
+
+    /// The rows TrackMAP's tracks are built from.
+    fn track_source<'a>(
+        &'a self,
+        geometry: TrackingGeometry,
+        frame_image_ids: &'a [u64],
+    ) -> TaoTrackSource<'a> {
+        TaoTrackSource {
+            geometry,
+            frame_image_ids,
+            frames: &self.frames,
+            track_ids: &self.track_ids,
+            scores: None,
+            given_areas: None,
+            crowd: None,
+            boxes: self.boxes.as_deref(),
+            rles: self.rles.as_deref(),
+            class_ids: &self.labels,
+        }
+    }
+}
+
+/// Evaluates one `Benchmark::YouTubeVis` sequence (mask or box geometry).
+fn evaluate_typed_ytvis(
+    config: Config,
+    gt: &Sequence,
+    pred: &Predictions,
+    pred_indices: &[usize],
+    pred_frames: &[usize],
+    listed: &Classes,
+) -> Result<(SequenceOutcome, BTreeMap<u64, ClassFacts>)> {
+    let seq_name = gt.name();
+    let num_frames = gt.num_frames();
+    let anns = gt.annotations();
+    let frame_image_ids: Vec<u64> = gt.frames().iter().map(crate::data::Image::id).collect();
+
+    let mut predicted = pred_indices.iter().map(|&i| pred.labels()[i]);
+    let facts = class_facts(config.benchmark, listed, Some((anns, &mut predicted)));
+
+    let pred_scores_all = extract_pred_scores(seq_name, pred, pred_indices, "YouTubeVIS")?;
+    let pred_track_ids_all = extract_pred_track_ids(seq_name, pred, pred_indices)?;
+
+    // Every ground-truth row needs a track id, a crowd row included.
+    let gt_labels = anns.labels();
+    let gt_areas_col = anns.areas();
+    let mut gt_track_ids_all = Vec::with_capacity(anns.len());
+    for (i, &label) in gt_labels.iter().enumerate() {
+        let tid = gt_track_id(seq_name, anns, i)?;
+        label_to_i64(seq_name, "ground truth", i, label)?;
+        if let Some(a) = gt_areas_col.and_then(|c| c.get(i).copied())
+            && !a.is_finite()
+        {
+            return Err(Error::InvalidInput(format!(
+                "sequence {seq_name}: ground-truth row {i}: area {a} is not finite"
+            )));
+        }
+        gt_track_ids_all.push(tid);
+    }
+    let gt_rows_all: Vec<usize> = (0..anns.len()).collect();
+    let gt_frames_all: Vec<usize> = anns
+        .frame_ids()
+        .unwrap_or(&[])
+        .iter()
+        .map(|&f| f as usize - 1)
+        .collect();
+
+    let gt_side = YtvisRows {
+        side: Side::GroundTruth,
+        rows: &gt_rows_all,
+        frames: &gt_frames_all,
+        track_ids: &gt_track_ids_all,
+        labels: gt_labels,
+        boxes: anns.boxes_xywh(),
+        masks: anns.masks(),
+        mask_missing: anns.mask_missing(),
+        mask_unreadable: anns.mask_unreadable(),
+    }
+    .active(seq_name, config.geometry)?;
+    let pred_side = YtvisRows {
+        side: Side::Prediction,
+        rows: pred_indices,
+        frames: pred_frames,
+        track_ids: &pred_track_ids_all,
+        labels: pred.labels(),
+        boxes: pred.boxes_xywh(),
+        masks: pred.masks(),
+        mask_missing: pred.mask_missing(),
+        mask_unreadable: pred.mask_unreadable(),
+    }
+    .active(seq_name, config.geometry)?;
+    check_frame_mask_dims(
+        seq_name,
+        num_frames,
+        gt_side.frame_rles().chain(pred_side.frame_rles()),
+    )?;
+
+    let gt_areas: Vec<Option<f64>> = gt_side
+        .rows
+        .iter()
+        .map(|&row| gt_areas_col.and_then(|c| c.get(row).copied()))
+        .collect();
+    let gt_crowd: Vec<bool> = gt_side.rows.iter().map(|&row| anns.crowd()[row]).collect();
+    let pred_scores: Vec<f64> = pred_side
+        .rows
+        .iter()
+        .map(|&row| pred_scores_all.expect("non-empty has scores")[row])
+        .collect();
+
+    let gt_confs = vec![1.0; gt_side.rows.len()];
+    let (gt_table, gt_table_rles) = gt_side.table(seq_name, num_frames, gt_confs)?;
+    let (pred_table, pred_table_rles) =
+        pred_side.table(seq_name, num_frames, pred_scores.clone())?;
+    let gt_src = TaoTrackSource {
+        given_areas: Some(&gt_areas),
+        crowd: Some(&gt_crowd),
+        ..gt_side.track_source(config.geometry, &frame_image_ids)
+    };
+    let dt_src = TaoTrackSource {
+        scores: Some(&pred_scores),
+        ..pred_side.track_source(config.geometry, &frame_image_ids)
+    };
+
+    let mut per_class = BTreeMap::new();
+    let mut ytvis_classes = BTreeMap::new();
+    for (&cid, class) in &facts {
+        if !(class.has(Fact::AskedFor)
+            || class.has(Fact::GroundTruth)
+            || class.has(Fact::IgnoreRow)
+            || class.has(Fact::Predicted))
+        {
+            continue;
+        }
+
+        let (gt_cls, gt_cls_rles) =
+            class_slice(seq_name, &gt_table, gt_table_rles.as_deref(), cid)?;
+        let (pred_cls, pred_cls_rles) =
+            class_slice(seq_name, &pred_table, pred_table_rles.as_deref(), cid)?;
+        let result = preprocess::check_unique_ids(seq_name, &gt_cls, &pred_cls).map(|()| {
+            evaluate::evaluate_with_geometry(
+                &gt_cls,
+                gt_cls_rles.as_deref(),
+                &pred_cls,
+                pred_cls_rles.as_deref(),
+                config.geometry,
+                config.clear_threshold,
+                config.identity_threshold,
+            )
+        });
+        per_class.insert(cid, class_outcome(result)?);
+
+        let mode = TrackAggMode::YouTubeVis;
+        let gt_tracks = collect_tao_class_tracks(&gt_src, cid, false, mode);
+        let dt_tracks = collect_tao_class_tracks(&dt_src, cid, true, mode);
+        ytvis_classes.insert(
+            cid,
+            TaoClassSeqData::from_tracks(config.geometry, &gt_tracks, &dt_tracks, false, true)?,
+        );
+    }
+
+    Ok((
+        SequenceOutcome {
+            name: seq_name.to_owned(),
+            num_frames,
+            per_class,
+            kept_zero_marked: false,
+            derived_boxes_from_masks: false,
+            tao_data: Some(TaoSeqData {
+                classes: ytvis_classes,
             }),
         },
         facts,
@@ -3756,17 +4296,7 @@ fn evaluate_typed_mot_challenge(
     let mut gt_confs = Vec::with_capacity(anns.len());
 
     for i in 0..anns.len() {
-        let tid = anns.track_id_at(i).ok_or_else(|| {
-            if anns.column(cols::TRACK_ID).is_none() {
-                Error::InvalidInput(format!(
-                    "sequence {seq_name}: annotations must carry a track_ids column"
-                ))
-            } else {
-                Error::InvalidInput(format!(
-                    "sequence {seq_name}: ground-truth row {i} is missing track_id"
-                ))
-            }
-        })?;
+        let tid = gt_track_id(seq_name, anns, i)?;
         let raw_c = match gt_raw_cls {
             Some(c) => c[i],
             None => label_to_i64(seq_name, "ground truth", i, gt_labels[i])?,

@@ -1,4 +1,4 @@
-"""Type stubs for hotcoco.tracking — HOTA, CLEAR, Identity, and TrackMAP on MOTChallenge, MOTS, and TAO/BURST."""
+"""Type stubs for hotcoco.tracking — MOTChallenge, MOTS, TAO / BURST, and YouTube-VIS."""
 
 from __future__ import annotations
 

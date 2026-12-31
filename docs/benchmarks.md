@@ -443,6 +443,15 @@ at the pinned commit, the BURST mask oracle runs TrackEval's metric classes
 directly over `pycocotools.mask` IoUs. `tests/test_parity_tao.py` checks both
 `update_dataset` and `update_sequence` + `merge()` against the frozen fixture.
 
+For YouTube-VIS video instance segmentation, `scripts/gen_ytvis_fixtures.py`
+freezes 5 synthetic cases (3 `segm` mask cases and 2 `bbox` box cases) to
+`tests/fixtures/ytvis_expected.json` (`just gen-ytvis-fixtures` regenerates
+it): multi-video/multi-class tracking, COCO area ranges (`TrackAPs`/`m`/`l`),
+`iscrowd` ignore matching, `TrackAR1`/`TrackAR10`, empty classes and videos,
+and score tie-breaking. `tests/test_parity_ytvis.py` checks `update_dataset`
+(with and without `gt`) and `update_sequence` + `merge()` against the frozen
+fixture.
+
 ### Verify it yourself
 
 You do not have to take these numbers on faith, and you should not have to clone
@@ -535,6 +544,7 @@ uv run pytest tests/test_parity_semantic.py # mIoU, mDice vs mmseg, torchmetrics
 uv run pytest tests/test_parity_tracking.py # HOTA, CLEAR, Identity vs TrackEval (frozen; just gen-tracking-fixtures regenerates)
 uv run pytest tests/test_parity_mots.py     # MOTS pixel masks vs TrackEval MOTSChallenge (frozen; just gen-mots-fixtures regenerates)
 uv run pytest tests/test_parity_tao.py      # TAO and BURST vs TrackEval TAO and TrackMAP (frozen; just gen-tao-fixtures regenerates)
+uv run pytest tests/test_parity_ytvis.py    # YouTube-VIS vs TrackEval YouTubeVIS and TrackMAP (frozen; just gen-ytvis-fixtures regenerates)
 just fuzz                                   # hypothesis fuzzer, ~10,000 generated datasets
 ```
 

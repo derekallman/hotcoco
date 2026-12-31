@@ -346,6 +346,7 @@ dependencies = [
  "clap_complete",
  "hotcoco",
  "indicatif",
+ "tempfile",
 ]
 
 [[package]]

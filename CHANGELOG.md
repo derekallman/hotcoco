@@ -9,6 +9,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- **YouTube-VIS tracking (`TrackingEval("YouTubeVIS")`, `io.load_ytvis`, `io.load_ytvis_predictions`).**
+  Evaluates video instance segmentation masks (default `geometry="mask"`) and boxes (`geometry="box"`)
+  against TrackEval, adding `TrackAP`, `TrackAP50`, `TrackAP75`, `TrackAPs`/`m`/`l`, `TrackAR1`, and
+  `TrackAR10` (`"parity_verified"`).
+- **Tracking CLIs (`coco track` and `coco-eval track`).** Evaluate `MOT` (alias `MOT17`),
+  `MOT15`–`MOT20`, `MOTS`, `TAO`, `YouTubeVIS`, and `none` from folders or JSON (`--json` on `coco`,
+  `-o`/`--output` on `coco-eval`; `--seqmap` rejected on `TAO` and `YouTubeVIS`).
 - **TAO and BURST tracking (`TrackingEval("TAO")`, `io.load_tao`, `io.load_tao_predictions`).**
   Evaluates federated COCO-video boxes (`geometry="box"`) and BURST RLE masks (`geometry="mask"`)
   against TrackEval, adding `TrackAP`, `TrackAP50`, `TrackAP75`, and `TrackAPr`/`c`/`f`
@@ -21,20 +28,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   (class-10 ignore merging, pre-filter disjointness and unique-id checks, strict
   `IoA > 0.5` suppression, `sMOTA` = `sMOTSA`), deriving boxes via `Masks.to_bboxes()`
   under `"extension"` provenance when `geometry="box"`.
-- **Sequence-backed data model and multi-class tracking.** Adds `hotcoco.Sequence`,
+- **Sequence-backed data model and multi-class tracking.** Adds `Sequence`,
   `Dataset.{sequences,sequence,from_sequences}`, `track_ids`/`frame_ids`/`sequence_names`,
-  `Masks.{from_rle_strings,to_bboxes}`, and `TrackingEval.{update_sequence,update_dataset}`
-  (parallel, atomic). Multi-class runs fill `report.per_class` and macro-average rates
-  under `"extension"`, with one result for any order of updates and for `merge()`.
+  `Masks.{from_rle_strings,to_bboxes}`, and parallel atomic `TrackingEval.{update_sequence,update_dataset}`.
+  Multi-class runs populate `report.per_class` and macro-average rates under `"extension"`,
+  independent of update or `merge()` order.
 - **`Dataset.save()` and `Predictions.save()` warn (`DatasetWarning`) about tracking data**
   the file leaves out: `sequences`, `track_ids`, `frame_ids`, and `sequence_names`.
 - **`hotcoco.io` tracking loaders.** `load_mot`, `load_mot_predictions`, `load_mots`,
-  `load_mots_predictions`, `load_tao`, and `load_tao_predictions` return static `Dataset`
-  and `Predictions` types.
+  `load_mots_predictions`, `load_tao`, `load_tao_predictions`, `load_ytvis`, and
+  `load_ytvis_predictions` return static `Dataset` and `Predictions` types.
 - **Rust: Seam 1 column store and tracking additions.** Adds `hotcoco::io`,
-  `hotcoco::data::{ColumnStore, ColumnTable, ColumnData, ColumnEntry, ChildTable,
-  GroupIndex, GroupKey, Sequence}`, `Masks::{from_rle_strings,to_bboxes}`,
-  `metrics::track_map`, `TrackingGeometry`, `Benchmark::{Mots,Tao}`, and
+  `hotcoco::data::{ColumnStore,ColumnTable,ColumnData,ColumnEntry,ChildTable,GroupIndex,GroupKey,Sequence}`,
+  `Masks::{from_rle_strings,to_bboxes}`, `metrics::track_map::{TrackMapOptions,evaluate_class_with}`,
+  `TrackingGeometry`, `Benchmark::{Mots,Tao,YouTubeVis}`, and
   `TrackingEval::{with_geometry,update_sequence,update_dataset,per_class_results,has_sequence}`.
 - **`hotcoco.compare_html` and `coco compare --html`** write a self-contained Cyanotype
   HTML diff comparing two detection evaluations using inline SVG, minimal vanilla JS,

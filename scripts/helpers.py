@@ -240,6 +240,78 @@ def written_json(*objects, quiet: bool = False):
 
 
 # ---------------------------------------------------------------------------
+# TrackEval fixtures
+# ---------------------------------------------------------------------------
+
+# HOTA's per-threshold fields that a report also gives as their mean.
+TRACKEVAL_CURVE_MEANS = ("HOTA", "DetA", "AssA", "DetRe", "DetPr", "AssRe", "AssPr", "LocA", "OWTA")
+
+
+def curve_lists(curves) -> dict[str, list[float]]:
+    """A report's curves as lists of floats, to compare with a JSON fixture."""
+    return {name: np.asarray(values, dtype=float).tolist() for name, values in curves.items()}
+
+
+def is_uncomputed(field: str, value, none_for) -> bool:
+    """Whether TrackEval left ``field`` at ``-1.0`` where a report says ``None``."""
+    return field in none_for and value == -1.0
+
+
+def trackeval_scalars_and_curves(want, alphas, *, none_for=()):
+    """The scalars and curves that match a flattened TrackEval result exactly, for
+    the tests that prove :func:`trackeval_mismatches` can fail."""
+    scalars, curves = {}, {"alphas": list(alphas)}
+    for field, w in want.items():
+        if field.startswith(("AP_", "AR_")):
+            continue
+        if isinstance(w, list):
+            curves[field] = list(w)
+            if field in TRACKEVAL_CURVE_MEANS:
+                scalars[field] = float(np.mean(w))
+        else:
+            scalars[field] = None if is_uncomputed(field, w, none_for) else float(w)
+    return scalars, curves
+
+
+def trackeval_mismatches(at, scalars, curves, want, *, skip=(), none_for=(), omit_for=()) -> list[str]:
+    """Every field of a flattened TrackEval result ``want`` that ``scalars`` (for a
+    number) or ``curves`` (for a per-threshold list) does not hold exactly.
+
+    ``skip`` names fields to leave out; TrackMAP's per-threshold ``AP_*`` and
+    ``AR_*`` arrays, which hotcoco does not report, always are. A field in
+    ``none_for`` that TrackEval left at ``-1.0`` must be ``None``; one in
+    ``omit_for`` must be absent. Passing ``curves=None`` skips list checks while
+    still comparing the scalar means of ``TRACKEVAL_CURVE_MEANS``.
+    """
+    found = []
+    for field, w in want.items():
+        if field.startswith(("AP_", "AR_")) or field in skip:
+            continue
+        if isinstance(w, list):
+            if curves is not None:
+                g = curves.get(field)
+                if g is None or len(g) != len(w) or not all(a == b for a, b in zip(g, w)):
+                    found.append(f"{at} curve {field}: {g!r}, expected {w!r}")
+            if field in TRACKEVAL_CURVE_MEANS:
+                s = scalars.get(field)
+                expected_mean = float(np.mean(w))
+                if not (isinstance(s, float) and s == expected_mean):
+                    found.append(f"{at} scalar {field}: {s!r}, expected {expected_mean!r}")
+        elif is_uncomputed(field, w, omit_for):
+            if field in scalars:
+                found.append(f"{at} {field}: {scalars[field]!r}, expected omitted (uncomputed)")
+        elif is_uncomputed(field, w, none_for):
+            g = scalars.get(field, "__missing__")
+            if g is not None:
+                found.append(f"{at} {field}: {g!r}, expected None (uncomputed)")
+        else:
+            g = scalars.get(field)
+            if not (isinstance(g, (int, float)) and not isinstance(g, bool) and g == w):
+                found.append(f"{at} {field}: {g!r}, expected {w!r}")
+    return found
+
+
+# ---------------------------------------------------------------------------
 # Differential parity scaffold
 # ---------------------------------------------------------------------------
 

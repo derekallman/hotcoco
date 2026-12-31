@@ -9,10 +9,10 @@ bbox, segm, keypoints, and OBB), which doubles as a drop-in
 on COCO val2017 (`docs/benchmarks.md` owns the current numbers), panoptic (PQ, SQ, RQ
 against panopticapi), semantic (mIoU, fwIoU, mAcc, aAcc against mmsegmentation), and
 tracking (HOTA, CLEAR, Identity, and TrackMAP against TrackEval on
-MOTChallenge 2D boxes, MOTS pixel masks, and TAO/BURST federated video
-tracking). YouTube-VIS and the remaining tracking datasets come next on the
-same engine — see `plans/PLAN.md` for the ladder, `plans/POSITIONING.md` for
-how the docs say so.
+MOTChallenge 2D boxes, MOTS pixel masks, TAO/BURST federated video tracking,
+and YouTube-VIS). KittiMOTS and the remaining tracking datasets come next on
+the same engine — see `plans/PLAN.md` for the ladder, `plans/POSITIONING.md`
+for how the docs say so.
 
 ### Build and binding mechanics
 

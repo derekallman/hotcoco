@@ -2270,3 +2270,105 @@ def test_io_load_tao_and_predictions(tmp_path):
         io.load_tao(tmp_path / "missing.json")
     with pytest.raises(FileNotFoundError):
         io.load_tao_predictions(tmp_path / "missing.json")
+
+
+def test_io_load_ytvis_and_predictions_and_save_warning(tmp_path):
+    from hotcoco import io
+
+    rle = mask.encode(np.asfortranarray(np.ones((6, 8), dtype=np.uint8)))["counts"].decode("ascii")
+    gt_file = tmp_path / "ytvis_gt.json"
+    gt_file.write_text(
+        json.dumps(
+            {
+                "videos": [
+                    {"id": 10, "width": 8, "height": 6, "file_names": ["clip_a/000.jpg", "clip_a/001.jpg"]},
+                    {"id": 20, "name": "clip_b", "width": 8, "height": 6, "length": 2},
+                ],
+                "categories": [{"id": 1, "name": "cat"}, {"id": 2, "name": "dog"}],
+                "annotations": [
+                    {
+                        "id": 77,
+                        "video_id": 10,
+                        "category_id": 1,
+                        "iscrowd": 0,
+                        "bboxes": [[0.0, 0.0, 8.0, 6.0], None],
+                        "areas": [48.0, None],
+                        "segmentations": [{"size": [6, 8], "counts": rle}, None],
+                    },
+                    {
+                        "id": 88,
+                        "video_id": 20,
+                        "category_id": 2,
+                        "iscrowd": 1,
+                        "bboxes": [None, [1.0, 1.0, 4.0, 4.0]],
+                        "segmentations": [None, [[1.0, 1.0, 5.0, 1.0, 5.0, 5.0, 1.0, 5.0]]],
+                    },
+                ],
+            }
+        )
+    )
+
+    with warnings.catch_warnings():
+        # Must NOT emit a duplicate-id DatasetWarning for multi-frame tracks.
+        warnings.simplefilter("error")
+        gt = io.load_ytvis(gt_file)
+
+    assert [s.id for s in gt.sequences] == [10, 20]
+    assert [s.name for s in gt.sequences] == ["clip_a", "clip_b"]
+    assert gt.sequence("clip_a").num_frames == 2
+    assert gt.sequence("clip_b").num_frames == 2
+    assert gt.annotations.track_ids.tolist() == [77, 88]
+    assert gt.annotations.frame_ids.tolist() == [1, 2]
+    assert gt.annotations.crowd.tolist() == [False, True]
+    assert gt.annotations.masks is not None and len(gt.annotations.masks) == 2
+
+    # Saving YouTube-VIS Dataset as COCO JSON still keeps DatasetWarning (COCO-video JSON saving deferred).
+    with pytest.warns(DatasetWarning, match="sequences, track_ids, frame_ids, sequence_names"):
+        gt.save(tmp_path / "out_gt.json")
+
+    restored = pickle.loads(pickle.dumps(gt))
+    assert restored == gt
+    assert [s.id for s in restored.sequences] == [10, 20]
+
+    pred_file = tmp_path / "ytvis_pred.json"
+    pred_file.write_text(
+        json.dumps(
+            [
+                {
+                    "video_id": 10,
+                    "category_id": 1,
+                    "score": 0.9,
+                    "bboxes": [[0.0, 0.0, 8.0, 6.0], None],
+                    "segmentations": [{"size": [6, 8], "counts": rle}, None],
+                },
+                {
+                    "video_id": 20,
+                    "category_id": 2,
+                    "score": 0.8,
+                    "segmentations": [None, [[1.0, 1.0, 5.0, 1.0, 5.0, 5.0, 1.0, 5.0]]],
+                },
+            ]
+        )
+    )
+    preds = io.load_ytvis_predictions(pred_file, gt=gt)
+    assert preds.sequence_names == ["clip_a", "clip_b"]
+    assert preds.track_ids.tolist() == [1, 2]
+    assert preds.frame_ids.tolist() == [1, 2]
+    assert preds.image_ids.tolist() == [gt.sequence("clip_a").frames[0].id, gt.sequence("clip_b").frames[1].id]
+    assert preds.masks.sizes.tolist() == [[6, 8], [6, 8]]
+
+    with pytest.warns(DatasetWarning, match="leaves out track_ids"):
+        preds.save(tmp_path / "out_pred.json")
+
+    # gt=None populates sequence_ids and frame_ids without sequence_names/image_ids (when masks carry sizes).
+    pred_rle_file = tmp_path / "ytvis_pred_rle.json"
+    pred_rle_file.write_text(
+        json.dumps(
+            [{"video_id": 10, "category_id": 1, "score": 0.9, "segmentations": [{"size": [6, 8], "counts": rle}, None]}]
+        )
+    )
+    preds_no_gt = io.load_ytvis_predictions(pred_rle_file)
+    assert preds_no_gt.sequence_names is None
+    assert preds_no_gt.image_ids is None
+    assert preds_no_gt.frame_ids.tolist() == [1]
+    assert preds_no_gt.track_ids.tolist() == [1]

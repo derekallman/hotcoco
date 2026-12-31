@@ -21,21 +21,18 @@ from __future__ import annotations
 
 import json
 import sys
-from pathlib import Path
 
 import numpy as np
 import pytest
+from helpers import FIXTURES_DIR, curve_lists, trackeval_mismatches, trackeval_scalars_and_curves
 from hotcoco import Predictions, io
 from hotcoco.tracking import TrackingEval
 
-FIXTURES_DIR = Path(__file__).resolve().parent / "fixtures"
 FIXTURE = json.loads((FIXTURES_DIR / "tao_expected.json").read_text())
 CASES = FIXTURE["cases"]
 CASE_NAMES = list(CASES)
 ERROR_CASES = FIXTURE["error_cases"]
 
-CURVE_MEAN_FIELDS = ("HOTA", "DetA", "AssA", "DetRe", "DetPr", "AssRe", "AssPr", "LocA", "OWTA")
-CURVE_FIELDS = (*CURVE_MEAN_FIELDS, "HOTA_TP", "HOTA_FN", "HOTA_FP")
 TRACKMAP_SUMMARY_KEYS = ("TrackAP", "TrackAP50", "TrackAP75")
 FREQ_KEYS = ("TrackAPr", "TrackAPc", "TrackAPf")
 
@@ -98,35 +95,6 @@ def _eval_case(tmp_path, case, feed):
     raise ValueError(f"unknown feed path: {feed}")
 
 
-def _to_curve_lists(curves):
-    return {name: np.asarray(values, dtype=float).tolist() for name, values in curves.items()}
-
-
-def _tracking_mismatches(at, scalars, curves, want, *, include_track_ap: bool):
-    """Compare hotcoco scalars/curves against TrackEval's flattened oracle dict."""
-    found = []
-    for field, w in want.items():
-        if field.startswith(("AP_", "AR_")):
-            # TrackMAP's per-threshold area/time range arrays are optional extra outputs.
-            continue
-        if field in (*TRACKMAP_SUMMARY_KEYS, *FREQ_KEYS) and not include_track_ap:
-            continue
-        if isinstance(w, list):
-            g = curves.get(field)
-            if g is None or len(g) != len(w) or not all(a == b for a, b in zip(g, w)):
-                found.append(f"{at} curve {field}: {g!r}, expected {w!r}")
-            if field in CURVE_MEAN_FIELDS:
-                s = scalars.get(field)
-                expected_mean = float(np.mean(w))
-                if not (isinstance(s, float) and s == expected_mean):
-                    found.append(f"{at} scalar {field}: {s!r}, expected {expected_mean!r}")
-        else:
-            g = scalars.get(field)
-            if not (isinstance(g, (int, float)) and not isinstance(g, bool) and g == w):
-                found.append(f"{at} {field}: {g!r}, expected {w!r}")
-    return found
-
-
 @pytest.mark.parametrize("feed", ["dataset", "sequence_merge"])
 @pytest.mark.parametrize("case_name", CASE_NAMES)
 def test_matches_trackeval_tao_on_every_field(tmp_path, case_name, feed):
@@ -140,12 +108,10 @@ def test_matches_trackeval_tao_on_every_field(tmp_path, case_name, feed):
     assert sorted(report.per_class) == sorted(case["per_class"])
 
     combined_scalars = dict(report.metrics)
-    combined_curves = _to_curve_lists(report.curves)
+    combined_curves = curve_lists(report.curves)
     assert combined_curves["alphas"] == FIXTURE["alphas"]
 
-    found = _tracking_mismatches(
-        "combined", combined_scalars, combined_curves, case["combined_cls_av"], include_track_ap=True
-    )
+    found = trackeval_mismatches("combined", combined_scalars, combined_curves, case["combined_cls_av"])
 
     for key in FREQ_KEYS:
         if key in case["combined_cls_av"]:
@@ -155,17 +121,9 @@ def test_matches_trackeval_tao_on_every_field(tmp_path, case_name, feed):
 
     for cls_name, want_cls in case["per_class"].items():
         got_cls = dict(report.per_class[cls_name])
-        for field in (*TRACKMAP_SUMMARY_KEYS,):
-            g = got_cls.get(field)
-            w = want_cls[field]
-            if not (isinstance(g, (int, float)) and not isinstance(g, bool) and g == w):
-                found.append(f"per_class[{cls_name!r}] {field}: {g!r}, expected {w!r}")
-        for field, w in want_cls.items():
-            if isinstance(w, list) or field.startswith(("AP_", "AR_")) or field in TRACKMAP_SUMMARY_KEYS:
-                continue
-            g = got_cls.get(field)
-            if not (isinstance(g, (int, float)) and not isinstance(g, bool) and g == w):
-                found.append(f"per_class[{cls_name!r}] {field}: {g!r}, expected {w!r}")
+        found += trackeval_mismatches(
+            f"per_class[{cls_name!r}]", got_cls, None, want_cls, omit_for=TRACKMAP_SUMMARY_KEYS
+        )
 
     assert sorted(report.per_group) == sorted(case["per_sequence"])
     for seq_name, per_cls_seq in case["per_sequence"].items():
@@ -178,30 +136,27 @@ def test_matches_trackeval_tao_on_every_field(tmp_path, case_name, feed):
 def test_tracking_mismatches_can_fail():
     """Guard check: the comparator must flag TrackAP, FP, curve, and missing-key regressions."""
     want = CASES["federated_neg_categories"]["combined_cls_av"]
-    scalars = {}
-    curves = {"alphas": list(FIXTURE["alphas"])}
-    for k, v in want.items():
-        if k.startswith(("AP_", "AR_")):
-            continue
-        if isinstance(v, list):
-            curves[k] = list(v)
-            if k in CURVE_MEAN_FIELDS:
-                scalars[k] = float(np.mean(v))
-        else:
-            scalars[k] = float(v)
-    assert _tracking_mismatches("c", scalars, curves, want, include_track_ap=True) == []
+    scalars, curves = trackeval_scalars_and_curves(want, FIXTURE["alphas"])
+    assert trackeval_mismatches("c", scalars, curves, want) == []
 
     # 1. TrackAP50 off by 1 ulp.
     bumped_ap = {**scalars, "TrackAP50": float(np.nextafter(scalars["TrackAP50"], 2.0))}
-    assert any("TrackAP50" in m for m in _tracking_mismatches("c", bumped_ap, curves, want, include_track_ap=True))
+    assert any("TrackAP50" in m for m in trackeval_mismatches("c", bumped_ap, curves, want))
 
     # 2. Neg-category FP dropped (CLR_FP off by 1).
     dropped_fp = {**scalars, "CLR_FP": scalars["CLR_FP"] - 1.0}
-    assert any("CLR_FP" in m for m in _tracking_mismatches("c", dropped_fp, curves, want, include_track_ap=True))
+    assert any("CLR_FP" in m for m in trackeval_mismatches("c", dropped_fp, curves, want))
 
     # 3. HOTA curve off by 1 ulp.
     bumped_hota = {**curves, "HOTA": [*curves["HOTA"][:-1], float(np.nextafter(curves["HOTA"][-1], 2.0))]}
-    assert any("HOTA" in m for m in _tracking_mismatches("c", scalars, bumped_hota, want, include_track_ap=True))
+    assert any("HOTA" in m for m in trackeval_mismatches("c", scalars, bumped_hota, want))
+
+    # 4. Per-class HOTA scalar mean checked even when curves=None.
+    bumped_cls_hota = {**scalars, "HOTA": float(np.nextafter(scalars["HOTA"], 2.0))}
+    assert any(
+        "scalar HOTA" in m
+        for m in trackeval_mismatches("per_class", bumped_cls_hota, None, want, omit_for=TRACKMAP_SUMMARY_KEYS)
+    )
 
 
 def test_tao_update_and_update_folders_refused(tmp_path):

@@ -27,7 +27,7 @@ import sys
 import hotcoco
 import numpy as np
 import pytest
-from helpers import FIXTURES_DIR
+from helpers import FIXTURES_DIR, TRACKEVAL_CURVE_MEANS, curve_lists
 from hotcoco.tracking import TrackingEval
 
 FIXTURE = json.loads((FIXTURES_DIR / "mots_expected.json").read_text())
@@ -35,7 +35,6 @@ CASES = FIXTURE["cases"]
 CASE_NAMES = list(CASES)
 ERROR_CASES = FIXTURE["error_cases"]
 
-CURVE_MEAN_FIELDS = ("HOTA", "DetA", "AssA", "DetRe", "DetPr", "AssRe", "AssPr", "LocA", "OWTA")
 EXPECTED_CASES = {
     "perfect_match",
     "partial_overlap_and_idsw",
@@ -88,10 +87,6 @@ def _eval_case(tmp_path, case, feed):
     return ev
 
 
-def _to_curve_lists(curves):
-    return {name: np.asarray(values, dtype=float).tolist() for name, values in curves.items()}
-
-
 def mismatches(at, scalars, curves, want):
     """Return every field of ``want`` that ``scalars`` or ``curves`` does not
     hold exactly, and every extra field TrackEval does not report."""
@@ -102,7 +97,7 @@ def mismatches(at, scalars, curves, want):
             same = g is not None and len(g) == len(w) and all(a == b for a, b in zip(g, w))
             if not same:
                 found.append(f"{at} curve {field}: {g!r}, expected {w!r}")
-            if field in CURVE_MEAN_FIELDS:
+            if field in TRACKEVAL_CURVE_MEANS:
                 s = scalars.get(field)
                 expected_mean = float(np.mean(w))
                 if not (isinstance(s, float) and s == expected_mean):
@@ -124,7 +119,7 @@ def _scalars_and_curves_from_want(want):
     for field, value in want.items():
         if isinstance(value, list):
             curves[field] = list(value)
-            if field in CURVE_MEAN_FIELDS:
+            if field in TRACKEVAL_CURVE_MEANS:
                 scalars[field] = float(np.mean(value))
         else:
             scalars[field] = float(value)
@@ -144,7 +139,7 @@ def test_matches_trackeval_mots_on_every_field(tmp_path, case_name, feed):
     assert list(report.per_class) == ["pedestrian"]
 
     combined_scalars = dict(report.metrics)
-    combined_curves = _to_curve_lists(report.curves)
+    combined_curves = curve_lists(report.curves)
     assert combined_curves["alphas"] == FIXTURE["alphas"]
 
     found = mismatches("combined", combined_scalars, combined_curves, case["combined"])
@@ -154,7 +149,7 @@ def test_matches_trackeval_mots_on_every_field(tmp_path, case_name, feed):
 
     assert sorted(report.per_group) == sorted(case["sequences"])
     for seq, want in case["sequences"].items():
-        seq_curves = _to_curve_lists(ev.sequence_curves(seq))
+        seq_curves = curve_lists(ev.sequence_curves(seq))
         assert seq_curves["alphas"] == FIXTURE["alphas"], seq
         found += mismatches(seq, dict(report.per_group[seq]), seq_curves, want)
         assert report.per_group[seq]["Frames"] == want["Frames"], seq

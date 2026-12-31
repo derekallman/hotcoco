@@ -1,4 +1,4 @@
-//! Python bindings for `hotcoco::io` — MOTChallenge, MOTS, and TAO / BURST loaders.
+//! Python bindings for `hotcoco::io` — MOTChallenge, MOTS, TAO / BURST, and YouTube-VIS loaders.
 
 use std::path::PathBuf;
 
@@ -153,6 +153,50 @@ fn load_tao_predictions(
     PyPredictions::loaded(py, pred)
 }
 
+#[doc = "Load a YouTube-VIS ground-truth JSON file into a sequence-backed ``Dataset``.
+
+Reads ``{videos, categories, annotations}`` and builds one ``Sequence`` per
+video, preserving ``Sequence.id``, frame count, and per-track ``track_id``.
+Supports ``segmentations`` (polygons, compressed RLE, or uncompressed RLE),
+``bboxes``, and ``areas``.
+
+Raises ``FileNotFoundError`` for missing files and ``ValueError`` for malformed
+JSON, missing required keys, duplicate or unknown ids, invalid video lengths,
+empty tracks, non-finite values, or invalid masks."]
+#[pyfunction]
+#[pyo3(signature = (gt_json))]
+fn load_ytvis(py: Python<'_>, gt_json: PathBuf) -> PyResult<PyDataset> {
+    let dataset = py
+        .detach(|| hotcoco_core::io::load_ytvis(&gt_json))
+        .map_err(to_pyerr)?;
+    PyDataset::loaded(py, dataset)
+}
+
+#[doc = "Load YouTube-VIS prediction JSON into ``Predictions``.
+
+Reads a JSON list of ``{video_id, category_id, score, segmentations?,
+bboxes?}`` track entries, assigns 1-based ``track_id`` values, and expands
+non-null frames into rows. When ``gt`` is provided, resolves ``video_id``
+against ``gt.sequences``, validates track lengths, fills missing mask canvas
+sizes from the sequence, and populates ``sequence_names`` and ``image_ids``.
+
+Raises ``FileNotFoundError`` for missing files and ``ValueError`` for malformed
+JSON, missing or non-finite scores, missing geometry, length mismatches, unknown
+``video_id`` when ``gt`` is provided, non-finite boxes, or invalid masks."]
+#[pyfunction]
+#[pyo3(signature = (pred_json, *, gt=None))]
+fn load_ytvis_predictions(
+    py: Python<'_>,
+    pred_json: PathBuf,
+    gt: Option<&Bound<'_, PyDataset>>,
+) -> PyResult<PyPredictions> {
+    let gt_arc = gt.map(|g| g.get().dataset());
+    let pred = py
+        .detach(|| hotcoco_core::io::load_ytvis_predictions(&pred_json, gt_arc.as_deref()))
+        .map_err(to_pyerr)?;
+    PyPredictions::loaded(py, pred)
+}
+
 pub fn register(py: Python<'_>) -> PyResult<Bound<'_, PyModule>> {
     let m = PyModule::new(py, "io")?;
     m.add_function(wrap_pyfunction!(load_mot, &m)?)?;
@@ -161,5 +205,7 @@ pub fn register(py: Python<'_>) -> PyResult<Bound<'_, PyModule>> {
     m.add_function(wrap_pyfunction!(load_mots_predictions, &m)?)?;
     m.add_function(wrap_pyfunction!(load_tao, &m)?)?;
     m.add_function(wrap_pyfunction!(load_tao_predictions, &m)?)?;
+    m.add_function(wrap_pyfunction!(load_ytvis, &m)?)?;
+    m.add_function(wrap_pyfunction!(load_ytvis_predictions, &m)?)?;
     Ok(m)
 }

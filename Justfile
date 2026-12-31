@@ -205,6 +205,15 @@ gen-tao-fixtures:
     [ -x .venv-trackeval/bin/python ] || just setup-trackeval
     .venv-trackeval/bin/python scripts/gen_tao_fixtures.py
 
+# Regenerate the YouTube-VIS fixtures (tests/fixtures/ytvis_expected.json) by
+# running TrackEval's YouTubeVIS Evaluator (and bbox TrackMAP) on synthetic
+# sequences (first run builds .venv-trackeval; needs network)
+gen-ytvis-fixtures:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    [ -x .venv-trackeval/bin/python ] || just setup-trackeval
+    .venv-trackeval/bin/python scripts/gen_ytvis_fixtures.py
+
 # Build .venv-trackeval for `just gen-tracking-fixtures`: TrackEval pinned to
 # the commit last compared, in its own environment because it calls `np.float`
 # and `np.int`, which numpy 1.24 removed. Python 3.11 is the newest numpy 1.23

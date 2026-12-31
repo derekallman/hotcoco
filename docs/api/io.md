@@ -246,3 +246,74 @@ segmentation?, video_id?}` records into [`Predictions`](data.md#predictions).
 Raises `FileNotFoundError` for a missing file and `ValueError` for malformed
 JSON, non-finite scores or boxes, missing score or geometry, invalid masks,
 unknown `image_id`, or mismatched `video_id`.
+
+---
+
+## `load_ytvis`
+
+=== "Python"
+
+    ```python
+    io.load_ytvis(gt_json: str | os.PathLike[str]) -> Dataset
+    ```
+
+    | Parameter | Description |
+    |---|---|
+    | `gt_json` | Path to a YouTube-VIS ground-truth JSON file (`videos`, `categories`, `annotations`) |
+
+=== "Rust"
+
+    ```rust
+    io::load_ytvis(gt_json: &Path) -> Result<Dataset>
+    ```
+
+Loads YouTube-VIS video instance segmentation annotations into a
+sequence-backed [`Dataset`](data.md#dataset). Each video becomes a
+[`Sequence`](data.md#sequence) (`Sequence.id == video["id"]`, name taken from
+`video["name"]`, falling back to a unique `file_names[0]` folder prefix or
+`str(video["id"])`) with sequential 1-based frame `Image` ids and per-frame
+`Annotations` rows (`track_id = ann["id"]`, 1-based `frame_id`, `category_id`,
+`crowd`, masks from polygons or compressed/uncompressed RLE, `xywh`, and
+`areas`).
+
+Raises `FileNotFoundError` for a missing file, `TypeError` for a non-path
+argument, and `ValueError` for malformed JSON, missing required keys,
+missing/duplicate ids, unknown video or category references, zero-length videos,
+mismatched list lengths, empty tracks, duplicate `(track_id, frame_id)`,
+non-finite numbers, or invalid RLEs.
+
+---
+
+## `load_ytvis_predictions`
+
+=== "Python"
+
+    ```python
+    io.load_ytvis_predictions(
+        pred_json: str | os.PathLike[str],
+        *,
+        gt: Dataset | None = None,
+    ) -> Predictions
+    ```
+
+    | Parameter | Description |
+    |---|---|
+    | `pred_json` | Path to a YouTube-VIS predictions JSON array |
+    | `gt` | Optional ground-truth `Dataset`. When provided, resolves `video_id` by `Sequence.id`, validates track length against `seq.num_frames`, fills missing canvas sizes for polygons/uncompressed RLE, and populates `sequence_names` and `image_ids` |
+
+=== "Rust"
+
+    ```rust
+    io::load_ytvis_predictions(pred_json: &Path, gt: Option<&Dataset>) -> Result<Predictions>
+    ```
+
+Reads a JSON array of `{video_id, category_id, score, segmentations?, bboxes?}`
+track entries into [`Predictions`](data.md#predictions), synthesizing 1-based
+`track_id`s (`1, 2, ...`) per track entry and expanding non-null frames into
+rows. When `gt` is `None`, populates `sequence_ids` and `frame_ids`.
+
+Raises `FileNotFoundError` for a missing file, `TypeError` for an invalid path
+or non-`Dataset` `gt`, and `ValueError` for malformed JSON, missing or
+non-finite `score`, missing both `segmentations` and `bboxes`, tracks with zero
+non-null frames, length mismatches, unknown `video_id` (when `gt` is passed),
+non-finite boxes, or invalid masks.

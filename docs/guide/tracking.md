@@ -241,6 +241,55 @@ Key TrackEval TAO details matched by hotcoco:
 - **Per-track validation.** Duplicate `track_id` values within one frame and
   missing prediction scores raise `ValueError`.
 
+## Evaluate YouTube-VIS JSON
+
+YouTube-VIS evaluates video-level instance segmentation masks (default
+`geometry="mask"`) and bounding boxes (`geometry="box"`). Load the JSON files
+through [`hotcoco.io`](../api/io.md#load_ytvis) and pass the sequence-backed
+`Dataset` and `Predictions` to `TrackingEval("YouTubeVIS")`:
+
+```python
+from hotcoco import io
+from hotcoco.tracking import TrackingEval
+
+gt = io.load_ytvis("ytvis_train.json")
+pred = io.load_ytvis_predictions("ytvis_predictions.json", gt=gt)
+
+# YouTube-VIS masks (default geometry="mask")
+ev = TrackingEval("YouTubeVIS")
+ev.update_dataset(gt, pred)
+report = ev.compute()
+report.metrics["TrackAP"]
+
+# Box geometry (when annotations and predictions carry bboxes)
+ev_box = TrackingEval("YouTubeVIS", geometry="box")
+ev_box.update_dataset(gt, pred)
+box_report = ev_box.compute()
+```
+
+`TrackingEval("YouTubeVIS")` rejects array `update()` and folder
+`update_folders()` with `ValueError`; feed sequences via `update_dataset` or
+`update_sequence` (combined with `merge()`).
+
+`report.metrics` adds `TrackAP`, `TrackAP50`, `TrackAP75`, `TrackAPs`,
+`TrackAPm`, `TrackAPl`, `TrackAR1`, and `TrackAR10` (`None` when uncomputed;
+omitted from `per_class`), and `report.provenance` is `"parity_verified"` for
+both mask and box geometry. Key TrackEval YouTube-VIS rules matched by hotcoco:
+
+- **All categories and frames evaluated.** Unlike TAO, every category in
+  `categories` is evaluated (empty GT classes score `HOTA = 0.0` and omit
+  `TrackMAP` entries in `per_class`) and frames with no ground truth are kept
+  for HOTA, CLEAR, and Identity.
+- **`TrackMAP` configuration.** Disables time ranges
+  (`USE_TIME_RANGES = False`), uses COCO area ranges (`[0, 32²]`, `[32², 96²]`,
+  `[96², 1e5²]`), caps `MAX_DETECTIONS` at `0` for AP, `1` for `TrackAR1`, and
+  `10` for `TrackAR10`, and treats `iscrowd = 1` GT tracks as 1-to-1 ignore
+  regions in `TrackMAP`.
+- **1-based prediction track IDs (deliberate difference from TrackEval).**
+  TrackEval initializes `global_tid_counter = 0`, which lets prediction track
+  `0` double-match in `TrackMAP`. `hotcoco.io.load_ytvis_predictions` assigns
+  1-based track IDs so that bug cannot occur.
+
 ## Evaluate `Sequence` and `Dataset` objects
 
 For in-memory masks or boxes, build a [`Sequence`](../api/data.md#sequence)
@@ -406,15 +455,14 @@ a.compute()
 
 ## What is not covered yet
 
-The tracking family covers MOTChallenge 2D boxes, MOTS pixel masks, and
-TAO/BURST federated video tracking (loader-only — `Dataset.save()` and
-`Predictions.save()` warn and omit tracking metadata). Not in it yet:
+The tracking family covers MOTChallenge 2D boxes, MOTS pixel masks,
+TAO/BURST federated video tracking, and YouTube-VIS (loader-only —
+`Dataset.save()` and `Predictions.save()` warn and omit tracking metadata). Not
+in it yet:
 
-- **YouTube-VIS JSON.**
 - **KITTI (`KittiMOTS` 0-based frames), BDD100K, and the other TrackEval
   datasets**, each of which has its own clean-up rules.
 - **VACE, IDEucl, and J&F.**
-- **A CLI subcommand.** `coco` and `coco-eval` have none for tracking.
 
 The [roadmap](https://github.com/derekallman/hotcoco/blob/main/ROADMAP.md)
 has what comes next.
@@ -424,7 +472,7 @@ has what comes next.
 Every field TrackEval's HOTA, CLEAR, Identity, Count, and TrackMAP metrics
 report — per threshold, per sequence, and combined — is compared with
 TrackEval's own output on synthetic MOTChallenge box sequences, MOTS mask
-sequences, and TAO/BURST video sequences built to exercise each rule on this
-page, and every number matches to the bit. There is no run on real MOT17,
-MOTSChallenge, or TAO/BURST data yet.
+sequences, TAO/BURST video sequences, and YouTube-VIS mask/box sequences built
+to exercise each rule on this page, and every number matches to the bit. There
+is no run on real MOT17, MOTSChallenge, TAO/BURST, or YouTube-VIS data yet.
 [Tracking parity](../benchmarks.md#tracking) has what is compared and how.

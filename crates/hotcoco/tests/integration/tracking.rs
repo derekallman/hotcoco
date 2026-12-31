@@ -1903,3 +1903,1133 @@ fn tao_unnamed_class_name_and_empty_gt_readers() {
     let rep = ev.report().expect("report");
     assert!(rep.per_class.contains_key("cat_7"));
 }
+
+#[test]
+fn ytvis_benchmark_parsing_and_rejected_entry_points() {
+    use hotcoco::tracking::TrackingGeometry;
+
+    assert_eq!(Benchmark::YouTubeVis.as_str(), "YouTubeVIS");
+    assert_eq!(
+        Benchmark::YouTubeVis.default_geometry(),
+        TrackingGeometry::Mask
+    );
+    for spelling in [
+        "YouTubeVIS",
+        "youtubevis",
+        "youtube_vis",
+        "youtube-vis",
+        "ytvis",
+        "YTVIS",
+    ] {
+        assert_eq!(
+            spelling.parse::<Benchmark>().expect("parse"),
+            Benchmark::YouTubeVis
+        );
+    }
+
+    let mut ev = TrackingEval::new(Some(Benchmark::YouTubeVis), 0.5, 0.5).expect("new");
+    assert_eq!(ev.geometry(), TrackingGeometry::Mask);
+    assert!(matches!(
+        ev.update("s1", &[], 0, &[], 0, 1),
+        Err(Error::InvalidInput(ref msg)) if msg.contains("YouTubeVIS")
+    ));
+    let mut ev_box =
+        TrackingEval::with_geometry(Some(Benchmark::YouTubeVis), TrackingGeometry::Box, 0.5, 0.5)
+            .expect("new box");
+    assert!(matches!(
+        ev_box.update("s1", &[], 0, &[], 0, 1),
+        Err(Error::InvalidInput(ref msg)) if msg.contains("YouTubeVIS")
+    ));
+    let dir = tempfile::tempdir().expect("tempdir");
+    assert!(matches!(
+        ev.update_folders(dir.path(), dir.path(), None),
+        Err(Error::InvalidInput(ref msg)) if msg.contains("YouTubeVIS")
+    ));
+    assert!(matches!(
+        ev_box.update_folders(dir.path(), dir.path(), None),
+        Err(Error::InvalidInput(ref msg)) if msg.contains("YouTubeVIS")
+    ));
+}
+
+#[test]
+fn ytvis_loaders_schema_naming_and_error_kinds() {
+    use hotcoco::io::{load_ytvis, load_ytvis_predictions};
+    use hotcoco::tracking::TrackingGeometry;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let missing_path = dir.path().join("does_not_exist.json");
+    assert!(matches!(
+        load_ytvis(&missing_path),
+        Err(Error::Io(source)) if source.kind() == std::io::ErrorKind::NotFound
+    ));
+    assert!(matches!(
+        load_ytvis_predictions(&missing_path, None),
+        Err(Error::Io(source)) if source.kind() == std::io::ErrorKind::NotFound
+    ));
+
+    // Malformed / missing top-level keys -> Error::Json.
+    let bad_json = dir.path().join("bad.json");
+    std::fs::write(&bad_json, r#"{"videos": [], "categories": []}"#).expect("write");
+    assert!(matches!(load_ytvis(&bad_json), Err(Error::Json(_))));
+
+    // Naming precedence + length-only video + compressed/uncompressed/polygon + sparse cols.
+    let encode_rect = |h: u32, w: u32, x0: u32, y0: u32, x1: u32, y1: u32| {
+        let mut buf = vec![0u8; (h * w) as usize];
+        for x in x0..x1 {
+            for y in y0..y1 {
+                buf[(x * h + y) as usize] = 1;
+            }
+        }
+        hotcoco::mask::encode(&buf, h, w).expect("encode")
+    };
+    let rle_a = encode_rect(10, 10, 0, 0, 4, 4);
+    let rle_a_str = hotcoco::mask::rle_to_string(&rle_a);
+    let gt_json = dir.path().join("gt.json");
+    let gt_payload = serde_json::json!({
+        "info": {"description": "ytvis test"},
+        "categories": [
+            {"id": 1, "name": "person"},
+            {"id": 2, "name": "dog"}
+        ],
+        "videos": [
+            // Explicit name overrides folder prefix; video id 10 preserved.
+            {"id": 10, "name": "custom/vid", "file_names": ["dup_dir/00.jpg", "dup_dir/01.jpg"], "width": 10, "height": 10},
+            // Unique folder prefix "unique_clip" becomes sequence name.
+            {"id": 20, "file_names": ["unique_clip/00.jpg", "unique_clip/01.jpg"], "length": 2, "width": 10, "height": 10},
+            // Colliding folder prefix "shared" -> falls back to video.id ("30", "31").
+            {"id": 30, "file_names": ["shared/00.jpg"], "width": 10, "height": 10},
+            {"id": 31, "file_names": ["shared/01.jpg"], "width": 10, "height": 10},
+            // Length without file_names works.
+            {"id": 40, "length": 1, "width": 10, "height": 10}
+        ],
+        "annotations": [
+            // Compressed RLE + bboxes + areas on video 10
+            {
+                "id": 101,
+                "video_id": 10,
+                "category_id": 1,
+                "iscrowd": 0,
+                "bboxes": [[0.0, 0.0, 4.0, 4.0], null],
+                "areas": [16.0, null],
+                "segmentations": [{"size": [10, 10], "counts": rle_a_str}, null]
+            },
+            // Polygon without bboxes or areas on video 20 (tests dataset-wide sparse cols)
+            {
+                "id": 102,
+                "video_id": 20,
+                "category_id": 2,
+                "iscrowd": 0,
+                "segmentations": [null, [[1.0, 1.0, 5.0, 1.0, 5.0, 5.0, 1.0, 5.0]]]
+            },
+            // Uncompressed RLE on video 30
+            {
+                "id": 103,
+                "video_id": 30,
+                "category_id": 1,
+                "iscrowd": 1,
+                "segmentations": [{"size": [10, 10], "counts": rle_a.counts}]
+            }
+        ]
+    });
+    std::fs::write(&gt_json, serde_json::to_string(&gt_payload).expect("ser")).expect("write");
+    let ds = load_ytvis(&gt_json).expect("load_ytvis");
+    assert!(ds.load_warnings().is_empty(), "no duplicate-id warnings");
+    let seqs = ds.sequences();
+    assert_eq!(seqs.len(), 5);
+    assert_eq!(seqs[0].id(), 10);
+    assert_eq!(seqs[0].name(), "custom/vid");
+    assert_eq!(seqs[1].id(), 20);
+    assert_eq!(seqs[1].name(), "unique_clip");
+    assert_eq!(seqs[2].id(), 30);
+    assert_eq!(seqs[2].name(), "30");
+    assert_eq!(seqs[3].id(), 31);
+    assert_eq!(seqs[3].name(), "31");
+    assert_eq!(seqs[4].id(), 40);
+    assert_eq!(seqs[4].name(), "40");
+    // ann.id stored in TRACK_ID, unique IDs synthesized in ID
+    assert_eq!(seqs[0].annotations().track_ids(), Some(&[101][..]));
+    assert_eq!(ds.annotations().ids(), Some(&[1, 2, 3][..]));
+    // Image ids sequential 1..=7 across all frames
+    let img_ids: Vec<u64> = ds.images().iter().map(hotcoco::data::Image::id).collect();
+    assert_eq!(img_ids, vec![1, 2, 3, 4, 5, 6, 7]);
+
+    // Predictions with gt=None route via (sequence_ids, frame_ids) and ignore extra video_id 999.
+    let pred_json = dir.path().join("pred.json");
+    let pred_payload = serde_json::json!([
+        {
+            "video_id": 10,
+            "category_id": 1,
+            "score": 0.9,
+            "segmentations": [{"size": [10, 10], "counts": rle_a_str}, null]
+        },
+        {
+            "video_id": 999,
+            "category_id": 1,
+            "score": 0.8,
+            "segmentations": [{"size": [10, 10], "counts": rle_a_str}]
+        }
+    ]);
+    std::fs::write(
+        &pred_json,
+        serde_json::to_string(&pred_payload).expect("ser"),
+    )
+    .expect("write");
+    let pred_no_gt = load_ytvis_predictions(&pred_json, None).expect("pred without gt");
+    assert_eq!(pred_no_gt.track_ids(), Some(&[1, 2][..]));
+    assert!(pred_no_gt.sequence_names().is_none());
+    assert!(pred_no_gt.image_ids().is_none());
+    assert_eq!(pred_no_gt.sequence_ids(), Some(&[10, 999][..]));
+
+    // update_dataset routes (sequence_ids, frame_ids) and preserves '/' in per_group!
+    let mut ev_no_gt = TrackingEval::with_geometry(
+        Some(Benchmark::YouTubeVis),
+        TrackingGeometry::Mask,
+        0.5,
+        0.5,
+    )
+    .expect("ev");
+    ev_no_gt
+        .update_dataset(&ds, &pred_no_gt)
+        .expect("update_dataset without gt");
+    let rep = ev_no_gt.report().expect("report");
+    assert!(rep.per_group.contains_key("custom/vid"));
+    assert!(!rep.per_group.contains_key("custom-vid"));
+
+    // update_sequence rejects pred whose sequence_id != seq.id() when sequence_names is absent.
+    let mut ev_seq = TrackingEval::new(Some(Benchmark::YouTubeVis), 0.5, 0.5).expect("ev");
+    assert!(matches!(
+        ev_seq.update_sequence(&seqs[0], &pred_no_gt),
+        Err(Error::InvalidInput(msg)) if msg.contains("sequence_id")
+    ));
+
+    // load_ytvis_predictions(..., Some(&ds)) rejects unknown video_id 999.
+    assert!(matches!(
+        load_ytvis_predictions(&pred_json, Some(&ds)),
+        Err(Error::InvalidInput(msg)) if msg.contains("999")
+    ));
+
+    // Invalid GT cases: missing ann.id, duplicate ann.id, zero/mismatched video length, zero geometry.
+    for bad_gt in [
+        serde_json::json!({
+            "categories": [{"id": 1, "name": "a"}],
+            "videos": [{"id": 1, "length": 1}],
+            "annotations": [{"video_id": 1, "category_id": 1, "bboxes": [[0,0,1,1]]}]
+        }),
+        serde_json::json!({
+            "categories": [{"id": 1, "name": "a"}],
+            "videos": [{"id": 1, "length": 1}],
+            "annotations": [
+                {"id": 5, "video_id": 1, "category_id": 1, "bboxes": [[0,0,1,1]]},
+                {"id": 5, "video_id": 1, "category_id": 1, "bboxes": [[0,0,1,1]]}
+            ]
+        }),
+        serde_json::json!({
+            "categories": [{"id": 1, "name": "a"}],
+            "videos": [{"id": 1, "file_names": ["a.jpg"], "length": 2}],
+            "annotations": []
+        }),
+        serde_json::json!({
+            "categories": [{"id": 1, "name": "a"}],
+            "videos": [{"id": 1}],
+            "annotations": []
+        }),
+        serde_json::json!({
+            "categories": [{"id": 1, "name": "a"}],
+            "videos": [{"id": 1, "length": 2}],
+            "annotations": [{"id": 1, "video_id": 1, "category_id": 1, "bboxes": [null, null]}]
+        }),
+    ] {
+        let p = dir.path().join("bad_gt.json");
+        std::fs::write(&p, serde_json::to_string(&bad_gt).expect("ser")).expect("write");
+        assert!(
+            matches!(load_ytvis(&p), Err(Error::InvalidInput(_))),
+            "expected InvalidInput for {bad_gt}"
+        );
+    }
+
+    // Invalid pred cases: missing geom, zero non-null frames, length mismatch vs gt.
+    for bad_pred in [
+        serde_json::json!([{"video_id": 10, "category_id": 1, "score": 0.9}]),
+        serde_json::json!([{"video_id": 10, "category_id": 1, "score": 0.9, "bboxes": [null, null]}]),
+        serde_json::json!([{"video_id": 10, "category_id": 1, "score": 0.9, "bboxes": [[0,0,1,1]]}]),
+    ] {
+        let p = dir.path().join("bad_pred.json");
+        std::fs::write(&p, serde_json::to_string(&bad_pred).expect("ser")).expect("write");
+        assert!(
+            matches!(
+                load_ytvis_predictions(&p, Some(&ds)),
+                Err(Error::InvalidInput(_))
+            ),
+            "expected InvalidInput for {bad_pred}"
+        );
+    }
+}
+
+#[test]
+fn ytvis_mask_and_box_eval_crowd_caps_sparse_and_error_rules() {
+    use hotcoco::BoxFormat;
+    use hotcoco::data::{Annotations, Classes, Masks, ObjectColumns, Predictions, Sequence};
+    use hotcoco::io::{load_ytvis, load_ytvis_predictions};
+    use hotcoco::report::Provenance;
+    use hotcoco::tracking::TrackingGeometry;
+    use hotcoco::types::Category;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let gt_json = dir.path().join("gt.json");
+    let pred_json = dir.path().join("pred.json");
+
+    // 1. Multi-class box + mask with crowd 1-to-1 ignore, TrackAR1 vs TrackAR10,
+    //    positive cols::AREA preference, and crowd-only class.
+    // Category 1 ("cat"): 2 normal small-area tracks (gt 1 & gt 2) + 1 crowd track (gt 3).
+    // Category 2 ("crowd_only"): 1 crowd track only (gt 4) + 1 matching DT.
+    // Category 3 ("empty_gt"): 0 GT tracks, 1 FP DT.
+    let make_rle = |x0: u32, y0: u32, w: u32, h: u32| {
+        let mut buf = vec![0u8; 40 * 40];
+        for x in x0..(x0 + w) {
+            for y in y0..(y0 + h) {
+                buf[(x * 40 + y) as usize] = 1;
+            }
+        }
+        hotcoco::mask::rle_to_string(&hotcoco::mask::encode(&buf, 40, 40).expect("encode"))
+    };
+    let r_gt1 = make_rle(0, 0, 5, 5);
+    let r_gt2 = make_rle(10, 10, 5, 5);
+    let r_gt3 = make_rle(20, 20, 5, 5);
+    let r_gt4 = make_rle(30, 30, 5, 5);
+
+    let gt_payload = serde_json::json!({
+        "categories": [
+            {"id": 1, "name": "cat"},
+            {"id": 2, "name": "crowd_only"},
+            {"id": 3, "name": "empty_gt"}
+        ],
+        "videos": [
+            {"id": 1, "file_names": ["v1/0.jpg", "v1/1.jpg"], "width": 40, "height": 40}
+        ],
+        "annotations": [
+            {
+                "id": 1, "video_id": 1, "category_id": 1, "iscrowd": 0,
+                "bboxes": [[0.0, 0.0, 5.0, 5.0], [0.0, 0.0, 5.0, 5.0]],
+                "areas": [25.0, 0.0],
+                "segmentations": [{"size": [40, 40], "counts": r_gt1}, {"size": [40, 40], "counts": r_gt1}]
+            },
+            {
+                "id": 2, "video_id": 1, "category_id": 1, "iscrowd": 0,
+                "bboxes": [[10.0, 10.0, 5.0, 5.0], null],
+                "areas": [25.0, null],
+                "segmentations": [{"size": [40, 40], "counts": r_gt2}, null]
+            },
+            {
+                "id": 3, "video_id": 1, "category_id": 1, "iscrowd": 1,
+                "bboxes": [[20.0, 20.0, 5.0, 5.0], null],
+                "areas": [25.0, null],
+                "segmentations": [{"size": [40, 40], "counts": r_gt3}, null]
+            },
+            {
+                "id": 4, "video_id": 1, "category_id": 2, "iscrowd": 1,
+                "bboxes": [[30.0, 30.0, 5.0, 5.0], null],
+                "areas": [25.0, null],
+                "segmentations": [{"size": [40, 40], "counts": r_gt4}, null]
+            }
+        ]
+    });
+    let pred_payload = serde_json::json!([
+        // Matches crowd gt 3 first (ignored 1-to-1)
+        {
+            "video_id": 1, "category_id": 1, "score": 0.99,
+            "bboxes": [[20.0, 20.0, 5.0, 5.0], null],
+            "segmentations": [{"size": [40, 40], "counts": r_gt3}, null]
+        },
+        // Also matches crowd gt 3 -> crowd already taken, so this is FP!
+        {
+            "video_id": 1, "category_id": 1, "score": 0.95,
+            "bboxes": [[20.0, 20.0, 5.0, 5.0], null],
+            "segmentations": [{"size": [40, 40], "counts": r_gt3}, null]
+        },
+        // Matches gt 1 -> TP
+        {
+            "video_id": 1, "category_id": 1, "score": 0.90,
+            "bboxes": [[0.0, 0.0, 5.0, 5.0], [0.0, 0.0, 5.0, 5.0]],
+            "segmentations": [{"size": [40, 40], "counts": r_gt1}, {"size": [40, 40], "counts": r_gt1}]
+        },
+        // Matches gt 2 -> TP
+        {
+            "video_id": 1, "category_id": 1, "score": 0.80,
+            "bboxes": [[10.0, 10.0, 5.0, 5.0], null],
+            "segmentations": [{"size": [40, 40], "counts": r_gt2}, null]
+        },
+        // Matches crowd-only gt 4
+        {
+            "video_id": 1, "category_id": 2, "score": 0.90,
+            "bboxes": [[30.0, 30.0, 5.0, 5.0], null],
+            "segmentations": [{"size": [40, 40], "counts": r_gt4}, null]
+        },
+        // Empty-GT category 3 FP
+        {
+            "video_id": 1, "category_id": 3, "score": 0.90,
+            "bboxes": [[0.0, 0.0, 5.0, 5.0], null],
+            "segmentations": [{"size": [40, 40], "counts": r_gt1}, null]
+        }
+    ]);
+    std::fs::write(&gt_json, serde_json::to_string(&gt_payload).expect("ser")).expect("write");
+    std::fs::write(
+        &pred_json,
+        serde_json::to_string(&pred_payload).expect("ser"),
+    )
+    .expect("write");
+
+    let gt = load_ytvis(&gt_json).expect("gt");
+    let pred = load_ytvis_predictions(&pred_json, Some(&gt)).expect("pred");
+
+    for geom in [TrackingGeometry::Mask, TrackingGeometry::Box] {
+        let mut ev =
+            TrackingEval::with_geometry(Some(Benchmark::YouTubeVis), geom, 0.5, 0.5).expect("ev");
+        ev.update_dataset(&gt, &pred).expect("update");
+        let rep = ev.report().expect("report");
+        assert_eq!(rep.provenance, Provenance::ParityVerified);
+        assert_eq!(rep.deviations, Vec::<String>::new());
+        assert_eq!(rep.params["geometry"], geom.as_str());
+        // Only category 1 ("cat") has non-crowd GT tracks, so combined TrackAP equals cat's TrackAP.
+        // In cat: sorted DTs = [crowd-ignored, FP, TP, TP].
+        // Cumulative precision at TP1 = 1 / (1 + 1) = 0.5, at TP2 = 2 / (1 + 2) = 2/3.
+        // Right-to-left envelope = [2/3, 2/3], so AP = 2 / 3 (within eps).
+        let expected_ap = (2.0 / (3.0 + f64::EPSILON)) * 1.0;
+        let got_ap = rep.metrics["TrackAP"].expect("TrackAP");
+        assert!(
+            (got_ap - expected_ap).abs() < 1e-12,
+            "{geom:?}: got {got_ap}, expected {expected_ap}"
+        );
+        // TrackAR1: cap=1 takes only score=0.99 (crowd-ignored) -> 0 TPs -> TrackAR1 = 0.0!
+        assert_eq!(rep.metrics["TrackAR1"], Some(0.0));
+        // TrackAR10: all DTs considered -> both gt 1 & gt 2 matched -> TrackAR10 = 1.0!
+        assert_eq!(rep.metrics["TrackAR10"], Some(1.0));
+        // Only area_s is populated; area_m and area_l are None in Report.metrics and omitted from per_class.
+        assert_eq!(rep.metrics["TrackAPm"], None);
+        assert_eq!(rep.metrics["TrackAPl"], None);
+        assert!(!rep.per_class["cat"].contains_key("TrackAPm"));
+        assert!(!rep.per_class["cat"].contains_key("TrackAPl"));
+        // Crowd-only and empty-GT categories are evaluated and omit uncomputed TrackMAP keys in per_class.
+        assert!(rep.per_class.contains_key("crowd_only"));
+        assert!(rep.per_class.contains_key("empty_gt"));
+        assert!(!rep.per_class["crowd_only"].contains_key("TrackAP"));
+        assert!(!rep.per_class["empty_gt"].contains_key("TrackAP"));
+        // Report summary includes the TrackMAP table.
+        assert!(rep.summary.iter().any(|l| l == "TrackMAP"));
+
+        // Serde round-trip preserves exact report.
+        let bytes = serde_json::to_vec(&ev).expect("ser");
+        let rt: TrackingEval = serde_json::from_slice(&bytes).expect("de");
+        assert_eq!(rt.report().expect("rt").metrics, rep.metrics);
+    }
+
+    // 2. Single-class YouTubeVIS report also attaches TrackAP* metrics and params["geometry"].
+    let classes_1 = Classes::from_categories(vec![Category {
+        id: 1,
+        name: "cat".to_owned(),
+        ..Default::default()
+    }])
+    .expect("c1");
+    let seq_1 = Sequence::new(
+        "s1",
+        2,
+        Annotations::from_columns(
+            ObjectColumns::new(vec![1, 1])
+                .boxes(
+                    vec![[0.0, 0.0, 5.0, 5.0], [10.0, 10.0, 5.0, 5.0]],
+                    BoxFormat::Xywh,
+                )
+                .frame_ids(vec![1, 2])
+                .track_ids(vec![1, 1])
+                .areas(vec![2000.0, 2000.0]),
+        )
+        .expect("anns"),
+    )
+    .expect("seq")
+    .with_classes(classes_1);
+    let pred_1 = Predictions::from_columns(
+        ObjectColumns::new(vec![1, 1])
+            .boxes(
+                vec![[0.0, 0.0, 5.0, 5.0], [10.0, 10.0, 5.0, 5.0]],
+                BoxFormat::Xywh,
+            )
+            .frame_ids(vec![1, 2])
+            .track_ids(vec![1, 1])
+            .scores(vec![0.9, 0.9]),
+    )
+    .expect("pred");
+    let mut ev_1 =
+        TrackingEval::with_geometry(Some(Benchmark::YouTubeVis), TrackingGeometry::Box, 0.5, 0.5)
+            .expect("ev_1");
+    ev_1.update_sequence(&seq_1, &pred_1).expect("u1");
+    let rep_1 = ev_1.report().expect("rep_1");
+    assert_eq!(rep_1.params["geometry"], "box");
+    assert!(rep_1.metrics["TrackAP"].expect("TrackAP") > 0.99);
+    assert_eq!(rep_1.metrics["TrackAPs"], None);
+    assert!(rep_1.metrics["TrackAPm"].expect("TrackAPm") > 0.99);
+    assert_eq!(rep_1.metrics["TrackAR1"], Some(1.0));
+    assert_eq!(rep_1.metrics["TrackAR10"], Some(1.0));
+
+    // 3. Sparse active geometry skipping vs error when zero active rows or bbox absent under Box.
+    // Track 1 has mask on frame 1 and bbox-only on frame 2 -> Mask skips frame 2 and succeeds;
+    // Box skips frame 1 and succeeds.
+    let sparse_gt = dir.path().join("sparse_gt.json");
+    let sparse_pred = dir.path().join("sparse_pred.json");
+    std::fs::write(
+        &sparse_gt,
+        serde_json::to_string(&serde_json::json!({
+            "categories": [{"id": 1, "name": "cat"}],
+            "videos": [{"id": 1, "length": 2, "width": 40, "height": 40}],
+            "annotations": [{
+                "id": 1, "video_id": 1, "category_id": 1,
+                "bboxes": [null, [0.0, 0.0, 5.0, 5.0]],
+                "segmentations": [{"size": [40, 40], "counts": r_gt1}, null]
+            }]
+        }))
+        .expect("ser"),
+    )
+    .expect("write");
+    std::fs::write(
+        &sparse_pred,
+        serde_json::to_string(&serde_json::json!([{
+            "video_id": 1, "category_id": 1, "score": 0.9,
+            "bboxes": [null, [0.0, 0.0, 5.0, 5.0]],
+            "segmentations": [{"size": [40, 40], "counts": r_gt1}, null]
+        }]))
+        .expect("ser"),
+    )
+    .expect("write");
+    let s_gt = load_ytvis(&sparse_gt).expect("sparse gt");
+    let s_pred = load_ytvis_predictions(&sparse_pred, Some(&s_gt)).expect("sparse pred");
+    for geom in [TrackingGeometry::Mask, TrackingGeometry::Box] {
+        let mut ev_s =
+            TrackingEval::with_geometry(Some(Benchmark::YouTubeVis), geom, 0.5, 0.5).expect("ev");
+        ev_s.update_dataset(&s_gt, &s_pred).expect("sparse eval");
+        assert!(ev_s.report().expect("rep").metrics["TrackAP"].expect("ap") > 0.99);
+    }
+
+    // Mask-only dataset evaluated under Box errors (never silently derives boxes from masks).
+    let mask_only_gt = dir.path().join("mask_only_gt.json");
+    std::fs::write(
+        &mask_only_gt,
+        serde_json::to_string(&serde_json::json!({
+            "categories": [{"id": 1, "name": "cat"}],
+            "videos": [{"id": 1, "length": 1, "width": 40, "height": 40}],
+            "annotations": [{
+                "id": 1, "video_id": 1, "category_id": 1,
+                "segmentations": [{"size": [40, 40], "counts": r_gt1}]
+            }]
+        }))
+        .expect("ser"),
+    )
+    .expect("write");
+    let mo_gt = load_ytvis(&mask_only_gt).expect("mask only gt");
+    let mask_only_pred = dir.path().join("mask_only_pred.json");
+    std::fs::write(
+        &mask_only_pred,
+        serde_json::to_string(&serde_json::json!([{
+            "video_id": 1, "category_id": 1, "score": 0.9,
+            "segmentations": [{"size": [40, 40], "counts": r_gt1}]
+        }]))
+        .expect("ser"),
+    )
+    .expect("write");
+    let mo_pred = load_ytvis_predictions(&mask_only_pred, Some(&mo_gt)).expect("mask only pred");
+    let mut ev_mo =
+        TrackingEval::with_geometry(Some(Benchmark::YouTubeVis), TrackingGeometry::Box, 0.5, 0.5)
+            .expect("ev");
+    assert!(matches!(
+        ev_mo.update_dataset(&mo_gt, &mo_pred),
+        Err(Error::InvalidInput(msg)) if msg.contains("no boxes")
+    ));
+
+    // Track with zero active rows for active geometry errors.
+    let zero_active_gt = dir.path().join("zero_active_gt.json");
+    std::fs::write(
+        &zero_active_gt,
+        serde_json::to_string(&serde_json::json!({
+            "categories": [{"id": 1, "name": "cat"}],
+            "videos": [{"id": 1, "length": 2, "width": 40, "height": 40}],
+            "annotations": [
+                {
+                    "id": 1, "video_id": 1, "category_id": 1,
+                    "bboxes": [[0.0, 0.0, 5.0, 5.0], null],
+                    "segmentations": [{"size": [40, 40], "counts": r_gt1}, null]
+                },
+                {
+                    "id": 2, "video_id": 1, "category_id": 1,
+                    "bboxes": [[10.0, 10.0, 5.0, 5.0], null],
+                    "segmentations": [null, null]
+                }
+            ]
+        }))
+        .expect("ser"),
+    )
+    .expect("write");
+    let za_gt = load_ytvis(&zero_active_gt).expect("za gt");
+    let mut ev_za = TrackingEval::with_geometry(
+        Some(Benchmark::YouTubeVis),
+        TrackingGeometry::Mask,
+        0.5,
+        0.5,
+    )
+    .expect("ev");
+    assert!(matches!(
+        ev_za.update_dataset(&za_gt, &s_pred),
+        Err(Error::InvalidInput(msg)) if msg.contains("zero active mask rows")
+    ));
+
+    // Manually constructed Sequence with crowd=true and missing track_id is rejected.
+    let dir_mots = dir.path().join("mots_seq");
+    let seq_dir = dir_mots.join("m1");
+    std::fs::create_dir_all(seq_dir.join("gt")).expect("mkdir");
+    std::fs::write(
+        seq_dir.join("seqinfo.ini"),
+        "[Sequence]\nname=m1\nimWidth=4\nimHeight=4\nseqLength=1\n",
+    )
+    .expect("ini");
+    let rle_4 =
+        hotcoco::mask::rle_to_string(&hotcoco::mask::encode(&[1u8; 16], 4, 4).expect("rle"));
+    std::fs::write(
+        seq_dir.join("gt").join("gt.txt"),
+        format!("1 -1 10 4 4 {rle_4}\n"),
+    )
+    .expect("gt");
+    let mots_ds = hotcoco::io::load_mots(&dir_mots, None).expect("load_mots");
+    let mots_seq = &mots_ds.sequences()[0];
+    let empty_mask_pred = Predictions::from_columns(
+        ObjectColumns::new(vec![])
+            .masks(Masks::new())
+            .frame_ids(vec![])
+            .track_ids(vec![])
+            .scores(vec![]),
+    )
+    .expect("empty");
+    let mut ev_crowd_tid = TrackingEval::new(Some(Benchmark::YouTubeVis), 0.5, 0.5).expect("ev");
+    assert!(matches!(
+        ev_crowd_tid.update_sequence(mots_seq, &empty_mask_pred),
+        Err(Error::InvalidInput(msg)) if msg.contains("missing track_id")
+    ));
+}
+
+#[test]
+fn ytvis_positive_area_excludes_zero_frames() {
+    use hotcoco::BoxFormat;
+    use hotcoco::data::{Annotations, Classes, ObjectColumns, Predictions, Sequence};
+    use hotcoco::tracking::TrackingGeometry;
+    use hotcoco::types::Category;
+
+    // GT without an `areas` column and DT both have one frame of area 2000 (medium)
+    // and one frame of area 0. Averaging the zero would give 1000 (small).
+    let classes = Classes::from_categories(vec![Category {
+        id: 1,
+        name: "obj".to_owned(),
+        ..Default::default()
+    }])
+    .expect("classes");
+    let gt_anns = Annotations::from_columns(
+        ObjectColumns::new(vec![1, 1])
+            .boxes(
+                vec![[0.0, 0.0, 40.0, 50.0], [0.0, 0.0, 0.0, 0.0]],
+                BoxFormat::Xywh,
+            )
+            .frame_ids(vec![1, 2])
+            .track_ids(vec![1, 1]),
+    )
+    .expect("gt_anns");
+    let seq = Sequence::new("v1", 2, gt_anns)
+        .expect("seq")
+        .with_classes(classes.clone());
+
+    let pred = Predictions::from_columns(
+        ObjectColumns::new(vec![1, 1])
+            .boxes(
+                vec![[0.0, 0.0, 40.0, 50.0], [0.0, 0.0, 0.0, 0.0]],
+                BoxFormat::Xywh,
+            )
+            .frame_ids(vec![1, 2])
+            .track_ids(vec![10, 10])
+            .scores(vec![0.9, 0.9]),
+    )
+    .expect("pred");
+
+    let mut ev =
+        TrackingEval::with_geometry(Some(Benchmark::YouTubeVis), TrackingGeometry::Box, 0.5, 0.5)
+            .expect("ev");
+    ev.update_sequence(&seq, &pred).expect("update");
+    let rep = ev.report().expect("report");
+    assert_eq!(rep.metrics["TrackAPs"], None);
+    assert!(rep.metrics["TrackAPm"].expect("TrackAPm") > 0.99);
+    assert_eq!(rep.metrics["TrackAPl"], None);
+
+    // Also verify DT-side zero-area frame exclusion against a medium-area GT track.
+    let gt_med_only = Annotations::from_columns(
+        ObjectColumns::new(vec![1])
+            .boxes(vec![[0.0, 0.0, 40.0, 50.0]], BoxFormat::Xywh)
+            .frame_ids(vec![1])
+            .track_ids(vec![1]),
+    )
+    .expect("gt_med_only");
+    let seq_med = Sequence::new("v1", 2, gt_med_only)
+        .expect("seq_med")
+        .with_classes(classes);
+    let pred_dt_zero = Predictions::from_columns(
+        ObjectColumns::new(vec![1, 1])
+            .boxes(
+                vec![[0.0, 0.0, 40.0, 50.0], [10.0, 10.0, 0.0, 0.0]],
+                BoxFormat::Xywh,
+            )
+            .frame_ids(vec![1, 2])
+            .track_ids(vec![10, 10])
+            .scores(vec![0.9, 0.9]),
+    )
+    .expect("pred_dt_zero");
+    let mut ev_dt =
+        TrackingEval::with_geometry(Some(Benchmark::YouTubeVis), TrackingGeometry::Box, 0.5, 0.5)
+            .expect("ev_dt");
+    ev_dt
+        .update_sequence(&seq_med, &pred_dt_zero)
+        .expect("update");
+    let rep_dt = ev_dt.report().expect("report");
+    assert_eq!(rep_dt.metrics["TrackAPs"], None);
+    assert!(rep_dt.metrics["TrackAPm"].expect("TrackAPm") > 0.99);
+}
+
+#[test]
+fn ytvis_constant_repeated_scores_preserve_exact_tie_break() {
+    use hotcoco::BoxFormat;
+    use hotcoco::data::{Annotations, Classes, ObjectColumns, Predictions, Sequence};
+    use hotcoco::tracking::TrackingGeometry;
+    use hotcoco::types::Category;
+
+    // (0.1 + 0.1 + 0.1) / 3.0 == 0.10000000000000002 > 0.1 in IEEE-754.
+    // Preserving the constant score verbatim keeps TP (track 1, len 1) ahead of
+    // FP (track 2, len 3) in stable insertion order.
+    let classes = Classes::from_categories(vec![Category {
+        id: 1,
+        name: "obj".to_owned(),
+        ..Default::default()
+    }])
+    .expect("classes");
+    let gt_anns = Annotations::from_columns(
+        ObjectColumns::new(vec![1])
+            .boxes(vec![[0.0, 0.0, 20.0, 20.0]], BoxFormat::Xywh)
+            .frame_ids(vec![1])
+            .track_ids(vec![1]),
+    )
+    .expect("gt_anns");
+    let seq = Sequence::new("v1", 3, gt_anns)
+        .expect("seq")
+        .with_classes(classes);
+
+    let pred = Predictions::from_columns(
+        ObjectColumns::new(vec![1, 1, 1, 1])
+            .boxes(
+                vec![
+                    [0.0, 0.0, 20.0, 20.0],
+                    [100.0, 100.0, 10.0, 10.0],
+                    [100.0, 100.0, 10.0, 10.0],
+                    [100.0, 100.0, 10.0, 10.0],
+                ],
+                BoxFormat::Xywh,
+            )
+            .frame_ids(vec![1, 1, 2, 3])
+            .track_ids(vec![1, 2, 2, 2])
+            .scores(vec![0.1, 0.1, 0.1, 0.1]),
+    )
+    .expect("pred");
+
+    let mut ev =
+        TrackingEval::with_geometry(Some(Benchmark::YouTubeVis), TrackingGeometry::Box, 0.5, 0.5)
+            .expect("ev");
+    ev.update_sequence(&seq, &pred).expect("update");
+    let rep = ev.report().expect("report");
+    assert!(rep.metrics["TrackAP50"].expect("TrackAP50") > 0.99);
+    assert_eq!(rep.metrics["TrackAR1"], Some(1.0));
+}
+
+#[test]
+fn ytvis_predicted_only_class_survives_merge_both_orders() {
+    use hotcoco::BoxFormat;
+    use hotcoco::data::{Annotations, Classes, ObjectColumns, Predictions, Sequence};
+    use hotcoco::tracking::TrackingGeometry;
+    use hotcoco::types::Category;
+
+    // Sequence 1 has no listed classes and no GT, only a cat=2 FP prediction.
+    let seq1 = Sequence::new(
+        "v1",
+        1,
+        Annotations::from_columns(
+            ObjectColumns::new(vec![])
+                .boxes(vec![], BoxFormat::Xywh)
+                .frame_ids(vec![])
+                .track_ids(vec![]),
+        )
+        .expect("empty_gt"),
+    )
+    .expect("seq1");
+    let pred1 = Predictions::from_columns(
+        ObjectColumns::new(vec![2])
+            .boxes(vec![[10.0, 10.0, 20.0, 20.0]], BoxFormat::Xywh)
+            .frame_ids(vec![1])
+            .track_ids(vec![1])
+            .scores(vec![0.8]),
+    )
+    .expect("pred1");
+
+    // Sequence 2 has GT cat=2 and no predictions.
+    let classes2 = Classes::from_categories(vec![Category {
+        id: 2,
+        name: "cat".to_owned(),
+        ..Default::default()
+    }])
+    .expect("classes");
+    let seq2 = Sequence::new(
+        "v2",
+        1,
+        Annotations::from_columns(
+            ObjectColumns::new(vec![2])
+                .boxes(vec![[0.0, 0.0, 20.0, 20.0]], BoxFormat::Xywh)
+                .frame_ids(vec![1])
+                .track_ids(vec![1]),
+        )
+        .expect("gt2"),
+    )
+    .expect("seq2")
+    .with_classes(classes2);
+    let pred2 = Predictions::from_columns(
+        ObjectColumns::new(vec![])
+            .boxes(vec![], BoxFormat::Xywh)
+            .frame_ids(vec![])
+            .track_ids(vec![])
+            .scores(vec![]),
+    )
+    .expect("pred2");
+
+    let mut ev1 =
+        TrackingEval::with_geometry(Some(Benchmark::YouTubeVis), TrackingGeometry::Box, 0.5, 0.5)
+            .expect("ev1");
+    ev1.update_sequence(&seq1, &pred1).expect("u1");
+    let mut ev2 =
+        TrackingEval::with_geometry(Some(Benchmark::YouTubeVis), TrackingGeometry::Box, 0.5, 0.5)
+            .expect("ev2");
+    ev2.update_sequence(&seq2, &pred2).expect("u2");
+
+    let mut merged_12 = ev1.clone();
+    merged_12.merge(&ev2).expect("merge 1<-2");
+    let mut merged_21 = ev2.clone();
+    merged_21.merge(&ev1).expect("merge 2<-1");
+
+    let rep_12 = merged_12.report().expect("rep_12");
+    let rep_21 = merged_21.report().expect("rep_21");
+    assert_eq!(rep_12.metrics["CLR_FP"], Some(1.0));
+    assert_eq!(rep_12.metrics["Dets"], Some(1.0));
+    assert_eq!(rep_12.metrics["CLR_FP"], rep_21.metrics["CLR_FP"]);
+    assert_eq!(rep_12.metrics["Dets"], rep_21.metrics["Dets"]);
+    assert_eq!(rep_12.metrics["TrackAP"], rep_21.metrics["TrackAP"]);
+}
+
+#[test]
+fn load_ytvis_sequence_name_collisions() {
+    use hotcoco::data::Sequence;
+    use hotcoco::io::load_ytvis;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+
+    // 1. Duplicate explicit video.name is rejected.
+    let dup_explicit = dir.path().join("dup_explicit.json");
+    std::fs::write(
+        &dup_explicit,
+        serde_json::to_string(&serde_json::json!({
+            "categories": [{"id": 1, "name": "cat"}],
+            "videos": [
+                {"id": 1, "name": "same", "length": 1, "width": 10, "height": 10},
+                {"id": 2, "name": "same", "length": 1, "width": 10, "height": 10}
+            ],
+            "annotations": []
+        }))
+        .expect("ser"),
+    )
+    .expect("write");
+    assert!(matches!(
+        load_ytvis(&dup_explicit),
+        Err(Error::InvalidInput(msg)) if msg.contains("duplicate video name")
+    ));
+
+    // 2. Folder prefix colliding with another video's fallback id.
+    let folder_vs_id = dir.path().join("folder_vs_id.json");
+    std::fs::write(
+        &folder_vs_id,
+        serde_json::to_string(&serde_json::json!({
+            "categories": [{"id": 1, "name": "cat"}],
+            "videos": [
+                {"id": 1, "file_names": ["2/000.jpg"], "width": 10, "height": 10},
+                {"id": 2, "file_names": ["000.jpg"], "width": 10, "height": 10}
+            ],
+            "annotations": []
+        }))
+        .expect("ser"),
+    )
+    .expect("write");
+    let ds2 = load_ytvis(&folder_vs_id).expect("folder_vs_id");
+    let names2: Vec<&str> = ds2.sequences().iter().map(Sequence::name).collect();
+    assert_eq!(names2.len(), 2);
+    assert_ne!(names2[0], names2[1]);
+    assert!(names2.contains(&"2"));
+
+    // 3. Explicit name colliding with another video's folder prefix.
+    let explicit_vs_folder = dir.path().join("explicit_vs_folder.json");
+    std::fs::write(
+        &explicit_vs_folder,
+        serde_json::to_string(&serde_json::json!({
+            "categories": [{"id": 1, "name": "cat"}],
+            "videos": [
+                {"id": 1, "name": "2", "length": 1, "width": 10, "height": 10},
+                {"id": 2, "file_names": ["2/000.jpg"], "width": 10, "height": 10}
+            ],
+            "annotations": []
+        }))
+        .expect("ser"),
+    )
+    .expect("write");
+    let ds3 = load_ytvis(&explicit_vs_folder).expect("explicit_vs_folder");
+    let names3: Vec<&str> = ds3.sequences().iter().map(Sequence::name).collect();
+    assert_eq!(names3, vec!["2", "video_2"]);
+}
+
+#[test]
+fn sequence_id_cross_checked_alongside_sequence_name_and_image_id() {
+    use hotcoco::BoxFormat;
+    use hotcoco::data::{Annotations, Classes, Dataset, ObjectColumns, Predictions, Sequence};
+    use hotcoco::tracking::TrackingGeometry;
+    use hotcoco::types::Category;
+
+    let classes = Classes::from_categories(vec![Category {
+        id: 1,
+        name: "obj".to_owned(),
+        ..Default::default()
+    }])
+    .expect("classes");
+    let seq = Sequence::new(
+        "v7",
+        1,
+        Annotations::from_columns(
+            ObjectColumns::new(vec![1])
+                .boxes(vec![[0.0, 0.0, 10.0, 10.0]], BoxFormat::Xywh)
+                .frame_ids(vec![1])
+                .track_ids(vec![1]),
+        )
+        .expect("gt"),
+    )
+    .expect("seq")
+    .with_classes(classes.clone());
+    let ds = Dataset::from_sequences(classes, vec![seq.clone()]).expect("ds");
+    let img_id = ds.sequences()[0].frames()[0].id();
+
+    // 1. update_sequence with matching sequence_names AND mismatched sequence_ids.
+    let pred_seq = Predictions::from_columns(
+        ObjectColumns::new(vec![1])
+            .boxes(vec![[0.0, 0.0, 10.0, 10.0]], BoxFormat::Xywh)
+            .sequence_names(vec!["v7".into()])
+            .sequence_ids(vec![999])
+            .frame_ids(vec![1])
+            .track_ids(vec![1])
+            .scores(vec![0.9]),
+    )
+    .expect("pred_seq");
+    let mut ev =
+        TrackingEval::with_geometry(Some(Benchmark::YouTubeVis), TrackingGeometry::Box, 0.5, 0.5)
+            .expect("ev");
+    assert!(matches!(
+        ev.update_sequence(&seq, &pred_seq),
+        Err(Error::InvalidInput(msg)) if msg.contains("sequence_id")
+    ));
+
+    // 2. update_dataset branch 1: matching sequence_names + frame_ids AND mismatched sequence_ids.
+    assert!(matches!(
+        ev.update_dataset(&ds, &pred_seq),
+        Err(Error::InvalidInput(msg)) if msg.contains("sequence_id")
+    ));
+
+    // 3. update_dataset branch 2: matching image_ids AND mismatched sequence_ids.
+    let pred_img = Predictions::from_columns(
+        ObjectColumns::new(vec![1])
+            .boxes(vec![[0.0, 0.0, 10.0, 10.0]], BoxFormat::Xywh)
+            .image_ids(vec![img_id])
+            .sequence_ids(vec![999])
+            .track_ids(vec![1])
+            .scores(vec![0.9]),
+    )
+    .expect("pred_img");
+    assert!(matches!(
+        ev.update_dataset(&ds, &pred_img),
+        Err(Error::InvalidInput(msg)) if msg.contains("sequence_id")
+    ));
+}
+
+#[test]
+fn polygon_without_canvas_size_errors_in_tao_and_ytvis() {
+    use hotcoco::io::{load_tao, load_tao_predictions, load_ytvis, load_ytvis_predictions};
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let poly = serde_json::json!([[0, 0, 10, 0, 10, 10, 0, 10]]);
+
+    let yt_gt = dir.path().join("yt_gt.json");
+    std::fs::write(
+        &yt_gt,
+        serde_json::to_string(&serde_json::json!({
+            "videos": [{"id": 1, "length": 1}],
+            "categories": [{"id": 1, "name": "cat"}],
+            "annotations": [{"id": 1, "video_id": 1, "category_id": 1, "segmentations": [poly]}]
+        }))
+        .expect("ser"),
+    )
+    .expect("write");
+    assert!(matches!(
+        load_ytvis(&yt_gt),
+        Err(Error::InvalidInput(msg)) if msg.contains("width and height")
+    ));
+
+    let yt_pred = dir.path().join("yt_pred.json");
+    std::fs::write(
+        &yt_pred,
+        serde_json::to_string(&serde_json::json!([
+            {"video_id": 1, "category_id": 1, "score": 0.9, "segmentations": [poly]}
+        ]))
+        .expect("ser"),
+    )
+    .expect("write");
+    assert!(matches!(
+        load_ytvis_predictions(&yt_pred, None),
+        Err(Error::InvalidInput(msg)) if msg.contains("width and height")
+    ));
+
+    let tao_gt = dir.path().join("tao_gt.json");
+    std::fs::write(
+        &tao_gt,
+        serde_json::to_string(&serde_json::json!({
+            "videos": [{"id": 1, "name": "v1"}],
+            "images": [{"id": 1, "video_id": 1, "frame_index": 0}],
+            "categories": [{"id": 1, "name": "cat"}],
+            "annotations": [{"id": 1, "image_id": 1, "category_id": 1, "track_id": 1, "segmentation": poly}]
+        }))
+        .expect("ser"),
+    )
+    .expect("write");
+    assert!(matches!(
+        load_tao(&tao_gt),
+        Err(Error::InvalidInput(msg)) if msg.contains("width and height")
+    ));
+
+    let tao_pred = dir.path().join("tao_pred.json");
+    std::fs::write(
+        &tao_pred,
+        serde_json::to_string(&serde_json::json!([
+            {"image_id": 1, "category_id": 1, "track_id": 1, "score": 0.9, "segmentation": poly}
+        ]))
+        .expect("ser"),
+    )
+    .expect("write");
+    assert!(matches!(
+        load_tao_predictions(&tao_pred, None),
+        Err(Error::InvalidInput(msg)) if msg.contains("width and height")
+    ));
+}
+
+#[test]
+fn ytvis_empty_polygon_segmentation_skipped_like_null() {
+    use hotcoco::io::{load_ytvis, load_ytvis_predictions};
+    use hotcoco::tracking::TrackingGeometry;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let poly = serde_json::json!([[0, 0, 10, 0, 10, 10, 0, 10]]);
+
+    // 1. Mask-only track with [poly, []] skips frame 2 completely.
+    let gt1 = dir.path().join("gt1.json");
+    let pred1 = dir.path().join("pred1.json");
+    std::fs::write(
+        &gt1,
+        serde_json::to_string(&serde_json::json!({
+            "videos": [{"id": 1, "width": 20, "height": 20, "length": 2}],
+            "categories": [{"id": 1, "name": "cat"}],
+            "annotations": [{"id": 1, "video_id": 1, "category_id": 1, "segmentations": [poly, []]}]
+        }))
+        .expect("ser"),
+    )
+    .expect("write");
+    std::fs::write(
+        &pred1,
+        serde_json::to_string(&serde_json::json!([
+            {"video_id": 1, "category_id": 1, "score": 0.9, "segmentations": [poly, []]}
+        ]))
+        .expect("ser"),
+    )
+    .expect("write");
+    let ds1 = load_ytvis(&gt1).expect("gt1");
+    let p1 = load_ytvis_predictions(&pred1, Some(&ds1)).expect("pred1");
+    let mut ev1 = TrackingEval::with_geometry(
+        Some(Benchmark::YouTubeVis),
+        TrackingGeometry::Mask,
+        0.5,
+        0.5,
+    )
+    .expect("ev1");
+    ev1.update_dataset(&ds1, &p1).expect("update1");
+    let rep1 = ev1.report().expect("rep1");
+    assert_eq!(rep1.metrics["HOTA"], Some(1.0));
+    let expected_ap = 1.0 / (1.0 + f64::EPSILON);
+    assert!(
+        (rep1.metrics["TrackAP50"].expect("TrackAP50") - expected_ap).abs() < 1e-15,
+        "TrackAP50: {:?}, expected ~{expected_ap}",
+        rep1.metrics["TrackAP50"]
+    );
+    assert_eq!(rep1.metrics["CLR_FP"], Some(0.0));
+    assert_eq!(rep1.metrics["Dets"], Some(1.0));
+    assert_eq!(rep1.metrics["GT_Dets"], Some(1.0));
+
+    // 2. Dual-geometry track with segmentations: [poly, []] and bboxes: [b1, b2]
+    //    keeps frame 2 for Box (Dets=2) and skips it for Mask (Dets=1).
+    let gt2 = dir.path().join("gt2.json");
+    let pred2 = dir.path().join("pred2.json");
+    std::fs::write(
+        &gt2,
+        serde_json::to_string(&serde_json::json!({
+            "videos": [{"id": 1, "width": 20, "height": 20, "length": 2}],
+            "categories": [{"id": 1, "name": "cat"}],
+            "annotations": [{
+                "id": 1, "video_id": 1, "category_id": 1,
+                "bboxes": [[0, 0, 10, 10], [2, 2, 10, 10]],
+                "segmentations": [poly, []]
+            }]
+        }))
+        .expect("ser"),
+    )
+    .expect("write");
+    std::fs::write(
+        &pred2,
+        serde_json::to_string(&serde_json::json!([{
+            "video_id": 1, "category_id": 1, "score": 0.9,
+            "bboxes": [[0, 0, 10, 10], [2, 2, 10, 10]],
+            "segmentations": [poly, []]
+        }]))
+        .expect("ser"),
+    )
+    .expect("write");
+    let ds2 = load_ytvis(&gt2).expect("gt2");
+    let p2 = load_ytvis_predictions(&pred2, Some(&ds2)).expect("pred2");
+
+    let mut ev_mask = TrackingEval::with_geometry(
+        Some(Benchmark::YouTubeVis),
+        TrackingGeometry::Mask,
+        0.5,
+        0.5,
+    )
+    .expect("ev_mask");
+    ev_mask.update_dataset(&ds2, &p2).expect("u_mask");
+    assert_eq!(ev_mask.report().expect("rm").metrics["Dets"], Some(1.0));
+
+    let mut ev_box =
+        TrackingEval::with_geometry(Some(Benchmark::YouTubeVis), TrackingGeometry::Box, 0.5, 0.5)
+            .expect("ev_box");
+    ev_box.update_dataset(&ds2, &p2).expect("u_box");
+    assert_eq!(ev_box.report().expect("rb").metrics["Dets"], Some(2.0));
+}

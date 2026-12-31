@@ -424,6 +424,31 @@ coco semantic eval --gt gtFine/val --pred preds/ --classes 19 --recursive \
 
 ---
 
+### `coco track`
+
+Evaluate multi-object tracking across MOT15–20, MOTS, TAO/BURST, and
+YouTube-VIS.
+
+| Flag | Description | Default |
+|------|-------------|---------|
+| `--benchmark BENCHMARK` | `MOT` (alias `MOT17`), `MOT15`, `MOT16`, `MOT17`, `MOT20`, `MOTS`, `TAO`, `YouTubeVIS`, or `none` | *required* |
+| `--gt PATH` | Ground-truth folder (`MOT15`–`20`, `MOTS`, `none`) or JSON file (`TAO`, `YouTubeVIS`) | *required* |
+| `--pred PATH` | Predictions folder (`MOT15`–`20`, `MOTS`, `none`) or JSON file (`TAO`, `YouTubeVIS`) | *required* |
+| `--geometry GEOM` | `box`, `bbox`, `mask`, or `segm` | `mask` for `MOTS` and `YouTubeVIS`, `box` otherwise |
+| `--seqmap PATH` | TrackEval seqmap file (folder benchmarks only; rejected on `TAO` and `YouTubeVIS`) | none |
+| `--clear-threshold THR` | IoU threshold for CLEAR matching | `0.5` |
+| `--identity-threshold THR` | IoU threshold for Identity matching | `0.5` |
+| `--json` | Write the report as JSON | off |
+
+```bash
+coco track --benchmark MOT17 --gt gt/MOT17-train --pred trackers/MyTracker/data
+coco track --benchmark MOTS --gt gt/mots/train --pred trackers/MyTracker/data
+coco track --benchmark TAO --gt tao_gt.json --pred tao_pred.json --json
+coco track --benchmark YouTubeVIS --gt ytvis_gt.json --pred ytvis_pred.json
+```
+
+---
+
 ### `coco convert`
 
 Convert between annotation formats. Supports COCO JSON ↔ YOLO labels, Pascal VOC XML, CVAT for Images XML, DOTA oriented-box labels, and Open Images CSV.
@@ -574,8 +599,8 @@ coco-eval eval --gt annotations.json --dt detections.json --iou-type bbox
 
 ### Options
 
-These apply to `eval` and to the bare form. The other subcommands are `panoptic`
-and `semantic`, below, and `completions`, covered under
+These apply to `eval` and to the bare form. The other subcommands are
+`panoptic`, `semantic`, and `track`, below, and `completions`, covered under
 [Shell completions](#shell-completions).
 
 | Flag | Description | Default |
@@ -648,6 +673,22 @@ coco-eval semantic --gt gtFine/val --pred preds/ --classes 19 --recursive \
 Prints the per-class table and a `stats:` line with the six means; `-o` writes
 the results — the same content as `results()` in Python — as JSON.
 `--no-boundary-iou` leaves boundary IoU out, as in the Python CLI.
+
+### `coco-eval track`
+
+The tracking family, with the same benchmark and threshold flags as
+[`coco track`](#coco-track):
+
+```bash
+coco-eval track --benchmark MOT17 --gt gt/MOT17-train --pred trackers/MyTracker/data
+coco-eval track --benchmark MOTS --gt gt/mots/train --pred trackers/MyTracker/data -o report.json
+coco-eval track --benchmark TAO --gt tao_gt.json --pred tao_pred.json -o tao_report.json
+coco-eval track --benchmark YouTubeVIS --gt ytvis_gt.json --pred ytvis_pred.json
+```
+
+`-o / --output <path>` writes the `EvalReport` as JSON. `--seqmap` is accepted
+for folder benchmarks (`MOT15`–`20`, `MOTS`, `none`) and rejected for `TAO` and
+`YouTubeVIS`.
 
 ---
 

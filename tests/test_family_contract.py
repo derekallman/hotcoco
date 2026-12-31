@@ -321,10 +321,20 @@ def test_not_computed_is_none_in_a_report_and_minus_one_in_report():
 
 
 @pytest.mark.parametrize(
-    "mode", ["mots-sequence", "mots-dataset", "mot17-sequence", "mot17-dataset", "tao-sequence", "tao-dataset"]
+    "mode",
+    [
+        "mots-sequence",
+        "mots-dataset",
+        "mot17-sequence",
+        "mot17-dataset",
+        "tao-sequence",
+        "tao-dataset",
+        "ytvis-sequence",
+        "ytvis-dataset",
+    ],
 )
 def test_tracking_mots_and_typed_paths_follow_the_report_contract(mode):
-    """MOTS, TAO, and typed `update_sequence`/`update_dataset` tracking runs raise
+    """MOTS, TAO, YouTubeVIS, and typed `update_sequence`/`update_dataset` tracking runs raise
     `RuntimeError` before update and emit a standard `Report` afterward."""
     if mode.startswith("mots"):
         ev = tracking.TrackingEval("MOTS")
@@ -337,6 +347,17 @@ def test_tracking_mots_and_typed_paths_follow_the_report_contract(mode):
             classes=[{"id": 2, "name": "pedestrian"}],
         )
         pred = Predictions(labels=[2], masks=mask, track_ids=[5], frame_ids=[1], scores=[0.9])
+    elif mode.startswith("ytvis"):
+        ev = tracking.TrackingEval("YouTubeVIS")
+        mask = np.zeros((1, 8, 8), dtype=bool)
+        mask[0, 1:5, 1:5] = True
+        gt_seq = hotcoco.Sequence(
+            hotcoco.Annotations(labels=[1], masks=mask, track_ids=[1], frame_ids=[1]),
+            name="seq",
+            num_frames=1,
+            classes=[{"id": 1, "name": "cat"}],
+        )
+        pred = Predictions(labels=[1], masks=mask, track_ids=[5], frame_ids=[1], scores=[0.9])
     elif mode.startswith("tao"):
         ev = tracking.TrackingEval("TAO")
         gt_seq = hotcoco.Sequence(
@@ -368,6 +389,10 @@ def test_tracking_mots_and_typed_paths_follow_the_report_contract(mode):
             ds_pred = Predictions(
                 labels=[2], masks=mask, track_ids=[5], image_ids=[ds.sequences[0].frames[0].id], scores=[0.9]
             )
+        elif mode.startswith("ytvis"):
+            ds_pred = Predictions(
+                labels=[1], masks=mask, track_ids=[5], image_ids=[ds.sequences[0].frames[0].id], scores=[0.9]
+            )
         else:
             ds_pred = Predictions(
                 labels=[1], xywh=[[0, 0, 10, 10]], track_ids=[5], image_ids=[ds.sequences[0].frames[0].id], scores=[0.9]
@@ -384,6 +409,17 @@ def test_tracking_mots_and_typed_paths_follow_the_report_contract(mode):
     assert report.deviations == []
     if mode.startswith("tao"):
         assert {"TrackAP", "TrackAP50", "TrackAP75", "TrackAPr"} <= set(report.metrics)
+    if mode.startswith("ytvis"):
+        assert {
+            "TrackAP",
+            "TrackAP50",
+            "TrackAP75",
+            "TrackAPs",
+            "TrackAPm",
+            "TrackAPl",
+            "TrackAR1",
+            "TrackAR10",
+        } <= set(report.metrics)
     assert len(ev.sequence_curves("seq")["HOTA"]) == 19
 
 

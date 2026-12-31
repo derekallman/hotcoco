@@ -278,3 +278,263 @@ def test_compare_missing_images_dir_fails_before_loading(tmp_path, capsys, monke
         cli.main()
     assert exc.value.code == 2
     assert "images_dir does not exist" in capsys.readouterr().err
+
+
+# ---------------------------------------------------------------------------
+# `coco track` CLI integration tests
+# ---------------------------------------------------------------------------
+
+
+def _write_mot_cli_dirs(tmp_path):
+    gt_dir = tmp_path / "mot_gt"
+    pred_dir = tmp_path / "mot_pred"
+    (gt_dir / "seq1" / "gt").mkdir(parents=True)
+    pred_dir.mkdir(parents=True)
+    (gt_dir / "seq1" / "seqinfo.ini").write_text("[Sequence]\nname=seq1\nseqLength=2\n")
+    (gt_dir / "seq1" / "gt" / "gt.txt").write_text("1,1,0,0,10,10,1,1,1\n2,1,0,0,10,10,1,1,1\n")
+    (pred_dir / "seq1.txt").write_text("1,10,0,0,10,10,0.9\n2,10,0,0,10,10,0.8\n")
+    seqmap = tmp_path / "seqmap.txt"
+    seqmap.write_text("name\nseq1\n")
+    return gt_dir, pred_dir, seqmap
+
+
+def _write_mots_cli_dirs(tmp_path):
+    import numpy as np
+    from hotcoco import mask as mask_utils
+
+    m = np.zeros((8, 8), dtype=np.uint8, order="F")
+    m[1:5, 1:5] = 1
+    rle = mask_utils.encode(m)["counts"].decode("ascii")
+
+    gt_dir = tmp_path / "mots_gt"
+    pred_dir = tmp_path / "mots_pred"
+    (gt_dir / "seq1" / "gt").mkdir(parents=True)
+    pred_dir.mkdir(parents=True)
+    (gt_dir / "seq1" / "seqinfo.ini").write_text("[Sequence]\nname=seq1\nseqLength=1\n")
+    (gt_dir / "seq1" / "gt" / "gt.txt").write_text(f"1 1 2 8 8 {rle}\n")
+    (pred_dir / "seq1.txt").write_text(f"1 5 2 8 8 {rle}\n")
+    return gt_dir, pred_dir
+
+
+def _write_tao_cli_files(tmp_path):
+    gt = tmp_path / "tao_gt.json"
+    pred = tmp_path / "tao_pred.json"
+    gt.write_text(
+        json.dumps(
+            {
+                "videos": [{"id": 1, "name": "v1", "neg_category_ids": [], "not_exhaustive_category_ids": []}],
+                "images": [{"id": 11, "video_id": 1, "frame_index": 0, "width": 20, "height": 20}],
+                "categories": [{"id": 1, "name": "car", "frequency": "r"}],
+                "annotations": [
+                    {"id": 1, "image_id": 11, "video_id": 1, "category_id": 1, "track_id": 1, "bbox": [0, 0, 10, 10]}
+                ],
+            }
+        )
+    )
+    pred.write_text(
+        json.dumps(
+            [{"image_id": 11, "video_id": 1, "category_id": 1, "track_id": 5, "score": 0.9, "bbox": [0, 0, 10, 10]}]
+        )
+    )
+    return gt, pred
+
+
+def _write_ytvis_cli_files(tmp_path):
+    import numpy as np
+    from hotcoco import mask as mask_utils
+
+    m = np.zeros((16, 16), dtype=np.uint8, order="F")
+    m[2:10, 2:10] = 1
+    rle = {"size": [16, 16], "counts": mask_utils.encode(m)["counts"].decode("ascii")}
+
+    gt = tmp_path / "ytvis_gt.json"
+    pred = tmp_path / "ytvis_pred.json"
+    gt.write_text(
+        json.dumps(
+            {
+                "videos": [{"id": 1, "width": 16, "height": 16, "file_names": ["v1/0.jpg", "v1/1.jpg"]}],
+                "categories": [{"id": 1, "name": "cat"}],
+                "annotations": [
+                    {
+                        "id": 1,
+                        "video_id": 1,
+                        "category_id": 1,
+                        "iscrowd": 0,
+                        "bboxes": [[2, 2, 8, 8], [2, 2, 8, 8]],
+                        "areas": [64.0, 64.0],
+                        "segmentations": [rle, rle],
+                    }
+                ],
+            }
+        )
+    )
+    pred.write_text(
+        json.dumps(
+            [
+                {
+                    "video_id": 1,
+                    "category_id": 1,
+                    "score": 0.95,
+                    "bboxes": [[2, 2, 8, 8], [2, 2, 8, 8]],
+                    "segmentations": [rle, rle],
+                }
+            ]
+        )
+    )
+    return gt, pred
+
+
+@pytest.mark.parametrize("benchmark", ["MOT", "MOTS", "TAO", "YouTubeVIS"])
+@pytest.mark.parametrize("as_json", [False, True])
+def test_track_cli_happy_path(tmp_path, capsys, monkeypatch, benchmark, as_json):
+    if benchmark == "MOT":
+        gt, pred, seqmap = _write_mot_cli_dirs(tmp_path)
+        extra = ["--seqmap", str(seqmap), "--clear-threshold", "0.5", "--identity-threshold", "0.5"]
+    elif benchmark == "MOTS":
+        gt, pred = _write_mots_cli_dirs(tmp_path)
+        extra = ["--geometry", "mask"]
+    elif benchmark == "TAO":
+        gt, pred = _write_tao_cli_files(tmp_path)
+        extra = ["--geometry", "box"]
+    else:
+        gt, pred = _write_ytvis_cli_files(tmp_path)
+        extra = []
+
+    argv = ["coco", "track", "--benchmark", benchmark, "--gt", str(gt), "--pred", str(pred), *extra]
+    if as_json:
+        argv.append("--json")
+    monkeypatch.setattr(sys, "argv", argv)
+    try:
+        cli.main()
+    except SystemExit as exc:
+        assert exc.code in (None, 0), capsys.readouterr()
+
+    out = capsys.readouterr().out
+    if as_json:
+        payload = json.loads(out)
+        assert payload["task"] == "tracking"
+        assert payload["provenance"] == "parity_verified"
+        assert payload["metrics"]["HOTA"] == pytest.approx(1.0)
+        if benchmark in ("TAO", "YouTubeVIS"):
+            assert payload["metrics"]["TrackAP50"] == pytest.approx(1.0)
+        if benchmark == "YouTubeVIS":
+            assert {"TrackAPs", "TrackAR1", "TrackAR10"} <= set(payload["metrics"])
+    else:
+        assert "HOTA" in out
+        if benchmark in ("TAO", "YouTubeVIS"):
+            assert "TrackAP" in out
+
+
+def test_track_cli_ytvis_bbox_geometry_and_thresholds(tmp_path, capsys, monkeypatch):
+    gt, pred = _write_ytvis_cli_files(tmp_path)
+    argv = [
+        "coco",
+        "track",
+        "--benchmark",
+        "YouTubeVIS",
+        "--gt",
+        str(gt),
+        "--pred",
+        str(pred),
+        "--geometry",
+        "bbox",
+        "--clear-threshold",
+        "0.6",
+        "--identity-threshold",
+        "0.6",
+        "--json",
+    ]
+    monkeypatch.setattr(sys, "argv", argv)
+    cli.main()
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["params"]["geometry"] == "box"
+    assert payload["params"]["clear_threshold"] == pytest.approx(0.6)
+    assert payload["params"]["identity_threshold"] == pytest.approx(0.6)
+    assert payload["metrics"]["TrackAP50"] == pytest.approx(1.0)
+
+
+@pytest.mark.parametrize("benchmark", ["TAO", "YouTubeVIS"])
+@pytest.mark.parametrize("as_json", [False, True])
+def test_track_cli_rejects_seqmap_on_json_benchmarks(tmp_path, capsys, monkeypatch, benchmark, as_json):
+    gt, pred = _write_tao_cli_files(tmp_path) if benchmark == "TAO" else _write_ytvis_cli_files(tmp_path)
+    seqmap = tmp_path / "seqmap.txt"
+    seqmap.write_text("name\nv1\n")
+    argv = ["coco", "track", "--benchmark", benchmark, "--gt", str(gt), "--pred", str(pred), "--seqmap", str(seqmap)]
+    if as_json:
+        argv.append("--json")
+    monkeypatch.setattr(sys, "argv", argv)
+    with pytest.raises(SystemExit) as exc:
+        cli.main()
+    assert exc.value.code == 1
+    captured = capsys.readouterr()
+    if as_json:
+        assert "seqmap" in json.loads(captured.out)["error"].lower()
+    else:
+        assert "seqmap" in captured.err.lower()
+
+
+@pytest.mark.parametrize(
+    "extra_args",
+    [
+        ["--benchmark", "YouTubeVIS", "--clear-threshold", "1.5"],
+        ["--benchmark", "MOT17", "--geometry", "mask"],
+        ["--benchmark", "YouTubeVIS", "--gt", "/nonexistent/gt.json", "--pred", "/nonexistent/pred.json"],
+    ],
+)
+def test_track_cli_errors_exit_one(tmp_path, capsys, monkeypatch, extra_args):
+    gt, pred = _write_ytvis_cli_files(tmp_path)
+    base = ["coco", "track"]
+    if "--gt" not in extra_args:
+        base += ["--gt", str(gt), "--pred", str(pred)]
+    monkeypatch.setattr(sys, "argv", [*base, *extra_args])
+    with pytest.raises(SystemExit) as exc:
+        cli.main()
+    assert exc.value.code == 1
+    assert "error" in capsys.readouterr().err.lower()
+
+
+def test_track_cli_trims_geometry_whitespace(tmp_path, capsys, monkeypatch):
+    gt, pred = _write_ytvis_cli_files(tmp_path)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "coco",
+            "track",
+            "--benchmark",
+            "YouTubeVIS",
+            "--gt",
+            str(gt),
+            "--pred",
+            str(pred),
+            "--geometry",
+            " bbox ",
+            "--json",
+        ],
+    )
+    cli.main()
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["params"]["geometry"] == "box"
+
+
+@pytest.mark.parametrize("as_json", [False, True])
+def test_track_cli_captures_dataset_warning(tmp_path, capsys, monkeypatch, as_json):
+    gt, pred = _write_ytvis_cli_files(tmp_path)
+    data = json.loads(gt.read_text())
+    # Two categories share display name "person" to trigger DatasetWarning on compute().
+    data["categories"] = [{"id": 1, "name": "person"}, {"id": 2, "name": "person"}]
+    gt.write_text(json.dumps(data))
+
+    argv = ["coco", "track", "--benchmark", "YouTubeVIS", "--gt", str(gt), "--pred", str(pred), "--geometry", "box"]
+    if as_json:
+        argv.append("--json")
+    monkeypatch.setattr(sys, "argv", argv)
+    cli.main()
+    captured = capsys.readouterr()
+    if as_json:
+        payload = json.loads(captured.out)
+        assert payload["task"] == "tracking"
+        assert captured.err == ""
+    else:
+        assert "disambiguated" in captured.out.lower() or "disambiguated" in captured.err.lower()
+        assert "UserWarning" not in captured.err and "DatasetWarning" not in captured.err

@@ -238,6 +238,27 @@ pub(super) fn filter_rles(table: &TrackTable, rles: &[Rle], keep: &[bool]) -> Ve
     out
 }
 
+/// Checks one mask of frame `f` against the size of the frame's first mask,
+/// which `expected` holds once there is one.
+pub(super) fn check_mask_dims(
+    seq: &str,
+    f: usize,
+    expected: &mut Option<(u32, u32)>,
+    rle: &Rle,
+) -> Result<()> {
+    let (h, w) = *expected.get_or_insert((rle.h, rle.w));
+    if (h, w) == (rle.h, rle.w) {
+        return Ok(());
+    }
+    Err(Error::InvalidInput(format!(
+        "sequence {seq}, frame {}: masks in the same frame must share dimensions \
+         ({h}x{w} vs {}x{})",
+        f + 1,
+        rle.h,
+        rle.w
+    )))
+}
+
 /// Validates that all masks appearing in the same frame (GT non-ignore, GT ignore,
 /// and predictions) share equal `(h, w)` dimensions.
 pub(super) fn validate_same_frame_mask_dims(
@@ -251,33 +272,14 @@ pub(super) fn validate_same_frame_mask_dims(
 ) -> Result<()> {
     for f in 0..num_frames {
         let mut expected: Option<(u32, u32)> = None;
-        let check = |r: &Rle, expected: &mut Option<(u32, u32)>| -> Result<()> {
-            let dims = (r.h, r.w);
-            match *expected {
-                None => *expected = Some(dims),
-                Some(exp) if exp != dims => {
-                    return Err(Error::InvalidInput(format!(
-                        "sequence {seq}, frame {}: masks in the same frame must share dimensions \
-                         ({}x{} vs {}x{})",
-                        f + 1,
-                        exp.0,
-                        exp.1,
-                        dims.0,
-                        dims.1
-                    )));
-                }
-                _ => {}
-            }
-            Ok(())
-        };
         for r in &gt_rles[gt.frame(f)] {
-            check(r, &mut expected)?;
+            check_mask_dims(seq, f, &mut expected, r)?;
         }
         for r in &gt_ignore_raw[f] {
-            check(r, &mut expected)?;
+            check_mask_dims(seq, f, &mut expected, r)?;
         }
         for r in &pred_rles[pred.frame(f)] {
-            check(r, &mut expected)?;
+            check_mask_dims(seq, f, &mut expected, r)?;
         }
     }
     Ok(())
