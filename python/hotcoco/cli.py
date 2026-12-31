@@ -677,6 +677,88 @@ def cmd_semantic_eval(args):
     return _family_result(args, ev, f"{n:,} label maps", t.elapsed)
 
 
+def _parse_track_benchmark(spec: str) -> str | None:
+    """``TrackingEval``'s name for the benchmark ``spec`` spells.
+
+    ``TrackingEval`` owns the names and their aliases; ``mot`` and ``none`` are the
+    command line's own.
+    """
+    from hotcoco import tracking
+
+    name = spec.strip()
+    if name.lower() == "none":
+        return None
+    if name.lower() == "mot":
+        return "MOT17"
+    try:
+        return tracking.TrackingEval(name).benchmark
+    except ValueError:
+        raise ValueError(
+            f"unknown benchmark {spec!r}; expected MOT, MOT15, MOT16, MOT17, MOT20, MOTS, TAO, YouTubeVIS, or none"
+        ) from None
+
+
+def cmd_track(args):
+    import warnings
+
+    try:
+        from hotcoco import DatasetWarning, ReferenceDeviationWarning, io, tracking
+    except ImportError as e:
+        if args.json:
+            raise
+        _extension_import_failed(e)
+
+    with _family_errors(args):
+        benchmark = _parse_track_benchmark(args.benchmark)
+        # The benchmarks whose sides are one JSON file each; the rest are folders.
+        json_benchmarks = {
+            "TAO": ("TAO", io.load_tao, io.load_tao_predictions),
+            "YouTubeVIS": ("YouTube-VIS", io.load_ytvis, io.load_ytvis_predictions),
+        }
+        if args.seqmap is not None and benchmark in json_benchmarks:
+            raise ValueError(f"--seqmap is not supported for {benchmark}")
+
+        ev = tracking.TrackingEval(
+            benchmark,
+            geometry=args.geometry.strip() if args.geometry is not None else None,
+            clear_threshold=args.clear_threshold,
+            identity_threshold=args.identity_threshold,
+        )
+
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always", ReferenceDeviationWarning)
+            warnings.simplefilter("always", DatasetWarning)
+            if benchmark in json_benchmarks:
+                label, load_gt, load_pred = json_benchmarks[benchmark]
+                with _maybe_spinner(f"Loading {dim(os.path.basename(args.gt))}...", args.json), Timer() as t_load:
+                    gt = load_gt(args.gt)
+                    pred = load_pred(args.pred, gt=gt)
+                if not args.json:
+                    status(
+                        "Loaded",
+                        f"{dim(os.path.basename(args.gt))} and {dim(os.path.basename(args.pred))}",
+                        elapsed=t_load.elapsed,
+                    )
+                with _maybe_spinner(f"Evaluating {label} tracking...", args.json), Timer() as t:
+                    ev.update_dataset(gt, pred)
+                n_seqs = len(gt.sequences)
+            else:
+                with _maybe_spinner("Evaluating tracking sequences...", args.json), Timer() as t:
+                    n_seqs = ev.update_folders(args.gt, args.pred, seqmap=args.seqmap)
+
+            report = ev.compute()
+
+    if args.json:
+        return report.to_dict()
+
+    status("Evaluated", f"{n_seqs:,} sequence{'s' if n_seqs != 1 else ''}", elapsed=t.elapsed)
+    for w in caught:
+        warning(str(w.message).removeprefix("hotcoco: "))
+    print()
+    print(str(report))
+    return None
+
+
 def cmd_convert(args):
     from_fmt = args.from_fmt
     to_fmt = args.to_fmt
@@ -870,11 +952,24 @@ def cmd_sample(args):
 
 def cmd_compare(args):
     try:
-        from hotcoco import COCOeval, compare
+        from hotcoco import COCOeval, compare, compare_html
     except ImportError as e:
         if args.json:
             raise
         _extension_import_failed(e, exit_code=2)
+
+    if args.html is not None and not str(args.html).strip():
+        raise ValueError("--html path must not be empty")
+    if args.images_dir is not None and not str(args.images_dir).strip():
+        raise ValueError("--images-dir path must not be empty")
+    if args.images_dir is not None and args.html is None:
+        raise ValueError("--images-dir requires --html")
+    if args.max_crops < 0:
+        raise ValueError(f"--max-crops must be non-negative, got {args.max_crops}")
+    if args.html is not None and args.images_dir is not None:
+        from hotcoco.diff_html import _validate_crop_dir_and_pillow
+
+        _validate_crop_dir_and_pillow(args.images_dir, args.max_crops)
 
     gt = _load_coco(args.gt, quiet=args.json, reraise=args.json, exit_code=2)
     dt_a = _load_res(gt, args.dt_a, quiet=args.json, reraise=args.json, exit_code=2)
@@ -893,6 +988,22 @@ def cmd_compare(args):
     if not args.json:
         bootstrap_note = f", {args.bootstrap:,} bootstrap samples" if args.bootstrap else ""
         status("Compared", f"{args.name_a} vs {args.name_b}{bootstrap_note}", elapsed=t.elapsed)
+
+    if args.html is not None:
+        with _maybe_spinner("Writing HTML diff...", args.json), Timer() as t:
+            compare_html(
+                ev_a,
+                ev_b,
+                args.html,
+                name_a=args.name_a,
+                name_b=args.name_b,
+                comparison=result,
+                images_dir=args.images_dir,
+                max_crops=args.max_crops,
+                theme=args.theme,
+            )
+        if not args.json:
+            status("Saved", args.html, elapsed=t.elapsed)
 
     if args.json:
         result["name_a"] = args.name_a
@@ -973,6 +1084,7 @@ def main():
               coco eval --gt ann.json --dt det.json --json       JSON output for CI/CD
               coco panoptic eval --gt pan.json --pred pred.json  panoptic quality (PQ, SQ, RQ)
               coco semantic eval --gt gt/ --pred pred/ --classes 19  semantic mIoU from label maps
+              coco track --benchmark MOT17 --gt gt/ --pred pred/  multi-object tracking metrics
               coco stats ann.json                                dataset overview
               coco healthcheck ann.json                          validate annotations
               coco compare --gt ann.json --dt-a a.json --dt-b b.json  compare two models
@@ -1220,6 +1332,70 @@ def main():
         help="what a prediction's name ends in (default: .png); its key must match a ground-truth file's",
     )
 
+    track_parser = subparsers.add_parser(
+        "track",
+        parents=[_json_parent],
+        help="evaluate multi-object tracking (MOT, MOTS, TAO, YouTubeVIS)",
+        description=(
+            "Compute HOTA, CLEAR (MOTA, MOTP), Identity (IDF1), and TrackMAP tracking metrics "
+            "across MOT15-20, MOTS, TAO, and YouTube-VIS benchmarks."
+        ),
+        epilog=textwrap.dedent("""\
+            examples:
+              coco track --benchmark MOT17 --gt gt/MOT17-train --pred trackers/MyTracker/data
+              coco track --benchmark MOTS --gt gt/mots/train --pred trackers/MyTracker/data
+              coco track --benchmark TAO --gt tao_gt.json --pred tao_pred.json --json
+              coco track --benchmark YouTubeVIS --gt ytvis_gt.json --pred ytvis_pred.json
+        """),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    track_parser.add_argument(
+        "--benchmark",
+        required=True,
+        metavar="BENCHMARK",
+        help="benchmark: MOT (alias MOT17), MOT15, MOT16, MOT17, MOT20, MOTS, TAO, YouTubeVIS, or none",
+    )
+    track_parser.add_argument(
+        "--gt",
+        required=True,
+        metavar="PATH",
+        help="ground truth folder (MOT15-20, MOTS, none) or JSON file (TAO, YouTubeVIS)",
+    )
+    track_parser.add_argument(
+        "--pred",
+        required=True,
+        metavar="PATH",
+        help="predictions folder (MOT15-20, MOTS, none) or JSON file (TAO, YouTubeVIS)",
+    )
+    track_parser.add_argument(
+        "--geometry",
+        default=None,
+        metavar="GEOM",
+        help="matching geometry: box, bbox, mask, or segm (default: mask for MOTS and YouTubeVIS, box otherwise)",
+    )
+    track_parser.add_argument(
+        "--seqmap",
+        default=None,
+        metavar="PATH",
+        help="sequence map file (folder benchmarks only: MOT15-20, MOTS, none)",
+    )
+    track_parser.add_argument(
+        "--clear-threshold",
+        dest="clear_threshold",
+        type=float,
+        default=0.5,
+        metavar="THR",
+        help="IoU threshold for CLEAR matching (default: 0.5)",
+    )
+    track_parser.add_argument(
+        "--identity-threshold",
+        dest="identity_threshold",
+        type=float,
+        default=0.5,
+        metavar="THR",
+        help="IoU threshold for Identity matching (default: 0.5)",
+    )
+
     healthcheck_parser = subparsers.add_parser(
         "healthcheck",
         parents=[_json_parent],
@@ -1426,6 +1602,30 @@ def main():
         metavar="NAME",
         help="display name for model B (default: 'Model B')",
     )
+    compare_parser.add_argument(
+        "--html", default=None, metavar="PATH", help="write a self-contained Cyanotype HTML diff report to PATH"
+    )
+    compare_parser.add_argument(
+        "--images-dir",
+        dest="images_dir",
+        default=None,
+        metavar="DIR",
+        help="image directory for embedded failure crop overlays in --html (requires Pillow)",
+    )
+    compare_parser.add_argument(
+        "--max-crops",
+        dest="max_crops",
+        type=int,
+        default=12,
+        metavar="N",
+        help="maximum failure crops to embed in --html (default: 12)",
+    )
+    compare_parser.add_argument(
+        "--theme",
+        default="auto",
+        choices=["auto", "light", "dark"],
+        help="initial color theme for --html (default: auto)",
+    )
     try:
         import argcomplete
 
@@ -1449,6 +1649,7 @@ def main():
         "eval": cmd_eval,
         "panoptic": cmd_panoptic_eval,
         "semantic": cmd_semantic_eval,
+        "track": cmd_track,
         "healthcheck": cmd_healthcheck,
         "stats": cmd_stats,
         "filter": cmd_filter,

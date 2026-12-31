@@ -6,9 +6,11 @@ use anstream::stderr;
 use anstyle::{AnsiColor, Color, Style};
 use clap::{CommandFactory, Parser, Subcommand};
 use clap_complete::{Shell, generate};
+use hotcoco::data::{Dataset, Predictions};
 use hotcoco::metrics::semantic::boundary::DEFAULT_DILATION_RATIO;
 use hotcoco::params::IouType;
 use hotcoco::semantic::FolderPairing;
+use hotcoco::tracking::{Benchmark, TrackingEval, TrackingGeometry};
 use hotcoco::{COCO, COCOeval, PanopticDataset, PanopticEval, SemanticEval};
 use indicatif::{ProgressBar, ProgressStyle};
 
@@ -71,6 +73,9 @@ enum Command {
 
     /// Semantic segmentation: mIoU, fwIoU, mAcc, aAcc, mDice, and boundary IoU from two folders of PNG label maps
     Semantic(SemanticArgs),
+
+    /// Multi-object tracking: HOTA, CLEAR, Identity, and TrackMAP across MOT, MOTS, TAO, and YouTube-VIS
+    Track(TrackArgs),
 
     /// Print a shell completion script
     Completions {
@@ -183,6 +188,41 @@ struct SemanticArgs {
     output: Option<PathBuf>,
 }
 
+#[derive(clap::Args)]
+struct TrackArgs {
+    /// Benchmark: MOT (alias MOT17), MOT15, MOT16, MOT17, MOT20, MOTS, TAO, YouTubeVIS, or none
+    #[arg(long)]
+    benchmark: String,
+
+    /// Path to ground-truth folder (MOT/MOTS/none) or JSON file (TAO/YouTubeVIS)
+    #[arg(long)]
+    gt: PathBuf,
+
+    /// Path to predictions folder (MOT/MOTS/none) or JSON file (TAO/YouTubeVIS)
+    #[arg(long)]
+    pred: PathBuf,
+
+    /// Matching geometry: box, bbox, mask, or segm (default: mask for MOTS and YouTubeVIS, box otherwise)
+    #[arg(long)]
+    geometry: Option<String>,
+
+    /// Sequence map file (folder benchmarks only: MOT15-20, MOTS, none)
+    #[arg(long)]
+    seqmap: Option<PathBuf>,
+
+    /// CLEAR IoU threshold in [0, 1]
+    #[arg(long, default_value_t = 0.5)]
+    clear_threshold: f64,
+
+    /// Identity IoU threshold in [0, 1]
+    #[arg(long, default_value_t = 0.5)]
+    identity_threshold: f64,
+
+    /// Write the EvalReport to a JSON file
+    #[arg(long, short)]
+    output: Option<PathBuf>,
+}
+
 /// Write a completion script for `shell` to stdout.
 fn print_completions(shell: Shell) {
     generate(
@@ -204,6 +244,7 @@ fn main() -> std::process::ExitCode {
         Some(Command::Eval(args)) => run_eval(args),
         Some(Command::Panoptic(args)) => run_panoptic(args),
         Some(Command::Semantic(args)) => run_semantic(args),
+        Some(Command::Track(args)) => run_track(args),
         // No subcommand: the historic bare form.
         None => run_eval(cli.eval),
     };
@@ -405,6 +446,104 @@ fn run_semantic(args: SemanticArgs) -> Result<(), Box<dyn std::error::Error>> {
 
     if let Some(ref output_path) = args.output {
         save_results(output_path, |path| ev.results().save(path))?;
+    }
+    Ok(())
+}
+
+fn parse_track_benchmark(spec: &str) -> Result<Option<Benchmark>, String> {
+    let trimmed = spec.trim();
+    match trimmed.to_ascii_uppercase().as_str() {
+        "NONE" => Ok(None),
+        "MOT" => Ok(Some(Benchmark::Mot17)),
+        _ => trimmed.parse::<Benchmark>().map(Some).map_err(|_| {
+            format!(
+                "unknown benchmark {spec:?}; expected MOT, MOT15, MOT16, MOT17, MOT20, MOTS, TAO, YouTubeVIS, or none"
+            )
+        }),
+    }
+}
+
+/// How `track` reads a benchmark whose sides are one JSON file each.
+struct JsonBenchmark {
+    label: &'static str,
+    load_gt: fn(&Path) -> hotcoco::error::Result<Dataset>,
+    load_pred: fn(&Path, Option<&Dataset>) -> hotcoco::error::Result<Predictions>,
+}
+
+/// The loaders of a JSON benchmark, or `None` for one read from folders.
+fn json_benchmark(benchmark: Option<Benchmark>) -> Option<JsonBenchmark> {
+    match benchmark? {
+        Benchmark::Tao => Some(JsonBenchmark {
+            label: "TAO",
+            load_gt: hotcoco::io::load_tao,
+            load_pred: hotcoco::io::load_tao_predictions,
+        }),
+        Benchmark::YouTubeVis => Some(JsonBenchmark {
+            label: "YouTube-VIS",
+            load_gt: hotcoco::io::load_ytvis,
+            load_pred: hotcoco::io::load_ytvis_predictions,
+        }),
+        _ => None,
+    }
+}
+
+fn run_track(args: TrackArgs) -> Result<(), Box<dyn std::error::Error>> {
+    let benchmark = parse_track_benchmark(&args.benchmark)?;
+    let json = json_benchmark(benchmark);
+    if let (Some(_), Some(b), Some(_)) = (&args.seqmap, benchmark, &json) {
+        return Err(format!("--seqmap is not supported for {}", b.as_str()).into());
+    }
+
+    let geometry = args
+        .geometry
+        .as_deref()
+        .map(str::trim)
+        .map(str::parse::<TrackingGeometry>)
+        .transpose()?;
+
+    let mut ev = match geometry {
+        Some(g) => TrackingEval::with_geometry(
+            benchmark,
+            g,
+            args.clear_threshold,
+            args.identity_threshold,
+        )?,
+        None => TrackingEval::new(benchmark, args.clear_threshold, args.identity_threshold)?,
+    };
+
+    if let Some(json) = json {
+        let gt = timed_load("ground truth", &args.gt, || (json.load_gt)(&args.gt))?;
+        let pred = timed_load("predictions", &args.pred, || {
+            (json.load_pred)(&args.pred, Some(&gt))
+        })?;
+        timed_eval(
+            &format!("Evaluating {} tracking...", json.label),
+            &format!("{} sequences", gt.sequences().len()),
+            || ev.update_dataset(&gt, &pred),
+        )?;
+    } else {
+        let n = timed_eval(
+            "Evaluating tracking sequences...",
+            "tracking sequences",
+            || ev.update_folders(&args.gt, &args.pred, args.seqmap.as_deref()),
+        )?;
+        let _ = writeln!(stderr(), "{DIM}{n} sequences{RESET}");
+    }
+
+    let report = ev.report()?;
+    for w in ev.reference_deviations() {
+        eprintln!("hotcoco: {w}");
+    }
+    let _ = writeln!(stderr());
+    for line in &report.summary {
+        println!("{line}");
+    }
+    if let Ok(stats) = ev.stats() {
+        print_stats(&stats);
+    }
+
+    if let Some(ref output_path) = args.output {
+        save_results(output_path, |path| report.save(path))?;
     }
     Ok(())
 }

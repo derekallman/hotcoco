@@ -21,34 +21,24 @@ for surface guarantees.
 - **Real-dataset parity** — verify parity on real LVIS v1 val against `lvis-api` and
   on real MOT17 sequences against TrackEval.
 
-### Step 4 — Detection HTML diff and external validation gate
+### Step 4 — External validation gate for CI reporting
 
-- **Self-contained Cyanotype HTML diff** — build a single-file report directly on
-  existing detection `compare()` using inline SVG, minimal vanilla JavaScript, and
-  system fonts with zero optional dependencies by default.
-- **Optional failure crops** — keep `images_dir=None` by default so CI logs carry no
-  image data; passing `images_dir=` embeds resized JPEG or WebP failure crops with SVG
-  overlays using optional Pillow.
+- **External validation gate** — gather external user adoption of `compare_html` and
+  `coco compare --html` before generalizing `UnitEvaluator` across all families, adding
+  `coco compare` gating flags (`--fail-if`, `--require-standard`, `--gate`), or shipping
+  a GitHub Action wrapper.
 - **Reporting surface roles** — print-to-PDF CSS supersedes the matplotlib PDF report,
   `hotcoco.plot` stays for individual publication figures, and `hotcoco.browse` remains
   frozen and experimental in `1.x`.
-- **External validation gate** — wait for external user adoption of the detection HTML
-  diff before generalizing `UnitEvaluator` across all families, adding `coco compare`
-  gating flags (`--fail-if`, `--require-standard`, `--gate`), or shipping a GitHub Action
-  wrapper.
 
-### Step 5 — MOTS, TAO, and YouTube-VIS
+### Step 5 — KittiMOTS, BDD100K, and tracking diagnostics
 
-- **Seam 1 (open typed column store)** — separate an extensible column store
-  (`ColumnData`, unit table, and child tables) from lossless COCO-JSON round-tripping,
-  paired with a `Sequence` view and generic `GroupIndex` over 1–3 integer keys such as
-  `(seq, frame)` and `(seq, frame, class)`.
-- **Video tracking formats and CLI** — add `hotcoco.io` loaders (`io.load_mot`,
-  `io.load_mots`, `io.load_tao`, `io.load_ytvis`, plus thin wrappers delegating to
-  existing converters) along with `coco track` and `coco-eval track` CLI subcommands.
-- **Preview decision gate** — use MOTS and TAO to decide whether the `1.6` native
-  preview (`Dataset`, `Annotations`, `Predictions`, `Masks`, `Classes`, `DetectionEval`)
-  is promoted, reshaped onto the open column store, or retired.
+- **Additional video tracking formats** — add `KittiMOTS` and BDD100K support,
+  plus thin `hotcoco.io` wrappers delegating to existing converters.
+- **Preview decision gate** — use tracking and user adoption to decide whether
+  the `1.6` native preview (`Dataset`, `Sequence`, `Annotations`, `Predictions`,
+  `Masks`, `Classes`, `DetectionEval`) is promoted, reshaped on the open column
+  store, or retired.
 - **Tracking diagnostics (following minor)** — add TIDE-for-tracking failure
   attribution (missed detections, localization errors, crowd ID swaps, and track
   fragmentation) and sequence-level HTML diffs.

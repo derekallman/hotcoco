@@ -383,12 +383,7 @@ impl DetectionEval {
             // A box, keypoint, or mask run, by `reads_columns`.
             GtSource::Columns(columns) => {
                 let view = columns.view();
-                let has_geometry = match iou_type {
-                    IouType::Keypoints => view.has_keypoints,
-                    IouType::Segm => view.has_masks,
-                    _ => view.has_boxes,
-                };
-                view.len() > 0 && !has_geometry
+                view.len() > 0 && !view.has_geometry(iou_type)
             }
         };
         if no_geometry_at_all {

@@ -1194,6 +1194,51 @@ pub(crate) fn is_canonical_string(s: &str, h: u32, w: u32) -> crate::error::Resu
     Ok(canonical && m > 0 && total == u64::from(h) * u64::from(w))
 }
 
+/// Validates a compressed RLE string without allocating on the canonical fast path.
+///
+/// Returns `Ok(None)` when `s` is already canonical (so callers can store the
+/// string directly without allocating a run list), or `Ok(Some(rle))` with the
+/// decoded runs when non-canonical (decoded only on that fallback branch).
+pub(crate) fn validate_or_decode_rle_string(
+    s: &str,
+    h: u32,
+    w: u32,
+) -> crate::error::Result<Option<Rle>> {
+    let hw = u64::from(checked_hw(h, w)?);
+    if let Some((pos, b)) = s.bytes().enumerate().find(|&(_, b)| b > 111) {
+        return Err(Error::InvalidInput(format!(
+            "invalid RLE: byte value {b} at position {pos} is above ASCII 'o' (111)"
+        )));
+    }
+    if s.as_bytes()
+        .last()
+        .is_some_and(|&b| b >= 48 && (b - 48) & 0x20 != 0)
+    {
+        return Err(Error::InvalidInput(
+            "invalid RLE: truncated LEB128 varint".into(),
+        ));
+    }
+    let mut canonical = true;
+    let mut total = 0u64;
+    let mut m = 0usize;
+    fr_string_runs_sized(s, h, w, |count, minimal| {
+        canonical &= minimal && (count > 0 || m == 0);
+        total += u64::from(count);
+        m += 1;
+    })?;
+    if total != hw {
+        return Err(Error::InvalidInput(format!(
+            "invalid RLE: total counts {total} do not equal h*w={hw}"
+        )));
+    }
+    if canonical && m > 0 {
+        return Ok(None);
+    }
+    let mut counts = Vec::with_capacity(m);
+    fr_string_runs_sized(s, h, w, |count, _| counts.push(count))?;
+    Ok(Some(Rle { h, w, counts }))
+}
+
 /// How many characters [`rle_encode_i64`] writes for `x`.
 fn encoded_len(mut x: i64) -> usize {
     let mut n = 1;

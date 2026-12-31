@@ -33,7 +33,8 @@
 //! | [`detection`] | The detection metric family: AP/AR, LVIS, Open Images, TIDE. |
 //! | [`panoptic`] | The panoptic metric family: PQ, SQ, RQ against panopticapi. |
 //! | [`semantic`] | The semantic segmentation family: mIoU, fwIoU, mAcc, aAcc against mmsegmentation. |
-//! | [`tracking`] | The tracking metric family: HOTA, CLEAR, Identity against TrackEval. |
+//! | [`tracking`] | The tracking metric family: HOTA, CLEAR, Identity against TrackEval (MOT15–20, MOTS). |
+//! | [`io`] | Sequence and dataset loaders (`load_mot`, `load_mots`, and prediction counterparts). |
 //! | [`quality`] | Dataset introspection: health checks and statistics. |
 //! | [`convert`] | YOLO, Pascal VOC, CVAT, DOTA, and Open Images conversion. |
 //!
@@ -73,6 +74,7 @@ pub mod data;
 pub mod detection;
 pub mod error;
 pub mod geometry;
+pub mod io;
 mod json;
 pub mod mask;
 pub mod metrics;
@@ -103,6 +105,11 @@ pub use detection::{
     EvalParams, EvalResults, EvalShape, FreqGroup, GtStatus, ImageDiagnostics, ImageSummary,
     IouMatrix, LabelError, LabelErrorType, MetricDef, POOLED_CAT, Replay, SliceResult,
     SlicedResults, StreamingEval, TideErrors, compare,
+};
+#[doc(hidden)]
+pub use detection::{
+    CompareHtmlExtras, ComparePrCurve, CropAnnotationStatuses, FilteredCropSummaries,
+    compare_html_extras,
 };
 pub use error::Error;
 // Re-exported at the root because it is the shape of `EvalImg`'s per-threshold

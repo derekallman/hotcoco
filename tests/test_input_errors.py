@@ -22,7 +22,22 @@ import hotcoco
 import numpy as np
 import pytest
 from helpers import PanopticCase
-from hotcoco import COCO, COCOeval, Dataset, Predictions, StreamingEval, detection, mask, panoptic, primitives, semantic
+from hotcoco import (
+    COCO,
+    Annotations,
+    COCOeval,
+    Dataset,
+    Masks,
+    Predictions,
+    Sequence,
+    StreamingEval,
+    detection,
+    io,
+    mask,
+    panoptic,
+    primitives,
+    semantic,
+)
 from hotcoco.tracking import TrackingEval
 
 IMAGES = [{"id": 1, "width": 100, "height": 100, "file_name": "a.jpg"}]
@@ -1373,3 +1388,561 @@ class TestSegmNeedsImageDims:
                 ds["annotations"],
                 [{"image_id": 1, "category_id": 1, "score": 0.9, "segmentation": [square(10, 10, 50)]}],
             )
+
+
+# ---------------------------------------------------------------------------
+# Seam 1: Sequence, tracking columns, RLE strings, TrackingEval, hotcoco.io
+# ---------------------------------------------------------------------------
+
+
+class TestTrackingAndSequenceInputErrors:
+    @pytest.mark.parametrize("cls", [Annotations, Predictions])
+    @pytest.mark.parametrize("field", ["track_ids", "frame_ids"])
+    @pytest.mark.parametrize("bad", [[True], [-1], [1.5], [float("nan")], [2**63]])
+    def test_tracking_id_columns_reject_bad_values(self, cls, field, bad):
+        with pytest.raises(ValueError):
+            cls(labels=[1], **{field: bad})
+
+    @pytest.mark.parametrize("cls", [Annotations, Predictions])
+    @pytest.mark.parametrize("field", ["track_ids", "frame_ids"])
+    def test_tracking_id_columns_reject_non_numeric_and_mismatched_lengths(self, cls, field):
+        with pytest.raises(TypeError):
+            cls(labels=[1], **{field: ["a"]})
+        with pytest.raises(ValueError):
+            cls(labels=[1, 2], **{field: [1]})
+
+    def test_masks_from_rle_strings_errors(self):
+        valid_rle = mask.encode(np.ones((4, 4), dtype=np.uint8, order="F"))["counts"].decode("utf-8")
+        with pytest.raises(TypeError):
+            Masks.from_rle_strings([123], [[4, 4]])  # type: ignore[list-item]
+        with pytest.raises(TypeError):
+            Masks.from_rle_strings([valid_rle], "not-sizes")  # type: ignore[arg-type]
+        with pytest.raises(ValueError):
+            Masks.from_rle_strings([valid_rle], [[4, 4], [4, 4]])
+        with pytest.raises(ValueError):
+            Masks.from_rle_strings([valid_rle], [[-4, 4]])
+        with pytest.raises(ValueError):
+            Masks.from_rle_strings([valid_rle], [[0, 4]])
+        for bad_rle in ("not_a_valid_rle", "03Q", "04P"):
+            with pytest.raises(ValueError):
+                Masks.from_rle_strings([bad_rle], [[4, 4]])
+        with pytest.raises(TypeError):
+            Masks.from_rle_strings([], np.empty((0, 2), dtype=str))
+        with pytest.raises(ValueError):
+            Masks.from_rle_strings([], np.empty((0, 2), dtype=bool))
+        assert len(Masks.from_rle_strings([], np.empty((0, 2), dtype=np.int64))) == 0
+
+    def test_sequence_validation_errors(self):
+        ok_anns = Annotations(labels=[1], xywh=[[0, 0, 4, 4]], track_ids=[1], frame_ids=[1])
+        with pytest.raises(ValueError):
+            Sequence(ok_anns, name="s", num_frames=0)
+        with pytest.raises(ValueError):
+            Sequence(ok_anns, name="s", num_frames=-1)
+        with pytest.raises(ValueError):
+            Sequence(ok_anns, name="s", num_frames=1, width=0)
+        with pytest.raises(ValueError):
+            Sequence(ok_anns, name="s", num_frames=1, height=0)
+        for bad_fps in (0.0, -1.0, float("nan"), float("inf")):
+            with pytest.raises(ValueError):
+                Sequence(ok_anns, name="s", num_frames=1, frame_rate=bad_fps)
+        with pytest.raises(TypeError):
+            Sequence(ok_anns, name="s", num_frames=1, frame_rate=True)  # type: ignore[arg-type]
+        with pytest.raises(ValueError):
+            Sequence(Annotations(labels=[1], xywh=[[0, 0, 4, 4]], track_ids=[1]), name="s", num_frames=1)
+        with pytest.raises(ValueError):
+            Sequence(Annotations(labels=[1], xywh=[[0, 0, 4, 4]], frame_ids=[1]), name="s", num_frames=1)
+        for bad_frame in (0, 2):
+            with pytest.raises(ValueError):
+                Sequence(
+                    Annotations(labels=[1], xywh=[[0, 0, 4, 4]], track_ids=[1], frame_ids=[bad_frame]),
+                    name="s",
+                    num_frames=1,
+                )
+
+    def test_dataset_from_sequences_errors(self):
+        s1 = Sequence(
+            Annotations(labels=[1], xywh=[[0, 0, 4, 4]], track_ids=[1], frame_ids=[1]),
+            name="dup",
+            num_frames=1,
+            classes=[{"id": 1, "name": "a"}],
+        )
+        s2 = Sequence(
+            Annotations(labels=[1], xywh=[[0, 0, 4, 4]], track_ids=[1], frame_ids=[1]),
+            name="dup",
+            num_frames=1,
+            classes=[{"id": 1, "name": "b"}],
+        )
+        with pytest.raises(ValueError):
+            Dataset.from_sequences([s1, s2])
+        with pytest.raises(ValueError):
+            Dataset.from_sequences(
+                [s1, Sequence(Annotations(labels=[]), name="other", num_frames=1, classes=[{"id": 1, "name": "b"}])]
+            )
+        with pytest.raises(TypeError):
+            Dataset.from_sequences(["not-a-seq"])  # type: ignore[list-item]
+
+    def test_tracking_eval_geometry_and_swapped_arguments(self, tmp_path):
+        with pytest.raises(ValueError):
+            TrackingEval("MOT17", geometry="point")
+        with pytest.raises(ValueError):
+            TrackingEval("MOTS").update("s", [[1, 1, 0, 0, 4, 4]], [[1, 1, 0, 0, 4, 4]], num_frames=1)
+        with pytest.raises(ValueError):
+            TrackingEval(geometry="mask").update("s", [[1, 1, 0, 0, 4, 4]], [[1, 1, 0, 0, 4, 4]], num_frames=1)
+        with pytest.raises(ValueError):
+            TrackingEval(geometry="box").merge(TrackingEval(geometry="mask"))
+
+        seq = Sequence(
+            Annotations(labels=[1], xywh=[[0, 0, 4, 4]], track_ids=[1], frame_ids=[1]), name="s", num_frames=1
+        )
+        ds = Dataset.from_sequences([seq])
+        pred = Predictions(labels=[1], xywh=[[0, 0, 4, 4]], track_ids=[1], frame_ids=[1], scores=[0.9])
+
+        pred_dir = tmp_path / "other_pred"
+        pred_dir.mkdir()
+        (pred_dir / "other-seq.txt").write_text("1,1,0,0,4,4,0.9\n")
+        pred_other = io.load_mot_predictions(pred_dir)
+        with pytest.raises(ValueError):
+            TrackingEval().update_sequence(seq, pred_other)
+
+        ev = TrackingEval("MOT17")
+        with pytest.raises(TypeError):
+            ev.update_sequence(pred, seq)  # type: ignore[arg-type]
+        with pytest.raises(TypeError):
+            ev.update_sequence(seq, seq)  # type: ignore[arg-type]
+        with pytest.raises(TypeError):
+            ev.update_dataset(pred, ds)  # type: ignore[arg-type]
+        with pytest.raises(TypeError):
+            ev.update_dataset(ds, ds)  # type: ignore[arg-type]
+
+        # Image-only Dataset has no sequences
+        img_only = Dataset.from_dict({"images": IMAGES, "annotations": [GT], "categories": CATS})
+        with pytest.raises(ValueError, match="no sequences"):
+            TrackingEval("MOT17").update_dataset(img_only, pred)
+
+    def test_tracking_eval_typed_missing_and_mismatched_columns(self):
+        pixels = np.zeros((1, 8, 8), dtype=bool)
+        pixels[0, 1:5, 1:5] = True
+        seq_box = Sequence(
+            Annotations(labels=[1], xywh=[[0, 0, 4, 4]], track_ids=[1], frame_ids=[1]),
+            name="s",
+            num_frames=2,
+            classes=[{"id": 1, "name": "pedestrian"}],
+        )
+        seq_mask = Sequence(
+            Annotations(labels=[2], masks=pixels, track_ids=[1], frame_ids=[1]),
+            name="s",
+            num_frames=2,
+            classes=[{"id": 2, "name": "pedestrian"}],
+        )
+        ds_box = Dataset.from_sequences([seq_box])
+
+        # Missing masks in mask mode / missing boxes in box mode
+        with pytest.raises(ValueError):
+            TrackingEval("MOTS").update_sequence(
+                seq_box, Predictions(labels=[2], masks=pixels, track_ids=[1], frame_ids=[1])
+            )
+        with pytest.raises(ValueError):
+            TrackingEval("MOTS").update_sequence(
+                seq_mask, Predictions(labels=[2], xywh=[[0, 0, 4, 4]], track_ids=[1], frame_ids=[1])
+            )
+        with pytest.raises(ValueError):
+            TrackingEval("MOT17").update_sequence(
+                seq_mask, Predictions(labels=[1], xywh=[[0, 0, 4, 4]], track_ids=[1], frame_ids=[1])
+            )
+        with pytest.raises(ValueError):
+            TrackingEval("MOT17").update_sequence(
+                seq_box, Predictions(labels=[1], masks=pixels, track_ids=[1], frame_ids=[1])
+            )
+
+        # Missing track_ids on pred
+        with pytest.raises(ValueError):
+            TrackingEval("MOT17").update_sequence(seq_box, Predictions(labels=[1], xywh=[[0, 0, 4, 4]], frame_ids=[1]))
+
+        # Missing both frame_ids and image_ids on pred
+        with pytest.raises(ValueError):
+            TrackingEval("MOT17").update_sequence(seq_box, Predictions(labels=[1], xywh=[[0, 0, 4, 4]], track_ids=[1]))
+        with pytest.raises(ValueError):
+            TrackingEval("MOT17").update_dataset(ds_box, Predictions(labels=[1], xywh=[[0, 0, 4, 4]], track_ids=[1]))
+
+        # Out-of-range frame_id
+        for bad_f in (0, 3):
+            with pytest.raises(ValueError):
+                TrackingEval("MOT17").update_sequence(
+                    seq_box, Predictions(labels=[1], xywh=[[0, 0, 4, 4]], track_ids=[1], frame_ids=[bad_f])
+                )
+
+        # Unknown image_id
+        with pytest.raises(ValueError, match="999"):
+            TrackingEval("MOT17").update_sequence(
+                seq_box, Predictions(labels=[1], xywh=[[0, 0, 4, 4]], track_ids=[1], image_ids=[999])
+            )
+        with pytest.raises(ValueError, match="999"):
+            TrackingEval("MOT17").update_dataset(
+                ds_box, Predictions(labels=[1], xywh=[[0, 0, 4, 4]], track_ids=[1], image_ids=[999])
+            )
+
+        # Conflicting frame_id vs image_id (image_id=1 belongs to frame 1, not frame 2)
+        with pytest.raises(ValueError):
+            TrackingEval("MOT17").update_sequence(
+                seq_box, Predictions(labels=[1], xywh=[[0, 0, 4, 4]], track_ids=[1], frame_ids=[2], image_ids=[1])
+            )
+        with pytest.raises(ValueError):
+            TrackingEval("MOT17").update_dataset(
+                ds_box, Predictions(labels=[1], xywh=[[0, 0, 4, 4]], track_ids=[1], frame_ids=[2], image_ids=[1])
+            )
+
+    def test_io_loaders_missing_and_malformed_files(self, tmp_path):
+        missing = tmp_path / "missing"
+        for fn in (io.load_mot, io.load_mots, io.load_mot_predictions, io.load_mots_predictions):
+            with pytest.raises(FileNotFoundError):
+                fn(missing)
+
+        # Non-UTF-8 MOTS file
+        bad_utf8 = tmp_path / "bad_utf8"
+        (bad_utf8 / "gt" / "seq1" / "gt").mkdir(parents=True)
+        (bad_utf8 / "gt" / "seq1" / "seqinfo.ini").write_text("[Sequence]\nname=seq1\nseqLength=1\n")
+        (bad_utf8 / "gt" / "seq1" / "gt" / "gt.txt").write_bytes(b"\xff\xfe\xfd\n")
+        with pytest.raises(ValueError):
+            io.load_mots(bad_utf8 / "gt")
+
+        # Wrong column count in MOTS (5 columns instead of 6)
+        bad_cols = tmp_path / "bad_cols"
+        (bad_cols / "gt" / "seq1" / "gt").mkdir(parents=True)
+        (bad_cols / "gt" / "seq1" / "seqinfo.ini").write_text("[Sequence]\nname=seq1\nseqLength=1\n")
+        (bad_cols / "gt" / "seq1" / "gt" / "gt.txt").write_text("1 1 2 4 4\n")
+        with pytest.raises(ValueError):
+            io.load_mots(bad_cols / "gt")
+        (bad_cols / "pred").mkdir()
+        (bad_cols / "pred" / "seq1.txt").write_text("1 1 2 4 4\n")
+        with pytest.raises(ValueError):
+            io.load_mots_predictions(bad_cols / "pred")
+
+        # MOT17 folders with geometry='mask' rejected
+        mot_dir = tmp_path / "mot"
+        (mot_dir / "gt" / "seq1" / "gt").mkdir(parents=True)
+        (mot_dir / "gt" / "seq1" / "seqinfo.ini").write_text("[Sequence]\nname=seq1\nseqLength=1\n")
+        (mot_dir / "gt" / "seq1" / "gt" / "gt.txt").write_text("1,1,0,0,10,10,1,1,1\n")
+        (mot_dir / "pred").mkdir()
+        (mot_dir / "pred" / "seq1.txt").write_text("1,1,0,0,10,10,0.9\n")
+        with pytest.raises(ValueError):
+            TrackingEval("MOT17", geometry="mask").update_folders(mot_dir / "gt", mot_dir / "pred")
+
+        # Malformed MOT prediction row (< 6 columns)
+        (mot_dir / "pred" / "seq1.txt").write_text("1,1,0,0,10\n")
+        with pytest.raises(ValueError):
+            io.load_mot_predictions(mot_dir / "pred")
+
+    def test_io_seqmap_path_traversal_and_absent_gt_sequence(self, tmp_path):
+        mot_dir = tmp_path / "mot"
+        (mot_dir / "gt" / "seq1" / "gt").mkdir(parents=True)
+        (mot_dir / "gt" / "seq1" / "seqinfo.ini").write_text("[Sequence]\nname=seq1\nseqLength=1\n")
+        (mot_dir / "gt" / "seq1" / "gt" / "gt.txt").write_text("1,1,0,0,10,10,1,1,1\n")
+        (mot_dir / "pred").mkdir()
+        (mot_dir / "pred" / "seq1.txt").write_text("1,1,0,0,10,10,0.9\n")
+
+        mots_dir = tmp_path / "mots"
+        (mots_dir / "gt" / "seq1" / "gt").mkdir(parents=True)
+        (mots_dir / "gt" / "seq1" / "seqinfo.ini").write_text("[Sequence]\nname=seq1\nseqLength=1\n")
+        (mots_dir / "gt" / "seq1" / "gt" / "gt.txt").write_text("1 1 2 16 16 b04<00000^5\n")
+        (mots_dir / "pred").mkdir()
+        (mots_dir / "pred" / "seq1.txt").write_text("1 1 2 16 16 b04<00000^5\n")
+
+        traversal_seqmap = tmp_path / "traversal_seqmap.txt"
+        traversal_seqmap.write_text("name\n../escape\n")
+
+        with pytest.raises(ValueError):
+            io.load_mot(mot_dir / "gt", seqmap=traversal_seqmap)
+        with pytest.raises(ValueError):
+            io.load_mots(mots_dir / "gt", seqmap=traversal_seqmap)
+        with pytest.raises(ValueError):
+            io.load_mot_predictions(mot_dir / "pred", seqmap=traversal_seqmap)
+        with pytest.raises(ValueError):
+            io.load_mots_predictions(mots_dir / "pred", seqmap=traversal_seqmap)
+        with pytest.raises(ValueError):
+            TrackingEval().update_folders(mot_dir / "gt", mot_dir / "pred", seqmap=traversal_seqmap)
+        with pytest.raises(ValueError):
+            TrackingEval("MOTS").update_folders(mots_dir / "gt", mots_dir / "pred", seqmap=traversal_seqmap)
+
+        absent_seqmap = tmp_path / "absent_seqmap.txt"
+        absent_seqmap.write_text("name\nabsent-seq\n")
+        gt_mot = io.load_mot(mot_dir / "gt")
+        gt_mots = io.load_mots(mots_dir / "gt")
+        with pytest.raises(ValueError):
+            io.load_mot_predictions(mot_dir / "pred", seqmap=absent_seqmap, gt=gt_mot)
+        with pytest.raises(ValueError):
+            io.load_mots_predictions(mots_dir / "pred", seqmap=absent_seqmap, gt=gt_mots)
+
+    def test_tao_io_and_evaluator_errors(self, tmp_path):
+        missing = tmp_path / "missing_tao.json"
+        with pytest.raises(FileNotFoundError):
+            io.load_tao(missing)
+        with pytest.raises(FileNotFoundError):
+            io.load_tao_predictions(missing)
+
+        bad_json = tmp_path / "bad.json"
+        bad_json.write_text("{not json")
+        with pytest.raises(ValueError):
+            io.load_tao(bad_json)
+        with pytest.raises(ValueError):
+            io.load_tao_predictions(bad_json)
+
+        valid_gt = {
+            "videos": [{"id": 1, "name": "v1", "neg_category_ids": [], "not_exhaustive_category_ids": []}],
+            "images": [{"id": 10, "video_id": 1, "frame_index": 1, "width": 100, "height": 100}],
+            "categories": [{"id": 1, "name": "car"}],
+            "annotations": [
+                {"id": 1, "image_id": 10, "video_id": 1, "category_id": 1, "track_id": 1, "bbox": [0, 0, 10, 10]}
+            ],
+        }
+        gt_path = tmp_path / "tao_gt.json"
+        gt_path.write_text(json.dumps(valid_gt))
+        gt = io.load_tao(gt_path)
+
+        # Omitting neg_category_ids defaults to [] under the Slice 5B contract
+        no_neg_path = tmp_path / "no_neg_tao_gt.json"
+        no_neg_gt = copy.deepcopy(valid_gt)
+        no_neg_gt["videos"][0].pop("neg_category_ids")
+        no_neg_path.write_text(json.dumps(no_neg_gt))
+        assert io.load_tao(no_neg_path).sequences[0].neg_category_ids == []
+
+        # Missing required top-level key raises ValueError
+        bad_gt_path = tmp_path / "bad_tao_gt.json"
+        bad_gt = copy.deepcopy(valid_gt)
+        bad_gt.pop("videos")
+        bad_gt_path.write_text(json.dumps(bad_gt))
+        with pytest.raises(ValueError):
+            io.load_tao(bad_gt_path)
+
+        pred_path = tmp_path / "tao_pred.json"
+        # Unknown image_id when gt is provided
+        pred_path.write_text(
+            json.dumps([{"image_id": 999, "category_id": 1, "track_id": 1, "score": 0.9, "bbox": [0, 0, 10, 10]}])
+        )
+        with pytest.raises(ValueError):
+            io.load_tao_predictions(pred_path, gt=gt)
+
+        # Mismatched video_id when gt is provided
+        pred_path.write_text(
+            json.dumps(
+                [{"image_id": 10, "video_id": 2, "category_id": 1, "track_id": 1, "score": 0.9, "bbox": [0, 0, 10, 10]}]
+            )
+        )
+        with pytest.raises(ValueError):
+            io.load_tao_predictions(pred_path, gt=gt)
+
+        # Missing score
+        pred_path.write_text(json.dumps([{"image_id": 10, "category_id": 1, "track_id": 1, "bbox": [0, 0, 10, 10]}]))
+        with pytest.raises(ValueError):
+            io.load_tao_predictions(pred_path, gt=gt)
+
+        # Wrong argument types
+        with pytest.raises(TypeError):
+            io.load_tao(42)
+        with pytest.raises(TypeError):
+            io.load_tao_predictions(pred_path, gt="not-a-dataset")
+
+        # TrackingEval("TAO") rejects array update() and folder update_folders()
+        row = [[1, 1, 0, 0, 10, 10, 1, 1, 1]]
+        with pytest.raises(ValueError, match="TAO"):
+            TrackingEval("TAO").update("v1", row, row, num_frames=1)
+        with pytest.raises(ValueError, match="TAO"):
+            TrackingEval("TAO").update_folders(tmp_path, tmp_path)
+
+    def test_ytvis_io_and_evaluator_errors(self, tmp_path):
+        missing = tmp_path / "missing_ytvis.json"
+        with pytest.raises(FileNotFoundError):
+            io.load_ytvis(missing)
+        with pytest.raises(FileNotFoundError):
+            io.load_ytvis_predictions(missing)
+
+        bad_json = tmp_path / "bad_ytvis.json"
+        bad_json.write_text("{not json")
+        with pytest.raises(ValueError):
+            io.load_ytvis(bad_json)
+        with pytest.raises(ValueError):
+            io.load_ytvis_predictions(bad_json)
+
+        valid_gt = {
+            "videos": [{"id": 1, "width": 20, "height": 20, "file_names": ["v1/0.jpg", "v1/1.jpg"]}],
+            "categories": [{"id": 1, "name": "cat"}],
+            "annotations": [
+                {
+                    "id": 10,
+                    "video_id": 1,
+                    "category_id": 1,
+                    "iscrowd": 0,
+                    "bboxes": [[0, 0, 10, 10], None],
+                    "areas": [100.0, None],
+                    "segmentations": [[[0, 0, 10, 0, 10, 10, 0, 10]], None],
+                }
+            ],
+        }
+        gt_path = tmp_path / "ytvis_gt.json"
+        gt_path.write_text(json.dumps(valid_gt))
+        gt = io.load_ytvis(gt_path)
+
+        bad_gt_variants = []
+        for missing_key in ("videos", "categories", "annotations"):
+            d = copy.deepcopy(valid_gt)
+            d.pop(missing_key)
+            bad_gt_variants.append(d)
+
+        # Duplicate video / category / annotation IDs
+        dup_vid = copy.deepcopy(valid_gt)
+        dup_vid["videos"].append(copy.deepcopy(valid_gt["videos"][0]))
+        bad_gt_variants.append(dup_vid)
+
+        dup_cat = copy.deepcopy(valid_gt)
+        dup_cat["categories"].append(copy.deepcopy(valid_gt["categories"][0]))
+        bad_gt_variants.append(dup_cat)
+
+        dup_ann = copy.deepcopy(valid_gt)
+        dup_ann["annotations"].append(copy.deepcopy(valid_gt["annotations"][0]))
+        bad_gt_variants.append(dup_ann)
+
+        # Missing annotation id
+        no_ann_id = copy.deepcopy(valid_gt)
+        no_ann_id["annotations"][0].pop("id")
+        bad_gt_variants.append(no_ann_id)
+
+        # Unknown video_id / category_id
+        bad_vid_ref = copy.deepcopy(valid_gt)
+        bad_vid_ref["annotations"][0]["video_id"] = 999
+        bad_gt_variants.append(bad_vid_ref)
+
+        bad_cat_ref = copy.deepcopy(valid_gt)
+        bad_cat_ref["annotations"][0]["category_id"] = 999
+        bad_gt_variants.append(bad_cat_ref)
+
+        # Missing / zero / mismatched video length
+        empty_len = copy.deepcopy(valid_gt)
+        empty_len["videos"][0]["file_names"] = []
+        bad_gt_variants.append(empty_len)
+
+        mismatch_len = copy.deepcopy(valid_gt)
+        mismatch_len["videos"][0]["length"] = 5
+        bad_gt_variants.append(mismatch_len)
+
+        # Mismatched annotation list lengths & zero non-null frames
+        bad_seg_len = copy.deepcopy(valid_gt)
+        bad_seg_len["annotations"][0]["segmentations"] = [[[0, 0, 10, 0, 10, 10, 0, 10]]]
+        bad_gt_variants.append(bad_seg_len)
+
+        no_geom = copy.deepcopy(valid_gt)
+        no_geom["annotations"][0]["segmentations"] = [None, None]
+        no_geom["annotations"][0]["bboxes"] = [None, None]
+        bad_gt_variants.append(no_geom)
+
+        bad_rle = copy.deepcopy(valid_gt)
+        bad_rle["annotations"][0]["segmentations"] = [{"size": [20, 20], "counts": "not_rle"}, None]
+        bad_gt_variants.append(bad_rle)
+
+        bad_gt_file = tmp_path / "bad_ytvis_gt.json"
+        for variant in bad_gt_variants:
+            bad_gt_file.write_text(json.dumps(variant))
+            with pytest.raises(ValueError):
+                io.load_ytvis(bad_gt_file)
+
+        # Prediction errors
+        base_pred = {
+            "video_id": 1,
+            "category_id": 1,
+            "score": 0.9,
+            "bboxes": [[0, 0, 10, 10], None],
+            "segmentations": [[[0, 0, 10, 0, 10, 10, 0, 10]], None],
+        }
+        bad_pred_variants = [
+            {"not": "a list"},
+            [{k: v for k, v in base_pred.items() if k != "score"}],
+            [{k: v for k, v in base_pred.items() if k not in ("bboxes", "segmentations")}],
+            [{**base_pred, "bboxes": [None, None], "segmentations": [None, None]}],
+            [{**base_pred, "bboxes": [[0, 0, 10, 10]]}],
+            [{**base_pred, "video_id": 999}],
+            [{**base_pred, "segmentations": [{"size": [20, 20], "counts": "not_rle"}, None]}],
+        ]
+        pred_path = tmp_path / "ytvis_pred.json"
+        for variant in bad_pred_variants:
+            pred_path.write_text(json.dumps(variant))
+            with pytest.raises(ValueError):
+                io.load_ytvis_predictions(pred_path, gt=gt)
+
+        # Wrong argument types
+        with pytest.raises(TypeError):
+            io.load_ytvis(42)  # type: ignore[arg-type]
+        with pytest.raises(TypeError):
+            io.load_ytvis_predictions(42)  # type: ignore[arg-type]
+        pred_path.write_text(json.dumps([base_pred]))
+        with pytest.raises(TypeError):
+            io.load_ytvis_predictions(pred_path, gt="not-a-dataset")  # type: ignore[arg-type]
+
+        # TrackingEval("YouTubeVIS") error paths
+        row = [[1, 1, 0, 0, 10, 10, 1, 1, 1]]
+        with pytest.raises(ValueError, match="YouTubeVIS"):
+            TrackingEval("YouTubeVIS").update("v1", row, row, num_frames=1)
+        with pytest.raises(ValueError, match="YouTubeVIS"):
+            TrackingEval("YouTubeVIS").update_folders(tmp_path, tmp_path)
+
+        # Missing track_ids on manually constructed Sequence (even with crowd=True)
+        seq_no_tid = Sequence(
+            Annotations(labels=[1], xywh=[[0, 0, 10, 10]], crowd=[True], frame_ids=[1]),
+            name="v1",
+            num_frames=1,
+            classes=[{"id": 1, "name": "cat"}],
+        )
+        pred_box = Predictions(labels=[1], xywh=[[0, 0, 10, 10]], track_ids=[1], frame_ids=[1], scores=[0.9])
+        with pytest.raises(ValueError):
+            TrackingEval("YouTubeVIS", geometry="box").update_sequence(seq_no_tid, pred_box)
+
+        # Active geometry missing on dataset/predictions
+        seq_box_only = Sequence(
+            Annotations(labels=[1], xywh=[[0, 0, 10, 10]], track_ids=[1], frame_ids=[1]),
+            name="v1",
+            num_frames=1,
+            classes=[{"id": 1, "name": "cat"}],
+        )
+        with pytest.raises(ValueError):
+            TrackingEval("YouTubeVIS", geometry="mask").update_sequence(seq_box_only, pred_box)
+
+    @pytest.mark.parametrize("field", ["neg_category_ids", "not_exhaustive_category_ids"])
+    def test_sequence_federated_category_ids_errors(self, field):
+        anns = Annotations(labels=[1], xywh=[[0, 0, 10, 10]], track_ids=[1], frame_ids=[1])
+        for bad in (
+            [True],
+            [1.0],
+            [1.5],
+            [-1],
+            np.array([True], dtype=np.bool_),
+            np.array([1.0], dtype=np.float64),
+            np.array([[1, 2]], dtype=np.int64),
+            np.array([-1], dtype=np.int64),
+        ):
+            with pytest.raises(ValueError):
+                Sequence(anns, name="s", num_frames=1, **{field: bad})
+        for bad_type in ("123", b"123", {1: 2}, 42, ["a"]):
+            with pytest.raises(TypeError):
+                Sequence(anns, name="s", num_frames=1, **{field: bad_type})
+
+        class SmallIndex:
+            def __index__(self):
+                return 5
+
+        assert getattr(Sequence(anns, name="s", num_frames=1, **{field: [SmallIndex()]}), field) == [5]
+
+        class HugeIndex:
+            def __index__(self):
+                return 1 << 128
+
+        with pytest.raises(ValueError):
+            Sequence(anns, name="s", num_frames=1, **{field: [HugeIndex()]})
+
+        import collections.abc
+
+        class HugeLazyBadSeq(collections.abc.Sequence):
+            def __len__(self):
+                return 10**12
+
+            def __getitem__(self, idx):
+                return "bad"
+
+        with pytest.raises(TypeError):
+            Sequence(anns, name="s", num_frames=1, **{field: HugeLazyBadSeq()})

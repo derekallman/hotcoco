@@ -266,9 +266,24 @@ for cat in result["per_category"][:5]:  # top 5 regressions
     print(f"{cat['cat_name']:<20} {cat['delta']:+.3f}")
 ```
 
-### Plotting
+### Plotting and HTML diff
 
 `plot.comparison_bar()` and `plot.category_deltas()` draw the result — see [Model comparison](plotting.md#model-comparison) in the plotting guide.
+
+For a shareable offline report with no optional dependencies, write a single-file Cyanotype HTML diff:
+
+```python
+hotcoco.compare_html(
+    ev_a,
+    ev_b,
+    "diff.html",
+    name_a="Baseline",
+    name_b="Candidate",
+    n_bootstrap=1000,
+)
+```
+
+It embeds KPI deltas, a summary metric forest plot, precision-recall overlays, TIDE error diffs, top category shifts, and a sortable per-category table using inline SVG and system fonts. Pass `images_dir="path/to/images"` (requires optional Pillow) to also embed resized side-by-side failure crops with toggleable GT/TP/FP/FN box overlays.
 
 See [`compare`](../api/cocoeval.md#compare) in the API reference for the full return shape.
 
@@ -322,6 +337,6 @@ Each diagnostic has a command-line form:
 | TIDE | `coco eval --tide` (`--tide-pos-thr`, `--tide-bg-thr`) |
 | Calibration | `coco eval --calibration` (`--cal-bins`, `--cal-iou-thr`) |
 | Per-image diagnostics | `coco eval --diagnostics` (`--diag-iou-thr`, `--diag-score-thr`) |
-| Model comparison | `coco compare --dt-a --dt-b` (`--bootstrap`, `--json`) |
+| Model comparison | `coco compare --dt-a --dt-b` (`--bootstrap`, `--html`, `--images-dir`, `--max-crops`, `--theme`, `--json`) |
 
 Flags and defaults are in [`coco eval`](../cli.md#coco-eval) and [`coco compare`](../cli.md#coco-compare).

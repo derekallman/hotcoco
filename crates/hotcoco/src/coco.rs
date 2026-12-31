@@ -2074,6 +2074,15 @@ impl GtView {
         }
     }
 
+    /// Whether the view has the geometry column required by `iou_type`.
+    pub(crate) fn has_geometry(&self, iou_type: crate::params::IouType) -> bool {
+        match iou_type {
+            crate::params::IouType::Keypoints => self.has_keypoints,
+            crate::params::IouType::Segm => self.has_masks,
+            _ => self.has_boxes,
+        }
+    }
+
     /// How many annotations.
     pub(crate) fn len(&self) -> usize {
         self.table.len()

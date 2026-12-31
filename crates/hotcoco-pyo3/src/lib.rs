@@ -10,6 +10,7 @@ use hotcoco_core::Annotation;
 
 mod convert;
 mod data;
+mod io;
 mod live;
 mod mask;
 mod metrics;
@@ -4173,6 +4174,219 @@ fn init_as_lvis(py: Python<'_>) -> PyResult<()> {
     Ok(())
 }
 
+/// Sync live Python `params` into `inner.params` for both evaluators before a
+/// read-only comparison, handling `eval_a is eval_b` without a double borrow.
+fn sync_eval_pair(py: Python<'_>, eval_a: &Bound<'_, PyCOCOeval>, eval_b: &Bound<'_, PyCOCOeval>) {
+    {
+        let mut a = eval_a.borrow_mut();
+        let a_ref = &mut *a;
+        a_ref
+            .inner
+            .params
+            .clone_from(&a_ref.params.borrow(py).inner);
+    }
+    if !eval_a.is(eval_b) {
+        let mut b = eval_b.borrow_mut();
+        let b_ref = &mut *b;
+        b_ref
+            .inner
+            .params
+            .clone_from(&b_ref.params.borrow(py).inner);
+    }
+}
+
+fn round4(v: f64) -> f64 {
+    (v * 10_000.0).round() / 10_000.0
+}
+
+fn tide_to_pydict(py: Python<'_>, te: &hotcoco_core::TideErrors) -> PyResult<Py<PyAny>> {
+    let delta_ap = map_to_dict(py, &te.delta_ap)?;
+    let counts = map_to_dict(py, &te.counts)?;
+    let dict = PyDict::new(py);
+    dict.set_item("delta_ap", delta_ap)?;
+    dict.set_item("counts", counts)?;
+    dict.set_item("ap_base", te.ap_base)?;
+    dict.set_item("pos_thr", te.pos_thr)?;
+    dict.set_item("bg_thr", te.bg_thr)?;
+    Ok(dict.into_any().unbind())
+}
+
+fn img_summaries_to_pydict(
+    py: Python<'_>,
+    summaries: &std::collections::HashMap<u64, hotcoco_core::ImageSummary>,
+) -> PyResult<Py<PyAny>> {
+    let out = PyDict::new(py);
+    for (&img_id, s) in summaries {
+        let d = PyDict::new(py);
+        d.set_item("tp", s.tp)?;
+        d.set_item("fp", s.fp)?;
+        d.set_item("fn", s.fn_count)?;
+        d.set_item("f1", s.f1)?;
+        d.set_item("ap", s.ap)?;
+        out.set_item(img_id, d)?;
+    }
+    Ok(out.into_any().unbind())
+}
+
+#[pyfunction]
+#[pyo3(
+    signature = (eval_a, eval_b, include_crop_summaries=false, crop_iou_thr=0.5, crop_score_thr=0.5),
+    text_signature = "(eval_a, eval_b, include_crop_summaries=False, crop_iou_thr=0.5, crop_score_thr=0.5)"
+)]
+fn _compare_html_extras(
+    py: Python<'_>,
+    eval_a: &Bound<'_, PyCOCOeval>,
+    eval_b: &Bound<'_, PyCOCOeval>,
+    include_crop_summaries: bool,
+    crop_iou_thr: f64,
+    crop_score_thr: f64,
+) -> PyResult<Py<PyAny>> {
+    sync_eval_pair(py, eval_a, eval_b);
+    let a = eval_a.borrow();
+    let b = eval_b.borrow();
+    let a_inner = &a.inner;
+    let b_inner = &b.inner;
+    let extras = py
+        .detach(|| {
+            hotcoco_core::compare_html_extras(
+                a_inner,
+                b_inner,
+                include_crop_summaries,
+                crop_iou_thr,
+                crop_score_thr,
+            )
+        })
+        .map_err(to_pyerr)?;
+
+    let prov_a = a.inner.provenance();
+    let prov_b = b.inner.provenance();
+    let devs_a = a.inner.reference_deviations();
+    let devs_b = b.inner.reference_deviations();
+
+    let curves = PyList::empty(py);
+    for c in &extras.pr_curves {
+        let d = PyDict::new(py);
+        d.set_item("label", format!("IoU {:.2}", c.iou_thr))?;
+        let rec: Vec<f64> = c.rec.iter().map(|&v| round4(v)).collect();
+        let pa: Vec<Option<f64>> = c
+            .prec_a
+            .iter()
+            .map(|opt| opt.filter(|v| v.is_finite()).map(round4))
+            .collect();
+        let pb: Vec<Option<f64>> = c
+            .prec_b
+            .iter()
+            .map(|opt| opt.filter(|v| v.is_finite()).map(round4))
+            .collect();
+        d.set_item("rec", rec)?;
+        d.set_item("a", pa)?;
+        d.set_item("b", pb)?;
+        curves.append(d)?;
+    }
+
+    let dict = PyDict::new(py);
+    dict.set_item("num_images", extras.num_images)?;
+    dict.set_item("iou_type", extras.iou_type.to_string())?;
+    dict.set_item("is_benchmark_standard_a", prov_a.is_benchmark_standard())?;
+    dict.set_item("is_benchmark_standard_b", prov_b.is_benchmark_standard())?;
+    dict.set_item("provenance_a", provenance_str(prov_a)?)?;
+    dict.set_item("provenance_b", provenance_str(prov_b)?)?;
+    dict.set_item("deviations_a", devs_a)?;
+    dict.set_item("deviations_b", devs_b)?;
+    dict.set_item("pr_curves", curves)?;
+    dict.set_item(
+        "tide_a",
+        match &extras.tide_a {
+            Some(te) => tide_to_pydict(py, te)?,
+            None => py.None(),
+        },
+    )?;
+    dict.set_item(
+        "tide_b",
+        match &extras.tide_b {
+            Some(te) => tide_to_pydict(py, te)?,
+            None => py.None(),
+        },
+    )?;
+    dict.set_item("crop_iou_thr_a", extras.crop_iou_thr_a)?;
+    dict.set_item("crop_iou_thr_b", extras.crop_iou_thr_b)?;
+    dict.set_item(
+        "img_summary_a",
+        match &extras.img_summary_a {
+            Some(s) => img_summaries_to_pydict(py, s)?,
+            None => py.None(),
+        },
+    )?;
+    dict.set_item(
+        "img_summary_b",
+        match &extras.img_summary_b {
+            Some(s) => img_summaries_to_pydict(py, s)?,
+            None => py.None(),
+        },
+    )?;
+    Ok(dict.into_any().unbind())
+}
+
+fn statuses_to_pydicts(
+    py: Python<'_>,
+    st: &hotcoco_core::CropAnnotationStatuses,
+) -> PyResult<(Py<PyAny>, Py<PyAny>)> {
+    let dt_dict = PyDict::new(py);
+    for (&id, &status) in &st.dt_status {
+        let s = match status {
+            hotcoco_core::DtStatus::Tp => "tp",
+            hotcoco_core::DtStatus::Fp => "fp",
+        };
+        dt_dict.set_item(id, s)?;
+    }
+    let gt_dict = PyDict::new(py);
+    for (&id, &status) in &st.gt_status {
+        let s = match status {
+            hotcoco_core::GtStatus::Matched => "matched",
+            hotcoco_core::GtStatus::Fn => "fn",
+        };
+        gt_dict.set_item(id, s)?;
+    }
+    Ok((dt_dict.into_any().unbind(), gt_dict.into_any().unbind()))
+}
+
+#[pyfunction]
+#[pyo3(
+    signature = (eval_a, eval_b, img_ids, crop_iou_thr=0.5, crop_score_thr=0.5),
+    text_signature = "(eval_a, eval_b, img_ids, crop_iou_thr=0.5, crop_score_thr=0.5)"
+)]
+fn _crop_statuses(
+    py: Python<'_>,
+    eval_a: &Bound<'_, PyCOCOeval>,
+    eval_b: &Bound<'_, PyCOCOeval>,
+    img_ids: Vec<u64>,
+    crop_iou_thr: f64,
+    crop_score_thr: f64,
+) -> PyResult<Py<PyAny>> {
+    sync_eval_pair(py, eval_a, eval_b);
+    let a = eval_a.borrow();
+    let b = eval_b.borrow();
+    let a_inner = &a.inner;
+    let b_inner = &b.inner;
+    let id_set: std::collections::HashSet<u64> = img_ids.into_iter().collect();
+    let (sa, sb) = py
+        .detach(|| -> hotcoco_core::error::Result<_> {
+            let sa = a_inner.crop_annotation_statuses(crop_iou_thr, crop_score_thr, &id_set)?;
+            let sb = b_inner.crop_annotation_statuses(crop_iou_thr, crop_score_thr, &id_set)?;
+            Ok((sa, sb))
+        })
+        .map_err(to_pyerr)?;
+
+    let (dt_a, gt_a) = statuses_to_pydicts(py, &sa)?;
+    let (dt_b, gt_b) = statuses_to_pydicts(py, &sb)?;
+    let dict = PyDict::new(py);
+    dict.set_item("dt_status_a", dt_a)?;
+    dict.set_item("gt_status_a", gt_a)?;
+    dict.set_item("dt_status_b", dt_b)?;
+    dict.set_item("gt_status_b", gt_b)?;
+    Ok(dict.into_any().unbind())
+}
+
 /// Compare two model evaluations on the same dataset.
 ///
 /// Both evaluators must have had ``evaluate()`` called. Returns a dict with
@@ -4204,12 +4418,17 @@ fn init_as_lvis(py: Python<'_>) -> PyResult<()> {
 )]
 fn compare(
     py: Python<'_>,
-    eval_a: &PyCOCOeval,
-    eval_b: &PyCOCOeval,
+    eval_a: &Bound<'_, PyCOCOeval>,
+    eval_b: &Bound<'_, PyCOCOeval>,
     n_bootstrap: usize,
     seed: u64,
     confidence: f64,
 ) -> PyResult<Py<PyAny>> {
+    sync_eval_pair(py, eval_a, eval_b);
+    let a = eval_a.borrow();
+    let b = eval_b.borrow();
+    let a_inner = &a.inner;
+    let b_inner = &b.inner;
     let opts = hotcoco_core::CompareOpts {
         n_bootstrap,
         seed,
@@ -4219,7 +4438,7 @@ fn compare(
     // ranges) are bad input, a `ValueError`; an input not yet evaluated is a
     // call made too early, a `RuntimeError`, as for `tide_errors()`.
     let result = py
-        .detach(|| hotcoco_core::compare(&eval_a.inner, &eval_b.inner, &opts))
+        .detach(|| hotcoco_core::compare(a_inner, b_inner, &opts))
         .map_err(to_pyerr)?;
 
     let metrics_a = map_to_dict(py, &result.metrics_a)?;
@@ -4284,10 +4503,13 @@ fn hotcoco(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<data::PyPredictions>()?;
     m.add_class::<data::PyImage>()?;
     m.add_class::<data::PyDataset>()?;
+    m.add_class::<data::PySequence>()?;
     m.add_class::<native::PyDetectionEval>()?;
     m.add_function(wrap_pyfunction!(init_as_pycocotools, m)?)?;
     m.add_function(wrap_pyfunction!(init_as_lvis, m)?)?;
     m.add_function(wrap_pyfunction!(compare, m)?)?;
+    m.add_function(wrap_pyfunction!(_compare_html_extras, m)?)?;
+    m.add_function(wrap_pyfunction!(_crop_statuses, m)?)?;
     m.add("HotcocoWarning", py.get_type::<HotcocoWarning>())?;
     m.add(
         "ReferenceDeviationWarning",
@@ -4312,6 +4534,8 @@ fn hotcoco(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_submodule(&semantic_mod)?;
     let tracking_mod = tracking::register(py)?;
     m.add_submodule(&tracking_mod)?;
+    let io_mod = io::register(py)?;
+    m.add_submodule(&io_mod)?;
 
     // mask submodule — the pycocotools.mask mirror. `bbox_iou` is the
     // primitive object itself, not a second binding of the kernel.

@@ -12,6 +12,7 @@
 //! [`types::Image`] cannot say, so [`Dataset::save`] writes a file back with
 //! the keys it had. [`Image::written`] is that rule.
 
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -21,6 +22,8 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use super::classes::Classes;
 use super::objects::{Annotations, ObjectFilter};
+use super::sequence::Sequence;
+use super::store::{ColumnData, ColumnEntry, cols};
 use crate::ann_index::{AnnIndex, IdIndex};
 use crate::coco::{
     AreaRule, COCO, GroundTruthColumns, GroundTruthSource, GtView, OffsetIds, sample_image_ids,
@@ -98,8 +101,18 @@ impl PartialEq for Image {
 
 impl Image {
     /// The image of `record`, read with the keys `given`.
-    fn of(record: types::Image, given: ImageKeys) -> Self {
+    pub(crate) fn of(record: types::Image, given: ImageKeys) -> Self {
         Image { record, given }
+    }
+
+    pub(super) fn set_id(&mut self, id: u64) {
+        self.record.id = id;
+    }
+
+    pub(super) fn set_dims(&mut self, width: u32, height: u32, given: ImageKeys) {
+        self.record.width = width;
+        self.record.height = height;
+        self.given = given;
     }
 
     /// The image as the record of a COCO file. The record does not say which
@@ -445,56 +458,73 @@ impl Serialize for WrittenCategory<'_> {
     }
 }
 
-/// Each image's annotation rows, and each image id's position.
+/// Each image's annotation rows, and each image id's position, stored as a
+/// flat CSR index (`positions` / `spans` / `rows_u32`).
 #[derive(Debug, Clone, Default)]
-struct Index {
+struct ImageIndex {
     /// Image id to position in the image list. An id that appears twice maps
     /// to its last position, as [`COCO`]'s lookup does.
     positions: FxHashMap<u64, usize>,
-    /// `rows[offsets[p]..offsets[p + 1]]` are the rows of the image at `p`.
-    offsets: Vec<usize>,
-    rows: Vec<u32>,
+    /// Flat `u32` row indices backing [`Dataset::rows_of`].
+    rows_u32: Vec<u32>,
+    /// `[start..end]` span into `rows_u32` per image position.
+    spans: Vec<std::ops::Range<usize>>,
 }
 
-impl Index {
+impl ImageIndex {
     /// The index of `images` over the `image_ids` column. The caller has
     /// checked that the row count fits `u32`.
     fn build(images: &[Image], image_ids: &[u64]) -> Self {
         let mut positions =
             FxHashMap::with_capacity_and_hasher(images.len(), rustc_hash::FxBuildHasher);
+        let mut counts = vec![0usize; images.len()];
         for (at, image) in images.iter().enumerate() {
             positions.insert(image.id(), at);
         }
-        let mut offsets = vec![0usize; images.len() + 1];
-        for id in image_ids {
-            if let Some(&at) = positions.get(id) {
-                offsets[at + 1] += 1;
+        for &id in image_ids {
+            if let Some(&at) = positions.get(&id) {
+                counts[at] += 1;
             }
         }
-        for at in 0..images.len() {
-            offsets[at + 1] += offsets[at];
+        let mut spans = Vec::with_capacity(images.len());
+        let mut cursor = Vec::with_capacity(images.len());
+        let mut offset = 0usize;
+        for &count in &counts {
+            spans.push(offset..offset + count);
+            cursor.push(offset);
+            offset += count;
         }
-        let mut next = offsets.clone();
-        let mut rows = vec![0u32; offsets[images.len()]];
-        for (row, id) in image_ids.iter().enumerate() {
-            if let Some(&at) = positions.get(id) {
-                rows[next[at]] = row as u32;
-                next[at] += 1;
+        let mut rows_u32 = vec![0u32; offset];
+        for (row, &id) in image_ids.iter().enumerate() {
+            if let Some(&at) = positions.get(&id) {
+                let dst = cursor[at];
+                rows_u32[dst] = row as u32;
+                cursor[at] = dst + 1;
             }
         }
-        Index {
+        ImageIndex {
             positions,
-            offsets,
-            rows,
+            rows_u32,
+            spans,
         }
     }
 
     fn rows_of(&self, position: usize) -> &[u32] {
-        match (self.offsets.get(position), self.offsets.get(position + 1)) {
-            (Some(&start), Some(&end)) => &self.rows[start..end],
-            _ => &[],
-        }
+        self.spans
+            .get(position)
+            .map_or(&[], |span| &self.rows_u32[span.clone()])
     }
+}
+
+/// The part of a dataset's class list that is one sequence's own: the classes
+/// `has` accepts.
+fn narrowed(classes: &Classes, has: impl Fn(u64) -> bool) -> Result<Classes> {
+    if classes.iter().all(|c| has(c.id())) {
+        return Ok(classes.clone());
+    }
+    let mut own = classes.to_categories();
+    own.retain(|c| has(c.id));
+    Classes::from_categories(own)
 }
 
 /// The warnings [`COCO`] records when it indexes a dataset with these
@@ -614,7 +644,10 @@ pub struct Dataset {
     /// them `cat_{id}`; the records get their empty name back.
     unnamed: Vec<u64>,
     annotations: Annotations,
-    index: Index,
+    index: ImageIndex,
+    /// Sequences when built via [`Dataset::from_sequences`] or a sequence loader;
+    /// empty for image-only datasets.
+    sequences: Vec<Sequence>,
     /// Every load warning: what indexing notices, classes that share a name,
     /// the segmentations these annotations hold that could not be read as
     /// masks, then what `noted` holds.
@@ -622,7 +655,7 @@ pub struct Dataset {
     noted: Noted,
 }
 
-/// The same images, classes, annotations, `info`, and licenses, each in the
+/// The same images, classes, annotations, sequences, `info`, and licenses, each in the
 /// same order. What loading noticed is not compared.
 impl PartialEq for Dataset {
     fn eq(&self, other: &Self) -> bool {
@@ -632,6 +665,7 @@ impl PartialEq for Dataset {
             && self.info == other.info
             && self.licenses == other.licenses
             && self.annotations == other.annotations
+            && self.sequences == other.sequences
     }
 }
 
@@ -768,6 +802,143 @@ impl Dataset {
         ))
     }
 
+    /// Builds a sequence-backed dataset from an ordered list of [`Sequence`]s.
+    ///
+    /// Frame [`Image`] ids are remapped sequentially to `1..=total_frames`,
+    /// sequence ids are assigned `1..=sequences.len()`, and the combined
+    /// [`Annotations`] carry populated `image_ids`, `sequence_ids`,
+    /// `sequence_names`, and `frame_ids`.
+    ///
+    /// With `classes`, every sequence takes that list. If it is empty, each
+    /// sequence keeps its own, and the dataset's is the one
+    /// [`Sequence::merge_classes`] makes of them.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidInput`] if two sequences share a name or name one
+    /// class differently, if the combined
+    /// annotations disagree on optional columns, or if total annotations exceed
+    /// `u32::MAX`.
+    pub fn from_sequences(classes: Classes, sequences: Vec<Sequence>) -> Result<Self> {
+        let (classes, mut sequences) = if classes.is_empty() {
+            (Sequence::merge_classes(&sequences)?, sequences)
+        } else {
+            let listed = |seq: Sequence| seq.with_classes(classes.clone());
+            let sequences = sequences.into_iter().map(listed).collect();
+            (classes, sequences)
+        };
+        let mut frame_offset = 0u64;
+        for (idx, seq) in sequences.iter_mut().enumerate() {
+            seq.renumber(idx as u64 + 1, frame_offset);
+            frame_offset += seq.num_frames() as u64;
+        }
+        Self::from_numbered_sequences(classes, sequences)
+    }
+
+    /// The dataset of `sequences` as they are: every frame keeps its image
+    /// id, and every sequence its class list.
+    pub(crate) fn from_numbered_sequences(
+        classes: Classes,
+        sequences: Vec<Sequence>,
+    ) -> Result<Self> {
+        let mut seen_names = FxHashSet::default();
+        let mut seen_seq_ids = FxHashSet::default();
+        let mut seen_image_ids = FxHashSet::default();
+        let mut total_anns = 0usize;
+        let mut total_frames = 0usize;
+        for seq in &sequences {
+            if !seen_names.insert(seq.name()) {
+                return Err(Error::InvalidInput(format!(
+                    "duplicate sequence name {:?}",
+                    seq.name()
+                )));
+            }
+            if !seen_seq_ids.insert(seq.id()) {
+                return Err(Error::InvalidInput(format!(
+                    "duplicate sequence id {} in sequence {:?}",
+                    seq.id(),
+                    seq.name()
+                )));
+            }
+            for frame in seq.frames() {
+                if !seen_image_ids.insert(frame.id()) {
+                    return Err(Error::InvalidInput(format!(
+                        "duplicate image id {} in sequence {:?}",
+                        frame.id(),
+                        seq.name()
+                    )));
+                }
+            }
+            total_anns = total_anns.saturating_add(seq.annotations().len());
+            total_frames = total_frames.saturating_add(seq.num_frames());
+        }
+        if u32::try_from(total_anns).is_err() {
+            return Err(Error::InvalidInput(format!(
+                "{total_anns} annotations are more than a dataset can index"
+            )));
+        }
+
+        let mut images = Vec::new();
+        images.try_reserve_exact(total_frames).map_err(|_| {
+            Error::InvalidInput(format!(
+                "{total_frames} frames are more than memory can hold"
+            ))
+        })?;
+        for seq in &sequences {
+            images.extend_from_slice(seq.frames());
+        }
+
+        let mut image_ids = Vec::with_capacity(total_anns);
+        let mut sequence_ids = Vec::with_capacity(total_anns);
+        let mut sequence_names = Vec::with_capacity(total_anns);
+        let mut ann_parts = Vec::with_capacity(sequences.len());
+        for seq in &sequences {
+            let anns = seq.annotations();
+            if !anns.is_empty() {
+                let fids = anns
+                    .frame_ids()
+                    .expect("Sequence guarantees frame_ids for non-empty annotations");
+                for &fid in fids {
+                    let frame = usize::try_from(fid - 1)
+                        .ok()
+                        .and_then(|i| seq.frames().get(i));
+                    let frame = frame.ok_or_else(|| {
+                        Error::InvalidInput(format!("sequence {:?}: no frame {fid}", seq.name()))
+                    })?;
+                    image_ids.push(frame.id());
+                    sequence_ids.push(seq.id());
+                    sequence_names.push(seq.name().to_owned());
+                }
+            }
+            ann_parts.push(anns);
+        }
+
+        let combined = Annotations::concat_parts(&ann_parts)?;
+        let (mut table, meta) = combined.into_parts();
+        table.insert_full(cols::IMAGE_ID, ColumnData::U64(image_ids))?;
+        table.insert_full(cols::SEQUENCE_ID, ColumnData::U64(sequence_ids))?;
+        table.insert_full(cols::SEQUENCE_NAME, ColumnData::Strings(sequence_names))?;
+        if !table.contains(cols::FRAME_ID) {
+            table.insert_full(cols::FRAME_ID, ColumnData::U64(Vec::new()))?;
+        }
+        if !table.contains(cols::ID) {
+            let ids: Vec<u64> = (1..=total_anns as u64).collect();
+            table.insert_full(cols::ID, ColumnData::U64(ids))?;
+        }
+        let annotations = Annotations::from_parts(table, meta);
+
+        Ok(Self::assemble_parts(DatasetParts {
+            info: None,
+            licenses: Vec::new(),
+            images,
+            classes,
+            unnamed: Vec::new(),
+            annotations,
+            noted: Noted::default(),
+            sequences,
+        }))
+    }
+
     /// A dataset of these parts, indexed, with its warnings worked out.
     fn assemble(
         info: Option<Info>,
@@ -778,7 +949,30 @@ impl Dataset {
         annotations: Annotations,
         noted: Noted,
     ) -> Self {
-        let index = Index::build(&images, annotations.image_ids().unwrap_or_default());
+        Self::assemble_parts(DatasetParts {
+            info,
+            licenses,
+            images,
+            classes,
+            unnamed,
+            annotations,
+            noted,
+            sequences: Vec::new(),
+        })
+    }
+
+    fn assemble_parts(parts: DatasetParts) -> Self {
+        let DatasetParts {
+            info,
+            licenses,
+            images,
+            classes,
+            unnamed,
+            annotations,
+            noted,
+            sequences,
+        } = parts;
+        let index = ImageIndex::build(&images, annotations.image_ids().unwrap_or_default());
         let still_unnamed: Vec<u64> = unnamed
             .iter()
             .copied()
@@ -799,22 +993,54 @@ impl Dataset {
             unnamed,
             annotations,
             index,
+            sequences,
             warnings,
             noted,
         }
     }
 
-    /// This dataset with other images and annotations, and the rest kept.
+    /// This dataset with other images and annotations, preserving `sequences`
+    /// when every frame of every sequence remains in `images`.
     fn rebuilt(&self, images: Vec<Image>, classes: Classes, annotations: Annotations) -> Self {
-        Self::assemble(
-            self.info.clone(),
-            self.licenses.clone(),
+        let sequences = if self.sequences.is_empty() {
+            Vec::new()
+        } else {
+            let kept_imgs: FxHashSet<u64> = images.iter().map(Image::id).collect();
+            let all_frames_kept = self
+                .sequences
+                .iter()
+                .all(|seq| seq.frames().iter().all(|f| kept_imgs.contains(&f.id())));
+            if !all_frames_kept {
+                Vec::new()
+            } else {
+                let mut rows_by_seq: FxHashMap<u64, Vec<usize>> = FxHashMap::default();
+                if let Some(seq_ids) = annotations.sequence_ids() {
+                    for (row, &sid) in seq_ids.iter().enumerate() {
+                        rows_by_seq.entry(sid).or_default().push(row);
+                    }
+                }
+                self.sequences
+                    .iter()
+                    .map(|seq| {
+                        let rows = rows_by_seq.get(&seq.id()).map_or(&[][..], Vec::as_slice);
+                        let sub = annotations
+                            .select(rows)
+                            .expect("rows came from annotations.sequence_ids()");
+                        seq.with_filtered_annotations(sub, seq.classes().clone())
+                    })
+                    .collect()
+            }
+        };
+        Self::assemble_parts(DatasetParts {
+            info: self.info.clone(),
+            licenses: self.licenses.clone(),
             images,
             classes,
-            self.unnamed.clone(),
+            unnamed: self.unnamed.clone(),
             annotations,
-            self.noted.clone(),
-        )
+            noted: self.noted.clone(),
+            sequences,
+        })
     }
 
     /// The dataset as the records of a COCO file: the inverse of
@@ -926,6 +1152,16 @@ impl Dataset {
     /// Every object in the dataset, in file order.
     pub fn annotations(&self) -> &Annotations {
         &self.annotations
+    }
+
+    /// Sequences in this dataset (empty for image-only datasets).
+    pub fn sequences(&self) -> &[Sequence] {
+        &self.sequences
+    }
+
+    /// Looks up a sequence by name.
+    pub fn sequence(&self, name: &str) -> Option<&Sequence> {
+        self.sequences.iter().find(|s| s.name() == name)
     }
 
     /// The rows of [`annotations`](Self::annotations) that are on the image
@@ -1052,7 +1288,24 @@ impl Dataset {
                 self.classes.ids()
             )));
         }
-        Ok(self.rebuilt(self.images.clone(), classes, self.annotations.clone()))
+        let sequences = self
+            .sequences
+            .iter()
+            .map(|seq| {
+                let listed = narrowed(&classes, |id| seq.classes().get(id).is_some())?;
+                Ok(seq.clone().with_classes(listed))
+            })
+            .collect::<Result<_>>()?;
+        Ok(Self::assemble_parts(DatasetParts {
+            info: self.info.clone(),
+            licenses: self.licenses.clone(),
+            images: self.images.clone(),
+            classes,
+            unnamed: self.unnamed.clone(),
+            annotations: self.annotations.clone(),
+            noted: self.noted.clone(),
+            sequences,
+        }))
     }
 
     /// The images whose id is in `ids`, in file order, with their
@@ -1155,6 +1408,61 @@ impl Dataset {
                 }
             }
         }
+        // Preserve Seam 1 extra columns across non-empty datasets.
+        let live: Vec<&Dataset> = datasets
+            .iter()
+            .copied()
+            .filter(|d| !d.annotations.is_empty())
+            .collect();
+        if !live.is_empty() {
+            let mut extra_names: Vec<&str> = Vec::new();
+            let extra_maps: Vec<BTreeMap<&str, &ColumnEntry>> = live
+                .iter()
+                .map(|d| d.annotations.extra_columns_ref())
+                .collect();
+            for map in &extra_maps {
+                for &name in map.keys() {
+                    if !extra_names.contains(&name) {
+                        extra_names.push(name);
+                    }
+                }
+            }
+            if !extra_names.is_empty() {
+                let mut merged_extra = BTreeMap::new();
+                for name in extra_names {
+                    let entries: Vec<&ColumnEntry> = extra_maps
+                        .iter()
+                        .filter_map(|m| m.get(name).copied())
+                        .collect();
+                    if entries.len() != live.len() {
+                        return Err(Error::InvalidInput(format!(
+                            "merge: {} of {} non-empty datasets have a {name} column; every part needs it, or none",
+                            entries.len(),
+                            live.len()
+                        )));
+                    }
+                    merged_extra.insert(name.to_owned(), ColumnEntry::concat(&entries)?);
+                }
+                out.annotations = out.annotations.with_extra_columns(merged_extra)?;
+            }
+        }
+        // Preserve sequences if any input carries them.
+        if datasets.iter().any(|d| !d.sequences.is_empty()) {
+            let mut seen_seq = FxHashSet::default();
+            let mut sequences = Vec::new();
+            for d in datasets {
+                for seq in &d.sequences {
+                    if !seen_seq.insert(seq.name()) {
+                        return Err(Error::InvalidInput(format!(
+                            "Cannot merge: sequence {:?} appears in more than one dataset",
+                            seq.name()
+                        )));
+                    }
+                    sequences.push(seq.clone());
+                }
+            }
+            out.sequences = sequences;
+        }
         // The records carry the first dataset's categories, and not the
         // edges its class list holds beside them. This also works out the
         // warnings again, with what the files said.
@@ -1178,6 +1486,13 @@ impl Dataset {
         let Some((id, a, b)) = first else {
             return Ok(());
         };
+        if !datasets[a].sequences.is_empty() && !datasets[b].sequences.is_empty() {
+            return Err(Error::InvalidInput(format!(
+                "Cannot merge: datasets {a} and {b} are both built from sequences, whose \
+                 frames are numbered from 1 in each. Pass the sequences of both to \
+                 Dataset.from_sequences(), which numbers them together."
+            )));
+        }
         Err(Error::InvalidInput(format!(
             "Cannot merge: datasets {a} and {b} both have an image with id {id} \
              (image ids in more than one dataset: {}). A prediction names its image by \
@@ -1267,15 +1582,30 @@ impl Dataset {
             .copied()
             .filter(|&id| target(id) == Some(id))
             .collect();
-        Ok(Self::assemble(
-            self.info.clone(),
-            self.licenses.clone(),
+        let sequences = self
+            .sequences
+            .iter()
+            .map(|seq| {
+                let remapped = seq.annotations().map_labels(&map);
+                let own: FxHashSet<u64> = seq
+                    .classes()
+                    .iter()
+                    .filter_map(|c| target(c.id()))
+                    .collect();
+                let listed = narrowed(&classes, |id| own.contains(&id))?;
+                Ok(seq.with_filtered_annotations(remapped, listed))
+            })
+            .collect::<Result<_>>()?;
+        Ok(Self::assemble_parts(DatasetParts {
+            info: self.info.clone(),
+            licenses: self.licenses.clone(),
             images,
             classes,
             unnamed,
-            self.annotations.map_labels(&map),
-            self.noted.clone(),
-        ))
+            annotations: self.annotations.map_labels(&map),
+            noted: self.noted.clone(),
+            sequences,
+        }))
     }
 
     /// The dataset as the indexed [`COCO`] an evaluator reads, built from
@@ -1346,11 +1676,10 @@ impl Dataset {
     /// the evaluator reads off its record.
     fn matcher_view(&self) -> GtView {
         let annotations = &self.annotations;
-        let (image_ids, labels, ann_ids) = (
-            annotations.image_ids(),
-            annotations.labels(),
-            annotations.ids(),
-        );
+        let table_cols = annotations.table();
+        let image_ids = table_cols.u64_col(cols::IMAGE_ID);
+        let labels = table_cols.u64_col(cols::CATEGORY_ID).unwrap_or(&[]);
+        let ann_ids = table_cols.u64_col(cols::ID);
         let n = labels.len();
         let key = |i: usize| {
             let image_id = image_ids.map_or(0, |ids| ids[i]);
@@ -1572,16 +1901,56 @@ fn is_placeholder(classes: &Classes, id: u64) -> bool {
         .is_some_and(|class| class.name() == placeholder_cat_name(id))
 }
 
-/// What is written for a [`Dataset`]: its records, and what records do not
-/// hold.
-#[derive(Serialize, Deserialize)]
-struct DatasetRepr {
-    dataset: types::Dataset,
-    /// The keys each image record was read with, which the records leave out.
-    given: Vec<ImageKeys>,
-    /// The class list again, for the parent edges category records leave out.
+struct DatasetParts {
+    info: Option<Info>,
+    licenses: Vec<License>,
+    images: Vec<Image>,
     classes: Classes,
+    unnamed: Vec<u64>,
+    annotations: Annotations,
+    noted: Noted,
+    sequences: Vec<Sequence>,
+}
+
+/// What is written for a [`Dataset`]: either its sequences (avoiding double
+/// serialization of annotations and masks) or its flat records plus open columns.
+#[derive(Serialize)]
+#[serde(untagged)]
+enum DatasetWriteRepr<'a> {
+    SequenceBacked {
+        classes: &'a Classes,
+        file_warnings: &'a [String],
+        sequences: &'a [Sequence],
+    },
+    Flat {
+        dataset: Box<types::Dataset>,
+        given: Vec<ImageKeys>,
+        classes: &'a Classes,
+        file_warnings: &'a [String],
+        #[serde(skip_serializing_if = "is_empty_slice")]
+        sequences: &'a [Sequence],
+        #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+        extra_columns: BTreeMap<&'a str, &'a ColumnEntry>,
+    },
+}
+
+fn is_empty_slice<T>(s: &[T]) -> bool {
+    s.is_empty()
+}
+
+#[derive(Deserialize)]
+struct DatasetRepr {
+    #[serde(default)]
+    dataset: Option<types::Dataset>,
+    #[serde(default)]
+    given: Vec<ImageKeys>,
+    classes: Classes,
+    #[serde(default)]
     file_warnings: Vec<String>,
+    #[serde(default)]
+    sequences: Vec<Sequence>,
+    #[serde(default)]
+    extra_columns: BTreeMap<String, ColumnEntry>,
 }
 
 impl Serialize for Dataset {
@@ -1589,25 +1958,102 @@ impl Serialize for Dataset {
         self.annotations
             .check_json()
             .map_err(serde::ser::Error::custom)?;
-        DatasetRepr {
-            dataset: self.to_records(),
-            given: self.given_keys(),
-            classes: self.classes.clone(),
-            file_warnings: self.noted.file.clone(),
+        // `from_sequences` rebuilds the images and the annotations in sequence
+        // order, so only a dataset that is still in it can be written as its
+        // sequences alone. One that was reordered, or merged with images of no
+        // sequence, is not.
+        let frames = self.sequences.iter().flat_map(Sequence::frames);
+        let in_sequence_order = frames.eq(&self.images)
+            && self
+                .annotations
+                .sequence_ids()
+                .is_none_or(<[u64]>::is_sorted);
+        // `Sequence` serializes its annotations as records, which omits any
+        // optional column that is missing on every row of that sequence. If
+        // another sequence carries that column, `from_numbered_sequences` would
+        // reject the mismatched schemas in `concat_parts`. Fall back to `Flat`
+        // in that case.
+        let no_dropped_cols = self.sequences.iter().all(|seq| {
+            let anns = seq.annotations();
+            if anns.is_empty() {
+                return true;
+            }
+            let table = anns.table();
+            [
+                cols::BBOX,
+                cols::AREA,
+                cols::MASK,
+                cols::ID,
+                cols::KEYPOINTS,
+                cols::NUM_KEYPOINTS,
+                cols::OBB,
+                cols::GROUP_OF,
+            ]
+            .into_iter()
+            .all(|name| {
+                table
+                    .entry(name)
+                    .is_none_or(|entry| (0..anns.len()).any(|i| !entry.is_missing(i)))
+            })
+        });
+        let can_write_sequences_only = !self.sequences.is_empty()
+            && in_sequence_order
+            && no_dropped_cols
+            && self.info.is_none()
+            && self.licenses.is_empty()
+            && self.unnamed.is_empty();
+        if can_write_sequences_only {
+            DatasetWriteRepr::SequenceBacked {
+                classes: &self.classes,
+                file_warnings: &self.noted.file,
+                sequences: &self.sequences,
+            }
+            .serialize(serializer)
+        } else {
+            DatasetWriteRepr::Flat {
+                dataset: Box::new(self.to_records()),
+                given: self.given_keys(),
+                classes: &self.classes,
+                file_warnings: &self.noted.file,
+                sequences: &self.sequences,
+                extra_columns: self.annotations.extra_columns_ref(),
+            }
+            .serialize(serializer)
         }
-        .serialize(serializer)
     }
 }
 
 impl<'de> Deserialize<'de> for Dataset {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
         let repr = DatasetRepr::deserialize(deserializer)?;
-        let mut dataset = Dataset::from_keyed_records(repr.dataset, &repr.given)
-            .map_err(serde::de::Error::custom)?;
-        dataset.noted.file = repr.file_warnings;
-        dataset
-            .with_classes(repr.classes)
-            .map_err(serde::de::Error::custom)
+        if let Some(records) = repr.dataset {
+            let mut seen_seq = FxHashSet::default();
+            for seq in &repr.sequences {
+                if !seen_seq.insert(seq.name()) {
+                    return Err(serde::de::Error::custom(format!(
+                        "duplicate sequence name {:?}",
+                        seq.name()
+                    )));
+                }
+            }
+            let mut dataset = Dataset::from_keyed_records(records, &repr.given)
+                .map_err(serde::de::Error::custom)?;
+            dataset.noted.file = repr.file_warnings;
+            dataset.annotations = dataset
+                .annotations
+                .with_extra_columns(repr.extra_columns)
+                .map_err(serde::de::Error::custom)?;
+            let mut dataset = dataset
+                .with_classes(repr.classes)
+                .map_err(serde::de::Error::custom)?;
+            dataset.sequences = repr.sequences;
+            Ok(dataset)
+        } else {
+            let mut dataset = Dataset::from_numbered_sequences(repr.classes, repr.sequences)
+                .map_err(serde::de::Error::custom)?;
+            dataset.noted.file = repr.file_warnings;
+            Ok(dataset)
+        }
     }
 }
 

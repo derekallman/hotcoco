@@ -622,6 +622,11 @@ fn family_allowed() -> Vec<&'static str> {
             // layer beside `types`. Tracking's `TrackTable` lives there so it
             // shares `BoxColumn` with detection's tables, not detection's driver.
             "crate::table",
+            // Seam 1 canonical column store, sequences, masks, and group indices.
+            "crate::data",
+            // Shared format-parsing layer (MOT/MOTS seqinfo, seqmap, and text rows)
+            // so drivers reuse one parser instead of duplicating it.
+            "crate::io",
         ],
     ]
     .concat()

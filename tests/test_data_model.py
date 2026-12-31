@@ -26,7 +26,7 @@ import warnings
 import hotcoco
 import numpy as np
 import pytest
-from hotcoco import Annotations, Class, Classes, Dataset, Image, Masks, Predictions, mask
+from hotcoco import Annotations, Class, Classes, Dataset, DatasetWarning, Image, Masks, Predictions, Sequence, mask
 
 H, W = 48, 64
 
@@ -1910,3 +1910,465 @@ def test_a_class_list_and_its_classes_are_equal_by_value():
     for value in (one, one[label]):
         with pytest.raises(TypeError, match="unhashable"):
             hash(value)
+
+
+# ---------------------------------------------------------------------------
+# Seam 1: Sequence, Dataset.from_sequences, tracking columns, RLE strings
+# ---------------------------------------------------------------------------
+
+
+def test_masks_from_rle_strings_and_to_bboxes():
+    a = np.zeros((3, 10, 12), dtype=bool)
+    a[0, 2:6, 3:8] = True  # [x=3, y=2, w=5, h=4]
+    a[1, 0:1, 11:12] = True  # [x=11, y=0, w=1, h=1]
+    # a[2] is empty -> [0, 0, 0, 0]
+    from_arr = Masks.from_arrays(a)
+    rles = from_arr.to_rle()
+    counts = [r["counts"].decode("utf-8") if isinstance(r["counts"], bytes) else r["counts"] for r in rles]
+    sizes = [tuple(r["size"]) for r in rles]
+
+    from_str = Masks.from_rle_strings(counts, sizes)
+    assert from_str == from_arr
+    assert np.array_equal(from_str.to_arrays(), a)
+    assert np.array_equal(from_str.area, from_arr.area)
+    assert np.array_equal(from_str.sizes, np.array([[10, 12], [10, 12], [10, 12]]))
+
+    expected_bboxes = np.array([[3.0, 2.0, 5.0, 4.0], [11.0, 0.0, 1.0, 1.0], [0.0, 0.0, 0.0, 0.0]])
+    assert np.array_equal(from_str.to_bboxes(), expected_bboxes)
+
+
+def test_annotations_and_predictions_tracking_columns_round_trip():
+    boxes = [[1.0, 2.0, 10.0, 12.0], [20.0, 30.0, 5.0, 6.0], [0.0, 0.0, 4.0, 4.0]]
+    anns = Annotations(labels=[1, 2, 1], xywh=boxes, track_ids=[7, 8, 7], frame_ids=[1, 1, 2])
+    preds = Predictions(
+        labels=[1, 2, 1], xywh=boxes, scores=[0.9, 0.8, 0.7], track_ids=[70, 80, 70], frame_ids=[1, 1, 2]
+    )
+
+    for obj, expected_tracks in ((anns, [7, 8, 7]), (preds, [70, 80, 70])):
+        assert obj.track_ids is not None and obj.track_ids.dtype == np.int64
+        assert obj.track_ids.tolist() == expected_tracks
+        assert obj.frame_ids is not None and obj.frame_ids.dtype == np.int64
+        assert obj.frame_ids.tolist() == [1, 1, 2]
+        assert obj.sequence_names is None
+
+        sub = obj[1:]
+        assert sub.track_ids is not None and sub.track_ids.tolist() == expected_tracks[1:]
+        assert sub.frame_ids is not None and sub.frame_ids.tolist() == [1, 2]
+
+        filtered = obj.filter(labels=[1])
+        assert filtered.track_ids is not None
+        assert filtered.track_ids.tolist() == [expected_tracks[0], expected_tracks[2]]
+        assert filtered.frame_ids is not None and filtered.frame_ids.tolist() == [1, 2]
+
+        restored = pickle.loads(pickle.dumps(obj))
+        assert restored == obj
+        assert restored.track_ids.tolist() == expected_tracks
+        assert restored.frame_ids.tolist() == [1, 1, 2]
+
+    plain = Annotations(labels=[1], xywh=[[0, 0, 1, 1]])
+    assert plain.track_ids is None and plain.frame_ids is None and plain.sequence_names is None
+
+
+def test_sequence_properties_frames_and_pickling():
+    anns = Annotations(
+        labels=[2, 10, 2],
+        xywh=[[1, 1, 4, 4], [5, 5, 3, 3], [2, 2, 4, 4]],
+        crowd=[False, True, False],
+        track_ids=[10, 0, 10],
+        frame_ids=[1, 1, 3],
+    )
+    seq = Sequence(
+        anns,
+        name="walk-01",
+        num_frames=3,
+        width=64,
+        height=48,
+        frame_rate=25.0,
+        classes=[{"id": 2, "name": "pedestrian"}, {"id": 10, "name": "ignore"}],
+    )
+    assert seq.id == 1
+    assert seq.name == "walk-01"
+    assert seq.num_frames == 3 and len(seq) == 3
+    assert seq.width == 64 and seq.height == 48 and seq.frame_rate == 25.0
+    assert seq.annotations == anns
+    assert seq.classes[2].name == "pedestrian"
+    assert "walk-01" in repr(seq) and "3 frames" in repr(seq)
+
+    frames = seq.frames
+    assert len(frames) == 3
+    assert [f.id for f in frames] == [1, 2, 3]
+    assert len(frames[0].annotations) == 2
+    assert len(frames[1].annotations) == 0
+    assert len(frames[2].annotations) == 1
+    assert frames[0].width == 64 and frames[0].height == 48
+
+    empty_seq = Sequence(Annotations(labels=[]), name="empty", num_frames=4)
+    assert len(empty_seq.frames) == 4
+    assert all(len(f.annotations) == 0 for f in empty_seq.frames)
+
+    restored = pickle.loads(pickle.dumps(seq))
+    assert restored == seq
+    assert restored.name == seq.name and restored.num_frames == 3
+    assert len(restored.frames) == 3
+    assert seq != empty_seq and seq != "not a sequence"
+    with pytest.raises(TypeError, match="unhashable"):
+        hash(seq)
+
+
+def test_dataset_from_sequences_and_sequence_lookup():
+    img_only = _three_images()
+    assert img_only.sequences == []
+    with pytest.raises(KeyError, match="seq-a"):
+        img_only.sequence("seq-a")
+
+    seq_a = Sequence(
+        Annotations(labels=[2], xywh=[[0, 0, 5, 5]], track_ids=[1], frame_ids=[2]),
+        name="seq-a",
+        num_frames=2,
+        width=20,
+        height=20,
+        classes=[{"id": 2, "name": "pedestrian"}],
+    )
+    seq_b = Sequence(
+        Annotations(labels=[1], xywh=[[1, 1, 6, 6]], track_ids=[3], frame_ids=[1]),
+        name="seq-b",
+        num_frames=3,
+        width=30,
+        height=20,
+        classes=[{"id": 1, "name": "car"}],
+    )
+    ds = Dataset.from_sequences([seq_a, seq_b])
+    assert len(ds) == 5
+    assert [s.name for s in ds.sequences] == ["seq-a", "seq-b"]
+    assert [s.id for s in ds.sequences] == [1, 2]
+    assert ds.sequence("seq-b").num_frames == 3
+    assert [f.id for f in ds.sequence("seq-b").frames] == [3, 4, 5]
+    assert ds.annotations.sequence_names == ["seq-a", "seq-b"]
+    assert ds.classes.keys() == [2, 1]
+
+    with pytest.raises(KeyError, match="missing"):
+        ds.sequence("missing")
+
+    # Explicit classes override
+    ds_explicit = Dataset.from_sequences(
+        [seq_a, seq_b], classes=[{"id": 1, "name": "vehicle"}, {"id": 2, "name": "ped"}]
+    )
+    assert ds_explicit.classes[1].name == "vehicle"
+
+    restored = pickle.loads(pickle.dumps(ds))
+    assert restored == ds
+    assert [s.name for s in restored.sequences] == ["seq-a", "seq-b"]
+
+    # Class filter preserves sequences when all frames remain.
+    filtered = ds.filter(labels=[2])
+    assert [s.name for s in filtered.sequences] == ["seq-a", "seq-b"]
+    assert len(filtered.sequence("seq-a").annotations) == 1
+    assert len(filtered.sequence("seq-b").annotations) == 0
+
+    # map_labels preserves sequences.
+    remapped = ds.map_labels({1: 10, 2: 20})
+    assert [s.name for s in remapped.sequences] == ["seq-a", "seq-b"]
+    assert remapped.sequence("seq-a").annotations.labels.tolist() == [20]
+
+    # Overflowing num_frames / width raises ValueError (not OverflowError).
+    with pytest.raises(ValueError, match="num_frames"):
+        Sequence(Annotations(labels=[]), name="bad", num_frames=2**64)
+    with pytest.raises(ValueError, match="width"):
+        Sequence(Annotations(labels=[]), name="bad", num_frames=1, width=2**32)
+
+    # Masks.from_rle_strings rejects bytearray rows and handles non-contiguous sizes.
+    from hotcoco import mask as mask_mod
+
+    arr = np.zeros((4, 4), dtype=np.uint8, order="F")
+    arr[0:2, 0:2] = 1
+    rle = mask_mod.encode(arr)["counts"].decode("ascii")
+    with pytest.raises(TypeError):
+        Masks.from_rle_strings([rle], [bytearray(b"\x04\x04")])
+    strided_sizes = np.array([[4, 4], [9, 9]], dtype=np.int64)[::2]
+    m_strided = Masks.from_rle_strings([rle], strided_sizes)
+    assert m_strided.sizes.tolist() == [[4, 4]]
+
+
+def _two_sequences(**kwargs):
+    def seq(name):
+        return Sequence(
+            Annotations(labels=[1, 1], xywh=[[0, 0, 10, 10]] * 2, track_ids=[1, 1], frame_ids=[1, 2]),
+            name=name,
+            num_frames=2,
+            classes=[{"id": 1, "name": "car"}],
+        )
+
+    return Dataset.from_sequences([seq("a"), seq("b")], **kwargs)
+
+
+def test_a_sequence_finds_its_frames_by_id_in_a_reordered_dataset():
+    ds = _two_sequences()
+    images_only = Dataset.from_dict(
+        {"images": [{"id": 90}, {"id": 91}], "annotations": [], "categories": [{"id": 1, "name": "car"}]}
+    )
+    for other in (ds, ds[::-1], Dataset.concat([images_only, ds])):
+        assert {s.name: [f.id for f in s.frames] for s in other.sequences} == {"a": [1, 2], "b": [3, 4]}
+        assert [f.id for f in other.sequence("b").frames] == [3, 4]
+        restored = pickle.loads(pickle.dumps(other))
+        assert restored == other and [i.id for i in restored] == [i.id for i in other]
+        assert [s.name for s in restored.sequences] == ["a", "b"]
+
+
+def test_a_pickled_sequence_keeps_its_frames_and_their_ids():
+    ds = _two_sequences()
+    for seq in (ds.sequence("b"), ds[::-1].sequence("b"), copy.deepcopy(ds).sequence("b")):
+        restored = pickle.loads(pickle.dumps(seq))
+        assert restored == seq
+        assert [f.id for f in restored.frames] == [f.id for f in seq.frames] == [3, 4]
+
+
+def test_concat_of_two_sequence_datasets_names_the_way_to_do_it():
+    ds = _two_sequences()
+    with pytest.raises(ValueError, match=r"Dataset\.from_sequences\(\)"):
+        Dataset.concat([ds, ds])
+
+
+def test_saving_as_coco_json_warns_about_the_tracking_columns_it_leaves_out(tmp_path):
+    ds = _two_sequences()
+    with pytest.warns(DatasetWarning, match="sequences, track_ids, frame_ids, sequence_names"):
+        ds.save(tmp_path / "gt.json")
+    pred = Predictions(labels=[1], xywh=[[0, 0, 10, 10]], scores=[0.5], image_ids=[1], track_ids=[1])
+    with pytest.warns(DatasetWarning, match="leaves out track_ids"):
+        pred.save(tmp_path / "pred.json")
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        pred_plain = Predictions(labels=[1], xywh=[[0, 0, 10, 10]], scores=[0.5], image_ids=[1])
+        pred_plain.save(tmp_path / "plain.json")
+        Dataset.load(tmp_path / "gt.json").save(tmp_path / "again.json")
+
+
+def test_sequence_federated_category_ids_validation_and_pickle():
+    anns = Annotations(labels=[1], xywh=[[0, 0, 10, 10]], track_ids=[1], frame_ids=[1])
+    base = Sequence(anns, name="v0", num_frames=1)
+    assert base.neg_category_ids == []
+    assert base.not_exhaustive_category_ids == []
+
+    fed = Sequence(anns, name="v0", num_frames=1, neg_category_ids=[3, 7], not_exhaustive_category_ids=(2,))
+    assert fed.neg_category_ids == [3, 7]
+    assert fed.not_exhaustive_category_ids == [2]
+    assert isinstance(fed.neg_category_ids, list)
+    assert isinstance(fed.not_exhaustive_category_ids, list)
+    assert fed != base
+
+    restored = pickle.loads(pickle.dumps(fed))
+    assert restored == fed
+    assert restored.neg_category_ids == [3, 7]
+    assert restored.not_exhaustive_category_ids == [2]
+
+    # Accepts 1-D integer numpy arrays.
+    from_np = Sequence(anns, name="v0", num_frames=1, neg_category_ids=np.array([3, 7], dtype=np.int64))
+    assert from_np.neg_category_ids == [3, 7]
+
+    # Rejects bools, negatives, floats, and bad container types.
+    for kw in ("neg_category_ids", "not_exhaustive_category_ids"):
+        for bad in ([True], [np.bool_(True)], [-1], [1.0], [1.5], np.array([1.0]), np.array([[1]])):
+            with pytest.raises(ValueError):
+                Sequence(anns, name="v0", num_frames=1, **{kw: bad})
+        for bad_type in ("12", 12, {1: 2}, ["1"]):
+            with pytest.raises(TypeError):
+                Sequence(anns, name="v0", num_frames=1, **{kw: bad_type})
+
+
+def test_io_load_tao_and_predictions(tmp_path):
+    from hotcoco import io
+
+    rle = mask.encode(np.asfortranarray(np.ones((4, 4), dtype=np.uint8)))["counts"].decode("ascii")
+    gt_file = tmp_path / "tao_gt.json"
+    gt_file.write_text(
+        json.dumps(
+            {
+                "videos": [
+                    {
+                        "id": 42,
+                        "name": "seq_a",
+                        "width": 4,
+                        "height": 4,
+                        "neg_category_ids": [3],
+                        "not_exhaustive_category_ids": [2],
+                    }
+                ],
+                "images": [
+                    {"id": 5002, "video_id": 42, "file_name": "f2.png", "width": 4, "height": 4, "frame_index": 2},
+                    {"id": 5001, "video_id": 42, "file_name": "f1.png", "width": 4, "height": 4, "frame_index": 1},
+                ],
+                "categories": [
+                    {"id": 1, "name": "dog", "frequency": "f"},
+                    {"id": 2, "name": "fox", "frequency": "c"},
+                    {"id": 3, "name": "lynx", "frequency": "r"},
+                ],
+                "annotations": [
+                    {
+                        "id": 1,
+                        "image_id": 5001,
+                        "video_id": 42,
+                        "category_id": 1,
+                        "track_id": 9,
+                        "bbox": [0.0, 0.0, 4.0, 4.0],
+                        "segmentation": {"size": [4, 4], "counts": rle},
+                    }
+                ],
+            }
+        )
+    )
+
+    gt = io.load_tao(gt_file)
+    assert [s.id for s in gt.sequences] == [42]
+    seq = gt.sequence("seq_a")
+    assert seq.neg_category_ids == [3]
+    assert seq.not_exhaustive_category_ids == [2]
+    assert [f.id for f in seq.frames] == [5001, 5002]
+    assert gt.classes[3].frequency == "r"
+    assert gt.annotations.image_ids.tolist() == [5001]
+    assert gt.annotations.masks is not None and len(gt.annotations.masks) == 1
+
+    restored = pickle.loads(pickle.dumps(gt))
+    assert restored == gt
+    assert restored.sequence("seq_a").neg_category_ids == [3]
+
+    pred_file = tmp_path / "tao_pred.json"
+    pred_file.write_text(
+        json.dumps(
+            [
+                {
+                    "image_id": 5002,
+                    "video_id": 42,
+                    "category_id": 1,
+                    "track_id": 9,
+                    "score": 0.95,
+                    "bbox": [0.0, 0.0, 4.0, 4.0],
+                    "segmentation": {"size": [4, 4], "counts": rle},
+                }
+            ]
+        )
+    )
+    preds = io.load_tao_predictions(pred_file, gt=gt)
+    assert preds.sequence_names == ["seq_a"]
+    assert preds.frame_ids.tolist() == [2]
+    assert preds.track_ids.tolist() == [9]
+    assert preds.image_ids.tolist() == [5002]
+
+    preds_no_gt = io.load_tao_predictions(pred_file)
+    assert preds_no_gt.image_ids.tolist() == [5002]
+    assert preds_no_gt.sequence_names is None
+    assert preds_no_gt.frame_ids is None
+
+    bad_pred = tmp_path / "bad_pred.json"
+    bad_pred.write_text(
+        json.dumps(
+            [{"image_id": 5002, "video_id": 999, "category_id": 1, "track_id": 9, "score": 0.5, "bbox": [0, 0, 1, 1]}]
+        )
+    )
+    with pytest.raises(ValueError, match="video_id"):
+        io.load_tao_predictions(bad_pred, gt=gt)
+
+    with pytest.raises(FileNotFoundError):
+        io.load_tao(tmp_path / "missing.json")
+    with pytest.raises(FileNotFoundError):
+        io.load_tao_predictions(tmp_path / "missing.json")
+
+
+def test_io_load_ytvis_and_predictions_and_save_warning(tmp_path):
+    from hotcoco import io
+
+    rle = mask.encode(np.asfortranarray(np.ones((6, 8), dtype=np.uint8)))["counts"].decode("ascii")
+    gt_file = tmp_path / "ytvis_gt.json"
+    gt_file.write_text(
+        json.dumps(
+            {
+                "videos": [
+                    {"id": 10, "width": 8, "height": 6, "file_names": ["clip_a/000.jpg", "clip_a/001.jpg"]},
+                    {"id": 20, "name": "clip_b", "width": 8, "height": 6, "length": 2},
+                ],
+                "categories": [{"id": 1, "name": "cat"}, {"id": 2, "name": "dog"}],
+                "annotations": [
+                    {
+                        "id": 77,
+                        "video_id": 10,
+                        "category_id": 1,
+                        "iscrowd": 0,
+                        "bboxes": [[0.0, 0.0, 8.0, 6.0], None],
+                        "areas": [48.0, None],
+                        "segmentations": [{"size": [6, 8], "counts": rle}, None],
+                    },
+                    {
+                        "id": 88,
+                        "video_id": 20,
+                        "category_id": 2,
+                        "iscrowd": 1,
+                        "bboxes": [None, [1.0, 1.0, 4.0, 4.0]],
+                        "segmentations": [None, [[1.0, 1.0, 5.0, 1.0, 5.0, 5.0, 1.0, 5.0]]],
+                    },
+                ],
+            }
+        )
+    )
+
+    with warnings.catch_warnings():
+        # Must NOT emit a duplicate-id DatasetWarning for multi-frame tracks.
+        warnings.simplefilter("error")
+        gt = io.load_ytvis(gt_file)
+
+    assert [s.id for s in gt.sequences] == [10, 20]
+    assert [s.name for s in gt.sequences] == ["clip_a", "clip_b"]
+    assert gt.sequence("clip_a").num_frames == 2
+    assert gt.sequence("clip_b").num_frames == 2
+    assert gt.annotations.track_ids.tolist() == [77, 88]
+    assert gt.annotations.frame_ids.tolist() == [1, 2]
+    assert gt.annotations.crowd.tolist() == [False, True]
+    assert gt.annotations.masks is not None and len(gt.annotations.masks) == 2
+
+    # Saving YouTube-VIS Dataset as COCO JSON still keeps DatasetWarning (COCO-video JSON saving deferred).
+    with pytest.warns(DatasetWarning, match="sequences, track_ids, frame_ids, sequence_names"):
+        gt.save(tmp_path / "out_gt.json")
+
+    restored = pickle.loads(pickle.dumps(gt))
+    assert restored == gt
+    assert [s.id for s in restored.sequences] == [10, 20]
+
+    pred_file = tmp_path / "ytvis_pred.json"
+    pred_file.write_text(
+        json.dumps(
+            [
+                {
+                    "video_id": 10,
+                    "category_id": 1,
+                    "score": 0.9,
+                    "bboxes": [[0.0, 0.0, 8.0, 6.0], None],
+                    "segmentations": [{"size": [6, 8], "counts": rle}, None],
+                },
+                {
+                    "video_id": 20,
+                    "category_id": 2,
+                    "score": 0.8,
+                    "segmentations": [None, [[1.0, 1.0, 5.0, 1.0, 5.0, 5.0, 1.0, 5.0]]],
+                },
+            ]
+        )
+    )
+    preds = io.load_ytvis_predictions(pred_file, gt=gt)
+    assert preds.sequence_names == ["clip_a", "clip_b"]
+    assert preds.track_ids.tolist() == [1, 2]
+    assert preds.frame_ids.tolist() == [1, 2]
+    assert preds.image_ids.tolist() == [gt.sequence("clip_a").frames[0].id, gt.sequence("clip_b").frames[1].id]
+    assert preds.masks.sizes.tolist() == [[6, 8], [6, 8]]
+
+    with pytest.warns(DatasetWarning, match="leaves out track_ids"):
+        preds.save(tmp_path / "out_pred.json")
+
+    # gt=None populates sequence_ids and frame_ids without sequence_names/image_ids (when masks carry sizes).
+    pred_rle_file = tmp_path / "ytvis_pred_rle.json"
+    pred_rle_file.write_text(
+        json.dumps(
+            [{"video_id": 10, "category_id": 1, "score": 0.9, "segmentations": [{"size": [6, 8], "counts": rle}, None]}]
+        )
+    )
+    preds_no_gt = io.load_ytvis_predictions(pred_rle_file)
+    assert preds_no_gt.sequence_names is None
+    assert preds_no_gt.image_ids is None
+    assert preds_no_gt.frame_ids.tolist() == [1]
+    assert preds_no_gt.track_ids.tolist() == [1]

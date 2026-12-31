@@ -4,7 +4,7 @@ The types the native API reads: a `Dataset` of ground truth, a model's
 `Predictions`, and the pieces they are made of.
 
 ```python
-from hotcoco import Annotations, Class, Classes, Dataset, Image, Masks, Predictions
+from hotcoco import Annotations, Class, Classes, Dataset, Image, Masks, Predictions, Sequence
 ```
 
 !!! note "Preview"
@@ -14,7 +14,8 @@ from hotcoco import Annotations, Class, Classes, Dataset, Image, Masks, Predicti
 
 | Type | What it is |
 |---|---|
-| [`Dataset`](#dataset) | A ground truth: a list of images, the class list, and every annotation |
+| [`Dataset`](#dataset) | A ground truth: a list of images, optional sequences, the class list, and every annotation |
+| [`Sequence`](#sequence) | A video or tracking sequence: ordered frames paired with per-object annotations |
 | [`Image`](#image) | One image of a dataset and its annotations |
 | [`Annotations`](#annotations) | Labeled objects as equal-length columns |
 | [`Predictions`](#predictions) | The same columns plus `scores` |
@@ -38,7 +39,8 @@ Labels are integers: the category `id` of a COCO file. Every type pickles.
 examples, and [detection](detection.md) has the evaluator that reads these
 types.
 
-In Rust, the same types are in `hotcoco::data`.
+In Rust, the same types are in `hotcoco::data`, backed by an open typed
+`ColumnStore` and `GroupIndex` over 1, 2, or 3 integer keys.
 
 ---
 
@@ -62,6 +64,7 @@ gt.classes[1].name           # "person"
 |---|---|
 | `Dataset.load(path)` | A COCO annotation file. LVIS files are COCO-shaped and load the same way. `FileNotFoundError` for a missing file, `ValueError` for one that is not COCO JSON |
 | `Dataset.from_dict(data)` | A dict with `images`, `annotations`, and `categories` lists, as a COCO file holds them. `ValueError` naming the record and field of a bad value |
+| `Dataset.from_sequences(sequences, *, classes=None)` | A sequence-backed dataset from an ordered list of [`Sequence`](#sequence) objects. Frame `Image` ids are numbered `1..=total_frames` and annotations gain `image_ids`, `frame_ids`, and `sequence_names`. With `classes`, every sequence takes that list. When it is `None`, each sequence keeps its own, and the dataset's list is all of theirs together. `ValueError` on duplicate sequence names or conflicting class definitions |
 
 What loading notices and keeps is a
 [`DatasetWarning`](../guide/results.md#filtering-the-warnings): duplicate
@@ -78,8 +81,10 @@ as a mask.
 | `get(*, image_id)` | `Image` | The image with that id. `KeyError` when no image has it |
 | `annotations` | `Annotations` | Every object, in file order |
 | `classes` | `Classes` | The class list |
+| `sequences` | `list[Sequence]` | The sequences in this dataset, in order, or `[]` for an image-only dataset. `map_labels` always preserves `sequences`; `filter`, `split`, `sample`, and slicing preserve `sequences` when every frame of every sequence remains in the result, and drop them otherwise |
+| `sequence(name)` | `Sequence` | Look up a sequence by name. `KeyError` when no sequence has that name |
 | `to_dict()` | `dict` | A new COCO-shaped dict, key for key what `save` writes |
-| `save(path)` | `None` | Write COCO JSON. Each record is written with the keys it holds, so a file that was loaded is written back as it was. `ValueError` for a NaN or infinity among the annotations, which JSON cannot hold |
+| `save(path)` | `None` | Write COCO JSON. Each record is written with the keys it holds, so a file that was loaded is written back as it was. COCO JSON has no field for tracks or frames, so `sequences`, `track_ids`, `frame_ids`, and `sequence_names` are left out, with a `DatasetWarning`; pickle the dataset to keep them. `ValueError` for a NaN or infinity among the annotations, which JSON cannot hold |
 
 ### `filter`
 
@@ -111,7 +116,7 @@ gt.filter(lambda a: a.area > 1024)        # 5000 images, no small objects
 |---|---|---|
 | `split(val_frac=0.2, test_frac=None, seed=42)` | `(train, val)` or `(train, val, test)` | Shuffle the images by `seed` and deal them into parts. The same images land in the same part as with [`COCO.split`](coco.md#split). `ValueError` for a fraction outside 0 to 1, two that add up to more than 1, or a negative `seed` |
 | `sample(n=None, frac=None, seed=42)` | `Dataset` | `n` random images, or the fraction `frac`, with their annotations: the images [`COCO.sample`](coco.md#sample) picks. An `n` over the number of images gives every image. `ValueError` for a negative `n` or `seed`, and when both `n` and `frac` are given or neither is |
-| `Dataset.concat(datasets)` | `Dataset` | The images and annotations of every dataset, in order, as one dataset. Images keep their ids, so a prediction still names its image; [`COCO.merge`](coco.md#merge) gives images new ids instead. Every dataset needs the first one's classes, by name and supercategory. One that numbers them differently is relabeled to the first one's labels, so relabel its predictions too, with `map_labels`. Annotation ids are offset when two annotations share one. `ValueError` when the class lists differ, and when two datasets have an image with the same id |
+| `Dataset.concat(datasets)` | `Dataset` | The images and annotations of every dataset, in order, as one dataset. Images keep their ids, so a prediction still names its image; [`COCO.merge`](coco.md#merge) gives images new ids instead. To combine datasets built from sequences, pass their `sequences` to `Dataset.from_sequences`. Every dataset needs the first one's classes, by name and supercategory. One that numbers them differently is relabeled to the first one's labels, so relabel its predictions too, with `map_labels`. Annotation ids are offset when two annotations share one. `ValueError` when the class lists differ, and when two datasets have an image with the same id |
 | `map_labels(mapping)` | `Dataset` | Relabel: `mapping` gives a label its new label, or `None` to drop its annotations and its class. A label it does not list stays. `KeyError` naming every label of `mapping` that is not a class |
 
 Each part of a split, and a sample, keeps its images and annotations in file
@@ -134,6 +139,61 @@ same mapping.
 |---|---|---|
 | `stats()` | `dict` | Counts and size summaries: the dict [`COCO.stats`](coco.md#stats) returns for the same data |
 | `healthcheck()` | `dict` | Structural errors and quality warnings: the dict [`COCO.healthcheck`](coco.md#healthcheck) returns, with `errors`, `warnings`, and `summary` |
+
+---
+
+## `Sequence`
+
+A video or tracking sequence: `num_frames` ordered frames paired with
+per-object [`Annotations`](#annotations). Build one directly or read sequences
+from a sequence-backed `Dataset` (from [`Dataset.from_sequences`](#dataset) or
+[`hotcoco.io`](io.md)).
+
+```python
+Sequence(
+    annotations: Annotations,
+    *,
+    name: str = "",
+    num_frames: int,
+    width: int | None = None,
+    height: int | None = None,
+    frame_rate: float | None = None,
+    classes: Classes | list[dict] | None = None,
+    neg_category_ids: Sequence[int] | NDArray[integer] | None = None,
+    not_exhaustive_category_ids: Sequence[int] | NDArray[integer] | None = None,
+)
+```
+
+| Parameter | Description |
+|---|---|
+| `annotations` | Per-object annotations. Non-empty annotations must carry `frame_ids` in `1..=num_frames` and `track_ids` on every non-crowd row (`crowd == True` ignore rows need no `track_id`, except to evaluate with `"MOT15"` to `"MOT20"`) |
+| `name` | Sequence name |
+| `num_frames` | Total number of frames (`> 0` when `annotations` is non-empty) |
+| `width`, `height` | Optional frame size in pixels; must be positive when given |
+| `frame_rate` | Optional frame rate in Hz; must be finite and positive when given |
+| `classes` | Optional [`Classes`](#classes) or list of category dicts |
+| `neg_category_ids` | Federated evaluation: category ids confirmed absent in this sequence. Accepts lists, tuples, or 1-D integer numpy arrays; rejects bools, floats, and negatives |
+| `not_exhaustive_category_ids` | Federated evaluation: category ids not exhaustively annotated in this sequence. Same validation rules as `neg_category_ids` |
+
+| Member | Type | Description |
+|---|---|---|
+| `len(seq)` | `int` | The number of frames (`num_frames`) |
+| `id` | `int` | Numeric sequence id (`1` by default, or assigned by `Dataset.from_sequences`) |
+| `name` | `str` | The sequence's name |
+| `num_frames` | `int` | Total number of frames |
+| `width`, `height` | `int \| None` | Frame width and height in pixels, or `None` |
+| `frame_rate` | `float \| None` | Frame rate in Hz, or `None` |
+| `annotations` | `Annotations` | The object annotations in this sequence |
+| `classes` | `Classes` | The class list associated with this sequence |
+| `neg_category_ids` | `list[int]` | Federated category ids confirmed absent in this sequence |
+| `not_exhaustive_category_ids` | `list[int]` | Federated category ids not exhaustively annotated in this sequence |
+| `frames` | `list[Image]` | Synthesized frame `Image` entries, of length `num_frames` |
+
+Two sequences compare equal with `==` on their metadata, classes, frames, and
+annotations. In Rust, `Sequence::new` builds one with `with_dims`,
+`with_frame_rate`, `with_classes`, `with_neg_category_ids`, and
+`with_not_exhaustive_category_ids` builders and `frame_index()` returning the
+`&GroupIndex<u64>` mapping 1-based `frame_id` to annotation rows.
 
 ---
 
@@ -175,6 +235,8 @@ Annotations(
     crowd=None,
     area=None,
     keypoints=None,
+    track_ids=None,
+    frame_ids=None,
 )
 ```
 
@@ -187,11 +249,16 @@ Annotations(
 | `crowd` | Whether each object is a crowd region. Default: none is |
 | `area` | The area of each object |
 | `keypoints` | Shape `(n, K, 3)`, each keypoint `[x, y, visibility]` |
+| `track_ids` | Tracking identity id of each object |
+| `frame_ids` | 1-based frame index of each object |
 
 A column takes a numpy array, a list, or anything `numpy.asarray` reads, such
-as a CPU tensor. Columns of
-different lengths raise `ValueError` naming them. A column is stored as given:
-`area` and boxes are not computed from `masks`.
+as a CPU tensor. Integer id columns (`labels`, `image_ids`, `track_ids`,
+`frame_ids`) accept whole non-negative integers up to `2^63 - 1` and raise
+`ValueError` on `bool`, negative numbers, fractional floats, NaN/infinity, or
+out-of-range values. Columns of different lengths raise `ValueError` naming
+them. A column is stored as given: `area` and boxes are not computed from
+`masks`.
 
 ### Columns
 
@@ -206,6 +273,9 @@ different lengths raise `ValueError` naming them. A column is stored as given:
 | `crowd` | `bool (n,)` | Whether each object is a crowd region |
 | `area` | `float64 (n,)` or `None` | The area of each object, NaN where a row has none |
 | `keypoints` | `float64 (n, K, 3)` or `None` | The keypoints, when every row has the same number of them |
+| `track_ids` | `int64 (n,)` or `None` | The tracking identity id of each object (`-1` for missing ids such as MOTS class-10 ignore rows) |
+| `frame_ids` | `int64 (n,)` or `None` | The 1-based frame index of each object |
+| `sequence_names` | `list[str]` or `None` | The sequence name of each object (populated by `Dataset.from_sequences` and [`hotcoco.io`](io.md) loaders) |
 
 A column that was not given reads as `None`.
 
@@ -257,7 +327,7 @@ Every column and method of `Annotations`, and:
 | `top_k(k)` | `Predictions` | The `k` highest-scoring rows of each image, in their original order. Equal scores keep the earlier row |
 | `Predictions.concat(parts)` | `Predictions` | The rows of every part, in order. `ValueError` naming a column that only some parts have |
 | `map_labels(mapping)` | `Predictions` | Relabel: `mapping` gives a label its new label, or `None` to drop its rows. A label it does not list stays |
-| `save(path)` | `None` | Write a COCO results file: the records `to_records()` gives. `ValueError` for a NaN or infinity among the columns |
+| `save(path)` | `None` | Write a COCO results file: the records `to_records()` gives. `track_ids`, `frame_ids`, and `sequence_names` are left out, with a `DatasetWarning`; pickle the predictions to keep them. `ValueError` for a NaN or infinity among the columns |
 
 ---
 
@@ -271,6 +341,7 @@ a batch by naming what you have:
 |---|---|
 | `Masks.from_arrays(masks)` | Pixels: an array of shape `(n, H, W)`, or `(H, W)` for one mask, of dtype bool or uint8, in any memory layout. A nonzero pixel is foreground. `TypeError` for another dtype, `ValueError` for another shape |
 | `Masks.from_rle(rles)` | COCO RLE dicts, one per mask: `{"size": [h, w], "counts": ...}` with `counts` as `str`, `bytes`, or a list of run lengths. `ValueError` naming the mask whose runs do not fit its size or do not decode |
+| `Masks.from_rle_strings(counts, sizes)` | Compressed COCO RLE strings (`counts`) paired with an `(n, 2)` sequence or integer array of `(height, width)` pairs (`sizes`). Validates LEB128 counts and checks that run lengths sum to `height * width` upfront, raising `ValueError` on mismatch or malformed RLE strings |
 | `Masks.from_polygons(polygons, *, height, width)` | One entry per mask, each a list of polygons, each a flat `[x, y, x, y, ...]` list, drawn on a `height` by `width` canvas. The polygons are kept as given and drawn when pixels are read |
 
 | Member | Returns | Description |
@@ -280,6 +351,7 @@ a batch by naming what you have:
 | `area` | `int64 (n,)` | The number of foreground pixels of each mask |
 | `xyxy` | `float64 (n, 4)` | The tight box around each mask's foreground. A mask with no foreground gives four zeros |
 | `sizes` | `int64 (n, 2)` | The `(height, width)` of each mask |
+| `to_bboxes()` | `float64 (n, 4)` | Tight `[x, y, width, height]` bounding boxes around each mask's foreground. A mask with no foreground gives four zeros |
 | `to_arrays()` | `bool (n, H, W)` | The masks as pixels. `ValueError` when the masks are not all one size |
 | `to_rle()` | `list[dict]` | COCO RLE dicts with `counts` as `str`, the form a results file holds |
 | `m == other` | `bool` | Whether both hold the same masks: as many, each the same size and the same pixels, whichever form each was given in |

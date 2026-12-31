@@ -343,14 +343,18 @@ coco compare --gt <annotations.json> --dt-a <model_a.json> --dt-b <model_b.json>
 | `--confidence` | Confidence level for CIs | `0.95` |
 | `--name-a` | Display name for model A | `Model A` |
 | `--name-b` | Display name for model B | `Model B` |
+| `--html PATH` | Write a self-contained Cyanotype HTML diff report to `PATH` | off |
+| `--images-dir DIR` | Image directory for failure crop overlays in `--html` (requires Pillow) | off |
+| `--max-crops N` | Maximum failure crops to embed in `--html` | `12` |
+| `--theme` | Initial theme for `--html` (`auto`, `light`, or `dark`) | `auto` |
 | `--json` | Comparison as JSON | off |
 
 ```bash
 # Basic comparison
 coco compare --gt ann.json --dt-a baseline.json --dt-b improved.json
 
-# With bootstrap CIs
-coco compare --gt ann.json --dt-a a.json --dt-b b.json --bootstrap 1000
+# With bootstrap CIs and an offline HTML diff
+coco compare --gt ann.json --dt-a a.json --dt-b b.json --bootstrap 1000 --html diff.html
 
 # JSON output for CI/CD
 coco compare --gt ann.json --dt-a a.json --dt-b b.json --bootstrap 1000 --json
@@ -416,6 +420,31 @@ coco semantic eval --gt annotations/validation --pred preds/ --classes 150 --red
 coco semantic eval --gt gt/ --pred pred/ --classes names.txt --json
 coco semantic eval --gt gtFine/val --pred preds/ --classes 19 --recursive \
     --gt-suffix _gtFine_labelTrainIds.png --pred-suffix _leftImg8bit.png
+```
+
+---
+
+### `coco track`
+
+Evaluate multi-object tracking across MOT15–20, MOTS, TAO/BURST, and
+YouTube-VIS.
+
+| Flag | Description | Default |
+|------|-------------|---------|
+| `--benchmark BENCHMARK` | `MOT` (alias `MOT17`), `MOT15`, `MOT16`, `MOT17`, `MOT20`, `MOTS`, `TAO`, `YouTubeVIS`, or `none` | *required* |
+| `--gt PATH` | Ground-truth folder (`MOT15`–`20`, `MOTS`, `none`) or JSON file (`TAO`, `YouTubeVIS`) | *required* |
+| `--pred PATH` | Predictions folder (`MOT15`–`20`, `MOTS`, `none`) or JSON file (`TAO`, `YouTubeVIS`) | *required* |
+| `--geometry GEOM` | `box`, `bbox`, `mask`, or `segm` | `mask` for `MOTS` and `YouTubeVIS`, `box` otherwise |
+| `--seqmap PATH` | TrackEval seqmap file (folder benchmarks only; rejected on `TAO` and `YouTubeVIS`) | none |
+| `--clear-threshold THR` | IoU threshold for CLEAR matching | `0.5` |
+| `--identity-threshold THR` | IoU threshold for Identity matching | `0.5` |
+| `--json` | Write the report as JSON | off |
+
+```bash
+coco track --benchmark MOT17 --gt gt/MOT17-train --pred trackers/MyTracker/data
+coco track --benchmark MOTS --gt gt/mots/train --pred trackers/MyTracker/data
+coco track --benchmark TAO --gt tao_gt.json --pred tao_pred.json --json
+coco track --benchmark YouTubeVIS --gt ytvis_gt.json --pred ytvis_pred.json
 ```
 
 ---
@@ -570,8 +599,8 @@ coco-eval eval --gt annotations.json --dt detections.json --iou-type bbox
 
 ### Options
 
-These apply to `eval` and to the bare form. The other subcommands are `panoptic`
-and `semantic`, below, and `completions`, covered under
+These apply to `eval` and to the bare form. The other subcommands are
+`panoptic`, `semantic`, and `track`, below, and `completions`, covered under
 [Shell completions](#shell-completions).
 
 | Flag | Description | Default |
@@ -644,6 +673,22 @@ coco-eval semantic --gt gtFine/val --pred preds/ --classes 19 --recursive \
 Prints the per-class table and a `stats:` line with the six means; `-o` writes
 the results — the same content as `results()` in Python — as JSON.
 `--no-boundary-iou` leaves boundary IoU out, as in the Python CLI.
+
+### `coco-eval track`
+
+The tracking family, with the same benchmark and threshold flags as
+[`coco track`](#coco-track):
+
+```bash
+coco-eval track --benchmark MOT17 --gt gt/MOT17-train --pred trackers/MyTracker/data
+coco-eval track --benchmark MOTS --gt gt/mots/train --pred trackers/MyTracker/data -o report.json
+coco-eval track --benchmark TAO --gt tao_gt.json --pred tao_pred.json -o tao_report.json
+coco-eval track --benchmark YouTubeVIS --gt ytvis_gt.json --pred ytvis_pred.json
+```
+
+`-o / --output <path>` writes the `EvalReport` as JSON. `--seqmap` is accepted
+for folder benchmarks (`MOT15`–`20`, `MOTS`, `none`) and rejected for `TAO` and
+`YouTubeVIS`.
 
 ---
 

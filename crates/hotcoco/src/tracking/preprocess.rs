@@ -25,19 +25,31 @@
 //!      zero, is not 0 (TrackEval's `zero_marked`) and, unless MOT15, its
 //!      class is 1.
 
+use crate::data::Masks;
 use crate::error::{Error, Result};
 use crate::primitives::assign::lsap;
-use crate::primitives::sim::{bbox_iou_corners_flat, corner_area};
+use crate::primitives::sim::{
+    MaskBatch, bbox_iou_corners_flat, bbox_iou_flat, corner_area, mask_iou_with_batch,
+};
 use crate::table::{TrackRow, TrackTable};
-use crate::types::id_from_f64;
+use crate::types::{Rle, id_from_f64};
 
-use super::Benchmark;
+use super::{Benchmark, TrackingGeometry};
 
 /// `np.finfo(float).eps`, every one of TrackEval's tolerances.
 pub(super) const EPS: f64 = f64::EPSILON;
 
 /// The pedestrian class, the one MOTChallenge evaluates.
 const PEDESTRIAN: i64 = 1;
+
+/// The pedestrian class in MOTSChallenge (`class_id == 2`).
+pub(super) const MOTS_PEDESTRIAN: i64 = 2;
+
+/// The ignore-region class in MOTSChallenge (`class_id == 10`).
+pub(super) const MOTS_IGNORE: i64 = 10;
+
+/// TrackEval `TAO`'s default per-image detection cap (`MAX_DETECTIONS`).
+pub(super) const TAO_MAX_DETECTIONS: usize = 300;
 
 /// The ground-truth classes MOTChallenge defines: 1 (pedestrian) to 13 (crowd).
 const VALID_GT_CLASSES: std::ops::RangeInclusive<i64> = 1..=13;
@@ -209,17 +221,194 @@ pub(super) fn clean(
     gt: TrackTable,
     pred: TrackTable,
 ) -> Result<(TrackTable, TrackTable)> {
+    let cleaned = clean_with_geometry(seq, benchmark, gt, None, pred, None, TrackingGeometry::Box)?;
+    Ok((cleaned.gt, cleaned.pred))
+}
+
+/// Filters `rles` in the exact frame-grouped order [`TrackTable::filter`] uses.
+pub(super) fn filter_rles(table: &TrackTable, rles: &[Rle], keep: &[bool]) -> Vec<Rle> {
+    let mut out = Vec::with_capacity(keep.iter().filter(|&&k| k).count());
+    for f in 0..table.num_frames() {
+        for i in table.frame(f) {
+            if keep[i] {
+                out.push(rles[i].clone());
+            }
+        }
+    }
+    out
+}
+
+/// Checks one mask of frame `f` against the size of the frame's first mask,
+/// which `expected` holds once there is one.
+pub(super) fn check_mask_dims(
+    seq: &str,
+    f: usize,
+    expected: &mut Option<(u32, u32)>,
+    rle: &Rle,
+) -> Result<()> {
+    let (h, w) = *expected.get_or_insert((rle.h, rle.w));
+    if (h, w) == (rle.h, rle.w) {
+        return Ok(());
+    }
+    Err(Error::InvalidInput(format!(
+        "sequence {seq}, frame {}: masks in the same frame must share dimensions \
+         ({h}x{w} vs {}x{})",
+        f + 1,
+        rle.h,
+        rle.w
+    )))
+}
+
+/// Validates that all masks appearing in the same frame (GT non-ignore, GT ignore,
+/// and predictions) share equal `(h, w)` dimensions.
+pub(super) fn validate_same_frame_mask_dims(
+    seq: &str,
+    num_frames: usize,
+    gt: &TrackTable,
+    gt_rles: &[Rle],
+    gt_ignore_raw: &[Vec<Rle>],
+    pred: &TrackTable,
+    pred_rles: &[Rle],
+) -> Result<()> {
+    for f in 0..num_frames {
+        let mut expected: Option<(u32, u32)> = None;
+        for r in &gt_rles[gt.frame(f)] {
+            check_mask_dims(seq, f, &mut expected, r)?;
+        }
+        for r in &gt_ignore_raw[f] {
+            check_mask_dims(seq, f, &mut expected, r)?;
+        }
+        for r in &pred_rles[pred.frame(f)] {
+            check_mask_dims(seq, f, &mut expected, r)?;
+        }
+    }
+    Ok(())
+}
+
+/// Unions per-frame GT ignore RLEs into at most one ignore mask per frame.
+pub(super) fn merge_ignore_masks_per_frame(gt_ignore_raw: &[Vec<Rle>]) -> Result<Vec<Option<Rle>>> {
+    gt_ignore_raw
+        .iter()
+        .map(|rles| {
+            if rles.is_empty() {
+                Ok(None)
+            } else {
+                Masks::merge_rles(rles).map(Some)
+            }
+        })
+        .collect()
+}
+
+/// Returns `true` if any two RLEs in `rles` share a foreground pixel, via a
+/// linear run-interval sweep (zero RLE clones and zero `N × N` matrix allocations).
+fn rles_have_overlap(rles: &[&Rle]) -> bool {
+    let mut intervals: Vec<(u64, u64)> = Vec::new();
+    for rle in rles {
+        let mut pos = 0u64;
+        let mut fg = false;
+        for &count in &rle.counts {
+            let len = u64::from(count);
+            let end = pos + len;
+            if fg && len > 0 {
+                intervals.push((pos, end));
+            }
+            pos = end;
+            fg = !fg;
+        }
+    }
+    if intervals.len() < 2 {
+        return false;
+    }
+    intervals.sort_unstable_by_key(|&(start, _)| start);
+    let mut max_end = intervals[0].1;
+    for &(start, end) in &intervals[1..] {
+        if start < max_end {
+            return true;
+        }
+        if end > max_end {
+            max_end = end;
+        }
+    }
+    false
+}
+
+/// Checks TrackEval `MOTSChallenge`'s per-frame mask disjointness across all raw
+/// rows BEFORE class filtering: no two GT non-ignore masks, no GT non-ignore mask
+/// and merged GT ignore mask, and no two prediction masks may share a pixel.
+pub(super) fn check_disjoint_masks(
+    seq: &str,
+    num_frames: usize,
+    gt: &TrackTable,
+    gt_rles: &[Rle],
+    gt_ignore_merged: &[Option<Rle>],
+    pred: &TrackTable,
+    pred_rles: &[Rle],
+) -> Result<()> {
+    for (f, ignore_opt) in gt_ignore_merged.iter().enumerate().take(num_frames) {
+        let g = gt.frame(f);
+        let gt_frame_count = g.len() + usize::from(ignore_opt.is_some());
+        if gt_frame_count >= 2 {
+            let mut refs: Vec<&Rle> = Vec::with_capacity(gt_frame_count);
+            refs.extend(gt_rles[g].iter());
+            if let Some(ign) = ignore_opt {
+                refs.push(ign);
+            }
+            if rles_have_overlap(&refs) {
+                return Err(Error::InvalidInput(format!(
+                    "sequence {seq}, frame {}: ground truth has overlapping masks",
+                    f + 1
+                )));
+            }
+        }
+
+        let p = pred.frame(f);
+        if p.len() >= 2 {
+            let refs: Vec<&Rle> = pred_rles[p].iter().collect();
+            if rles_have_overlap(&refs) {
+                return Err(Error::InvalidInput(format!(
+                    "sequence {seq}, frame {}: prediction has overlapping masks",
+                    f + 1
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(super) struct CleanedTables {
+    pub(super) gt: TrackTable,
+    pub(super) gt_rles: Option<Vec<Rle>>,
+    pub(super) pred: TrackTable,
+    pub(super) pred_rles: Option<Vec<Rle>>,
+}
+
+/// Applies MOT15/16/17/20 clean-up under `geometry` (`Box` or `Mask`).
+pub(super) fn clean_with_geometry(
+    seq: &str,
+    benchmark: Option<Benchmark>,
+    gt: TrackTable,
+    gt_rles: Option<Vec<Rle>>,
+    pred: TrackTable,
+    pred_rles: Option<Vec<Rle>>,
+    geometry: TrackingGeometry,
+) -> Result<CleanedTables> {
     let Some(benchmark) = benchmark else {
-        return Ok((gt, pred));
+        return Ok(CleanedTables {
+            gt,
+            gt_rles,
+            pred,
+            pred_rles,
+        });
     };
     let mut keep_gt = vec![true; gt.len()];
     let mut keep_pred = vec![true; pred.len()];
+    let mut mask_batch = MaskBatch::default();
+    let mut crowd_buf = Vec::new();
     for f in 0..gt.num_frames() {
         let (g, p) = (gt.frame(f), pred.frame(f));
         let at =
             |msg: String| Error::InvalidInput(format!("sequence {seq}, frame {}: {msg}", f + 1));
 
-        // Rule 1: MOTChallenge evaluates pedestrians only.
         if let Some(c) = p
             .clone()
             .map(|i| pred.class(i))
@@ -231,7 +420,6 @@ pub(super) fn clean(
             )));
         }
 
-        // Rule 2: predictions on distractors are removed.
         if benchmark != Benchmark::Mot15 && !g.is_empty() && !p.is_empty() {
             if let Some(c) = g
                 .clone()
@@ -243,7 +431,18 @@ pub(super) fn clean(
                 )));
             }
             let (nr, nc) = (g.len(), p.len());
-            let mut score = bbox_iou_corners_flat(gt.boxes(g.clone()), pred.boxes(p.clone()));
+            let mut score = match geometry {
+                TrackingGeometry::Box => {
+                    bbox_iou_corners_flat(gt.boxes(g.clone()), pred.boxes(p.clone()))
+                }
+                TrackingGeometry::Mask => {
+                    let g_r = &gt_rles.as_ref().expect("gt_rles")[g.clone()];
+                    let p_r = &pred_rles.as_ref().expect("pred_rles")[p.clone()];
+                    crowd_buf.clear();
+                    crowd_buf.resize(p_r.len(), false);
+                    mask_iou_with_batch(&mut mask_batch, g_r, p_r, &crowd_buf)
+                }
+            };
             for s in &mut score {
                 if *s < 0.5 - EPS {
                     *s = 0.0;
@@ -257,14 +456,252 @@ pub(super) fn clean(
             }
         }
 
-        // Rule 3: ground truth that is not evaluated.
         for i in g {
             let zero_marked = gt.conf(i).trunc() == 0.0;
             keep_gt[i] =
                 !zero_marked && (benchmark == Benchmark::Mot15 || gt.class(i) == PEDESTRIAN);
         }
     }
-    Ok((gt.filter(&keep_gt), pred.filter(&keep_pred)))
+    let next_gt_rles = gt_rles
+        .as_ref()
+        .map(|rles| filter_rles(&gt, rles, &keep_gt));
+    let next_pred_rles = pred_rles
+        .as_ref()
+        .map(|rles| filter_rles(&pred, rles, &keep_pred));
+    Ok(CleanedTables {
+        gt: gt.filter(&keep_gt),
+        gt_rles: next_gt_rles,
+        pred: pred.filter(&keep_pred),
+        pred_rles: next_pred_rles,
+    })
+}
+
+/// Suppresses unmatched predictions whose `IoA` against any per-frame GT ignore
+/// region satisfies `ioa > 0.5 + EPS` (strictly greater, matching TrackEval
+/// `MOTSChallenge`).
+pub(super) fn suppress_ignore_unmatched(
+    gt: &TrackTable,
+    gt_rles: Option<&[Rle]>,
+    gt_ignore_rles: &[Option<Rle>],
+    gt_ignore_boxes: &[Vec<[f64; 4]>],
+    pred: TrackTable,
+    pred_rles: Option<Vec<Rle>>,
+    geometry: TrackingGeometry,
+) -> (TrackTable, Option<Vec<Rle>>) {
+    let has_any_ignore = match geometry {
+        TrackingGeometry::Mask => gt_ignore_rles.iter().any(Option::is_some),
+        TrackingGeometry::Box => gt_ignore_boxes.iter().any(|b| !b.is_empty()),
+    };
+    if !has_any_ignore || pred.is_empty() {
+        return (pred, pred_rles);
+    }
+
+    let mut keep_pred = vec![true; pred.len()];
+    let mut mask_batch = MaskBatch::default();
+    let mut crowd_buf = Vec::new();
+    let mut unmatched_rles: Vec<&Rle> = Vec::new();
+    for f in 0..gt.num_frames() {
+        let (g, p) = (gt.frame(f), pred.frame(f));
+        if p.is_empty() {
+            continue;
+        }
+        let has_frame_ignore = match geometry {
+            TrackingGeometry::Mask => gt_ignore_rles[f].is_some(),
+            TrackingGeometry::Box => !gt_ignore_boxes[f].is_empty(),
+        };
+        if !has_frame_ignore {
+            continue;
+        }
+
+        let mut matched_pred = vec![false; p.len()];
+        if !g.is_empty() {
+            let sim = match geometry {
+                TrackingGeometry::Mask => {
+                    let g_r = &gt_rles.expect("gt_rles")[g.clone()];
+                    let p_r = &pred_rles.as_ref().expect("pred_rles")[p.clone()];
+                    crowd_buf.clear();
+                    crowd_buf.resize(p_r.len(), false);
+                    mask_iou_with_batch(&mut mask_batch, g_r, p_r, &crowd_buf)
+                }
+                TrackingGeometry::Box => {
+                    bbox_iou_corners_flat(gt.boxes(g.clone()), pred.boxes(p.clone()))
+                }
+            };
+            let score: Vec<f64> = sim
+                .iter()
+                .map(|&s| if s < 0.5 - EPS { -10000.0 } else { s })
+                .collect();
+            let (rows, cols) = lsap(&score, g.len(), p.len(), true);
+            for (r, c) in rows.into_iter().zip(cols) {
+                if score[r * p.len() + c] > EPS {
+                    matched_pred[c] = true;
+                }
+            }
+        }
+
+        let unmatched: Vec<usize> = (0..p.len()).filter(|&c| !matched_pred[c]).collect();
+        if unmatched.is_empty() {
+            continue;
+        }
+
+        match geometry {
+            TrackingGeometry::Mask => {
+                if let Some(ign) = &gt_ignore_rles[f] {
+                    let p_r = pred_rles.as_ref().expect("pred_rles");
+                    unmatched_rles.clear();
+                    unmatched_rles.extend(unmatched.iter().map(|&c| &p_r[p.start + c]));
+                    let ioas =
+                        mask_iou_with_batch(&mut mask_batch, &unmatched_rles, &[ign], &[true]);
+                    for (idx, &c) in unmatched.iter().enumerate() {
+                        if ioas[idx] > 0.5 + EPS {
+                            keep_pred[p.start + c] = false;
+                        }
+                    }
+                }
+            }
+            TrackingGeometry::Box => {
+                let ign_boxes = &gt_ignore_boxes[f];
+                if !ign_boxes.is_empty() {
+                    let p_b = pred.boxes(p.clone());
+                    let unmatched_boxes: Vec<[f64; 4]> =
+                        unmatched.iter().map(|&c| p_b[c]).collect();
+                    let ioas =
+                        bbox_iou_flat(&unmatched_boxes, ign_boxes, &vec![true; ign_boxes.len()]);
+                    let n_ign = ign_boxes.len();
+                    for (idx, &c) in unmatched.iter().enumerate() {
+                        let max_ioa = ioas[idx * n_ign..(idx + 1) * n_ign]
+                            .iter()
+                            .copied()
+                            .fold(0.0, f64::max);
+                        if max_ioa > 0.5 + EPS {
+                            keep_pred[p.start + c] = false;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let next_rles = pred_rles
+        .as_ref()
+        .map(|rles| filter_rles(&pred, rles, &keep_pred));
+    (pred.filter(&keep_pred), next_rles)
+}
+
+/// Limits detections per image/frame to `max_dets`, matching TrackEval's
+/// `TAO._limit_dets_per_image`: groups rows by frame preserving first-seen
+/// insertion order; when a frame exceeds `max_dets`, sorts descending by score
+/// (stable) and truncates to `max_dets`.
+pub(super) fn limit_dets_per_image(
+    pred_indices: &[usize],
+    pred_frames: &[usize],
+    scores: &[f64],
+    max_dets: usize,
+) -> (Vec<usize>, Vec<usize>) {
+    if max_dets == 0 || pred_indices.is_empty() {
+        return (pred_indices.to_vec(), pred_frames.to_vec());
+    }
+    let mut order: Vec<usize> = Vec::new();
+    let mut by_frame: rustc_hash::FxHashMap<usize, Vec<usize>> = rustc_hash::FxHashMap::default();
+    for (pos, &f) in pred_frames.iter().enumerate() {
+        let entry = by_frame.entry(f).or_insert_with(|| {
+            order.push(f);
+            Vec::new()
+        });
+        entry.push(pos);
+    }
+    let mut out_indices = Vec::with_capacity(pred_indices.len());
+    let mut out_frames = Vec::with_capacity(pred_frames.len());
+    for f in order {
+        let mut group = by_frame.remove(&f).expect("frame present");
+        if group.len() > max_dets {
+            group.sort_by(|&a, &b| {
+                scores[pred_indices[b]]
+                    .partial_cmp(&scores[pred_indices[a]])
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            });
+            group.truncate(max_dets);
+        }
+        for pos in group {
+            out_indices.push(pred_indices[pos]);
+            out_frames.push(pred_frames[pos]);
+        }
+    }
+    (out_indices, out_frames)
+}
+
+/// Applies TrackEval `TAO.get_preprocessed_seq_data` unmatched-detection removal
+/// for a single `(sequence, class)`:
+/// - In any frame with `g.is_empty()` and `!is_neg`, drops all DT dets.
+/// - In any frame when `is_nel`, runs Hungarian matching on raw IoU zeroed
+///   below `0.5 - EPS` and drops unmatched DT dets.
+/// - Otherwise keeps all DT dets.
+pub(super) fn suppress_tao_unmatched(
+    gt: &TrackTable,
+    gt_rles: Option<&[Rle]>,
+    pred: TrackTable,
+    pred_rles: Option<Vec<Rle>>,
+    geometry: TrackingGeometry,
+    is_neg: bool,
+    is_nel: bool,
+) -> (TrackTable, Option<Vec<Rle>>) {
+    if pred.is_empty() {
+        return (pred, pred_rles);
+    }
+    let mut keep_pred = vec![true; pred.len()];
+    let mut mask_batch = MaskBatch::default();
+    let mut crowd_buf = Vec::new();
+    for f in 0..gt.num_frames() {
+        let (g, p) = (gt.frame(f), pred.frame(f));
+        if p.is_empty() {
+            continue;
+        }
+        if g.is_empty() {
+            if !is_neg || is_nel {
+                for i in p {
+                    keep_pred[i] = false;
+                }
+            }
+            continue;
+        }
+        if !is_nel {
+            continue;
+        }
+        let mut score = match geometry {
+            TrackingGeometry::Box => {
+                bbox_iou_corners_flat(gt.boxes(g.clone()), pred.boxes(p.clone()))
+            }
+            TrackingGeometry::Mask => {
+                let g_r = &gt_rles.expect("gt_rles")[g.clone()];
+                let p_r = &pred_rles.as_ref().expect("pred_rles")[p.clone()];
+                crowd_buf.clear();
+                crowd_buf.resize(p_r.len(), false);
+                mask_iou_with_batch(&mut mask_batch, g_r, p_r, &crowd_buf)
+            }
+        };
+        for s in &mut score {
+            if *s < 0.5 - EPS {
+                *s = 0.0;
+            }
+        }
+        let nc = p.len();
+        let (rows, cols) = lsap(&score, g.len(), nc, true);
+        let mut matched = vec![false; nc];
+        for (r, c) in rows.into_iter().zip(cols) {
+            if score[r * nc + c] > EPS {
+                matched[c] = true;
+            }
+        }
+        for (c, &is_matched) in matched.iter().enumerate() {
+            if !is_matched {
+                keep_pred[p.start + c] = false;
+            }
+        }
+    }
+    let next_rles = pred_rles
+        .as_ref()
+        .map(|rles| filter_rles(&pred, rles, &keep_pred));
+    (pred.filter(&keep_pred), next_rles)
 }
 
 impl Benchmark {

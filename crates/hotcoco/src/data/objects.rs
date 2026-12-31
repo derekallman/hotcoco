@@ -39,6 +39,7 @@
 //! was given: the same order, the same fields present or absent on each row,
 //! the same unknown keys, and each segmentation in the form it had.
 
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -47,6 +48,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use super::masks::{FileMasks, Masks};
+use super::store::{ColumnData, ColumnEntry, ColumnTable, cols};
 use crate::coco::{DetectionSource, NAN_SCORE_WHY, nan_score_error};
 use crate::error::{Error, Result};
 use crate::mask::MaskView;
@@ -158,73 +160,7 @@ impl<'a, T> Column<'a, T> {
     }
 }
 
-/// An optional column: a value per row and, when some rows have none, a flag
-/// per row. `missing` is `None` when every row has a value.
-#[derive(Debug, Clone)]
-struct Sparse<T> {
-    values: Vec<T>,
-    missing: Option<Vec<bool>>,
-}
-
-impl<T: Clone + Default> Sparse<T> {
-    fn full(values: Vec<T>) -> Self {
-        Sparse {
-            values,
-            missing: None,
-        }
-    }
-
-    fn view(&self) -> Column<'_, T> {
-        Column {
-            values: &self.values,
-            missing: self.missing.as_deref(),
-        }
-    }
-
-    fn get(&self, i: usize) -> Option<&T> {
-        self.view().get(i)
-    }
-
-    /// The rows at `rows`, which the caller has checked are in range.
-    fn take(&self, rows: &[usize]) -> Self {
-        Sparse {
-            values: take(&self.values, rows),
-            missing: self
-                .missing
-                .as_ref()
-                .map(|m| take(m, rows))
-                .filter(|m| m.contains(&true)),
-        }
-    }
-
-    fn concat(parts: &[&Self]) -> Self {
-        let flags: Vec<_> = parts
-            .iter()
-            .map(|p| (p.missing.as_ref(), p.values.len()))
-            .collect();
-        Sparse {
-            values: parts
-                .iter()
-                .flat_map(|p| p.values.iter().cloned())
-                .collect(),
-            missing: join_missing(&flags),
-        }
-    }
-}
-
-/// Whether two optional columns of `rows` rows hold the same values: a row
-/// with no value equals only a row with none, so a column that is absent
-/// equals one whose every row is missing.
-fn same_column<T: PartialEq>(a: Option<&Sparse<T>>, b: Option<&Sparse<T>>, rows: usize) -> bool {
-    fn at<T>(column: Option<&Sparse<T>>, i: usize) -> Option<&T> {
-        let column = column?;
-        let missing = column.missing.as_ref().is_some_and(|m| m[i]);
-        if missing { None } else { column.values.get(i) }
-    }
-    (0..rows).all(|i| at(a, i) == at(b, i))
-}
-
-/// Builds a [`Sparse`] from one `Option` per row, allocating nothing until
+/// Builds a [`ColumnEntry`] from one `Option` per row, allocating nothing until
 /// the first row that has a value.
 struct Fill<T> {
     n: usize,
@@ -276,15 +212,68 @@ impl<T: Clone + Default> Fill<T> {
         self.n += 1;
     }
 
-    /// The column, or `None` when no row had a value.
-    fn finish(self) -> Option<Sparse<T>> {
+    /// Inserts the finished column into `table` under `name`, or does nothing
+    /// when no row had a value.
+    fn finish_into(
+        self,
+        table: &mut ColumnTable,
+        name: &'static str,
+        wrap: impl FnOnce(Vec<T>) -> ColumnData,
+    ) {
         if self.values.is_empty() {
-            return None;
+            return;
         }
-        Some(Sparse {
-            values: self.values,
-            missing: (!self.missing.is_empty()).then_some(self.missing),
-        })
+        let missing = (!self.missing.is_empty()).then_some(self.missing);
+        let _ = table.insert(name, ColumnEntry::sparse(wrap(self.values), missing));
+    }
+}
+
+/// Whether two optional entries of `rows` rows hold the same values: a row
+/// with no value equals only a row with none, so a column that is absent
+/// equals one whose every row is missing.
+fn same_entry(a: Option<&ColumnEntry>, b: Option<&ColumnEntry>, rows: usize) -> bool {
+    fn is_miss(entry: &ColumnEntry, i: usize) -> bool {
+        entry.missing.as_ref().is_some_and(|m| m[i])
+    }
+    match (a, b) {
+        (None, None) => true,
+        (Some(only), None) | (None, Some(only)) => (0..rows).all(|i| is_miss(only, i)),
+        (Some(a), Some(b)) => {
+            if (0..rows).any(|i| is_miss(a, i) != is_miss(b, i)) {
+                return false;
+            }
+            match (&a.data, &b.data) {
+                (ColumnData::U64(va), ColumnData::U64(vb)) => {
+                    (0..rows).all(|i| is_miss(a, i) || va[i] == vb[i])
+                }
+                (ColumnData::U32(va), ColumnData::U32(vb)) => {
+                    (0..rows).all(|i| is_miss(a, i) || va[i] == vb[i])
+                }
+                (ColumnData::I64(va), ColumnData::I64(vb)) => {
+                    (0..rows).all(|i| is_miss(a, i) || va[i] == vb[i])
+                }
+                (ColumnData::F64(va), ColumnData::F64(vb)) => {
+                    (0..rows).all(|i| is_miss(a, i) || va[i] == vb[i])
+                }
+                (ColumnData::Bool(va), ColumnData::Bool(vb)) => {
+                    (0..rows).all(|i| is_miss(a, i) || va[i] == vb[i])
+                }
+                (ColumnData::Boxes(va), ColumnData::Boxes(vb)) => {
+                    (0..rows).all(|i| is_miss(a, i) || va[i] == vb[i])
+                }
+                (ColumnData::Obbs(va), ColumnData::Obbs(vb)) => {
+                    (0..rows).all(|i| is_miss(a, i) || va[i] == vb[i])
+                }
+                (ColumnData::VecF64(va), ColumnData::VecF64(vb)) => {
+                    (0..rows).all(|i| is_miss(a, i) || va[i] == vb[i])
+                }
+                (ColumnData::Masks(ma), ColumnData::Masks(mb)) => ma == mb,
+                (ColumnData::Strings(va), ColumnData::Strings(vb)) => {
+                    (0..rows).all(|i| is_miss(a, i) || va[i] == vb[i])
+                }
+                _ => false,
+            }
+        }
     }
 }
 
@@ -295,7 +284,7 @@ fn take<T: Clone>(values: &[T], rows: &[usize]) -> Vec<T> {
 
 /// The missing flags of parts laid end to end, each given as its flags and
 /// its length. `None` when no part has a missing row.
-fn join_missing(parts: &[(Option<&Vec<bool>>, usize)]) -> Option<Vec<bool>> {
+fn join_missing(parts: &[(Option<&[bool]>, usize)]) -> Option<Vec<bool>> {
     if parts.iter().all(|(m, _)| m.is_none()) {
         return None;
     }
@@ -315,29 +304,6 @@ fn placeholder() -> (Segmentation, u32, u32) {
     (Segmentation::Polygon(Vec::new()), 0, 0)
 }
 
-/// The mask column: the batch, which rows have no mask, and the
-/// segmentations the batch would not write back as they were read.
-#[derive(Debug, Clone)]
-struct MaskColumn {
-    masks: Masks,
-    /// The rows with no mask in `masks`: the record had no segmentation, or
-    /// had one that could not be read.
-    missing: Option<Vec<bool>>,
-    /// The rows of `missing` whose record has a segmentation that could not
-    /// be read. `None` when there is no such row.
-    unreadable: Option<Vec<bool>>,
-    /// `(row, segmentation)` in row order, for each row whose record held an
-    /// uncompressed RLE, runs that stop short of the canvas, a `counts`
-    /// string that is not the one the encoder writes for the canonical runs,
-    /// or a segmentation that could not be read. [`Masks`] hands the first
-    /// three back as a canonical, compressed RLE and has no mask for the
-    /// last; the record keeps its own.
-    originals: Vec<(usize, Segmentation)>,
-    /// `(row, why)` in row order, for each row of `unreadable`: what the
-    /// check [`Masks`] makes said of its segmentation.
-    reasons: Vec<(usize, String)>,
-}
-
 /// The entries of `tagged`, a `(row, value)` list, at `rows`: each with the
 /// position it has among them.
 fn take_tagged<T: Clone>(tagged: &[(usize, T)], rows: &[usize]) -> Vec<(usize, T)> {
@@ -351,128 +317,36 @@ fn take_tagged<T: Clone>(tagged: &[(usize, T)], rows: &[usize]) -> Vec<(usize, T
         .collect()
 }
 
-/// The flags at `rows`, or `None` when none of them is set.
-fn take_flags(flags: Option<&Vec<bool>>, rows: &[usize]) -> Option<Vec<bool>> {
-    flags
-        .map(|flags| take(flags, rows))
-        .filter(|flags| flags.contains(&true))
-}
-
-/// The same masks, row for row: a row with no mask equals only a row with
-/// none, and the form a mask arrived in does not matter, as for [`Masks`].
-/// Two segmentations that could not be read are both rows with no mask.
-impl PartialEq for MaskColumn {
-    fn eq(&self, other: &Self) -> bool {
-        let flag = |flags: &Option<Vec<bool>>, i: usize| flags.as_ref().is_some_and(|f| f[i]);
-        self.masks.len() == other.masks.len()
-            && (0..self.masks.len()).all(|i| flag(&self.missing, i) == flag(&other.missing, i))
-            && self.masks == other.masks
-    }
-}
-
-impl MaskColumn {
-    /// Whether row `row`'s record holds the batch's own mask: the row has a
-    /// mask, and no segmentation was kept for it as it was given.
-    fn holds_stored(&self, row: usize) -> bool {
-        let missing =
-            (self.missing.as_ref()).is_some_and(|missing| missing.get(row) == Some(&true));
-        !missing
-            && (self.originals)
-                .binary_search_by_key(&row, |(row, _)| *row)
-                .is_err()
-    }
-
-    /// Whether row `row`'s record has a segmentation.
-    fn has_segmentation_at(&self, row: usize) -> bool {
-        let missing =
-            (self.missing.as_ref()).is_some_and(|missing| missing.get(row) == Some(&true));
-        row < self.masks.len()
-            && (!missing
-                || (self.originals)
-                    .binary_search_by_key(&row, |(row, _)| *row)
-                    .is_ok())
-    }
-
-    /// Whether any row's record has a segmentation.
-    fn any_segmentation(&self) -> bool {
-        !self.originals.is_empty()
-            || self
-                .missing
-                .as_ref()
-                .map_or(!self.masks.is_empty(), |missing| missing.contains(&false))
-    }
-
-    /// Row `row`'s segmentation as its record held it, `None` for a row with
-    /// no mask.
-    fn segmentation(&self, row: usize) -> Option<Segmentation> {
-        // In row order, a row once.
-        if let Ok(at) = self.originals.binary_search_by_key(&row, |(row, _)| *row) {
-            return Some(self.originals[at].1.clone());
-        }
-        let missing = self.missing.as_ref().and_then(|missing| missing.get(row));
-        if missing == Some(&true) {
-            return None;
-        }
-        self.masks.segmentation(row)
-    }
-
-    fn take(&self, rows: &[usize]) -> Result<Self> {
-        Ok(MaskColumn {
-            masks: self.masks.select(rows)?,
-            missing: take_flags(self.missing.as_ref(), rows),
-            unreadable: take_flags(self.unreadable.as_ref(), rows),
-            originals: take_tagged(&self.originals, rows),
-            reasons: take_tagged(&self.reasons, rows),
-        })
-    }
-
-    fn concat(parts: &[&Self]) -> Self {
-        let batches: Vec<&Masks> = parts.iter().map(|p| &p.masks).collect();
-        let flags: Vec<_> = parts
-            .iter()
-            .map(|p| (p.missing.as_ref(), p.masks.len()))
-            .collect();
-        let unreadable: Vec<_> = parts
-            .iter()
-            .map(|p| (p.unreadable.as_ref(), p.masks.len()))
-            .collect();
-        let mut originals = Vec::new();
-        let mut reasons = Vec::new();
-        let mut offset = 0;
-        for part in parts {
-            originals.extend(part.originals.iter().map(|(r, s)| (r + offset, s.clone())));
-            reasons.extend(part.reasons.iter().map(|(r, s)| (r + offset, s.clone())));
-            offset += part.masks.len();
-        }
-        MaskColumn {
-            masks: Masks::concat(&batches),
-            missing: join_missing(&flags),
-            unreadable: join_missing(&unreadable),
-            originals,
-            reasons,
-        }
-    }
-}
-
-/// The columns [`Annotations`] and [`Predictions`] share.
-#[derive(Debug, Clone, Default)]
+/// The columns [`Annotations`] and [`Predictions`] share, backed by [`ColumnTable`].
+#[derive(Debug, Clone)]
 struct Columns {
-    labels: Vec<u64>,
-    crowd: Vec<bool>,
-    image_ids: Option<Vec<u64>>,
-    ids: Option<Vec<u64>>,
-    /// Full on a `Predictions`. On `Annotations` it has no accessor and only
-    /// carries a `score` that annotation records held back to the records.
-    scores: Option<Sparse<f64>>,
-    boxes: Option<Sparse<[f64; 4]>>,
-    masks: Option<MaskColumn>,
-    areas: Option<Sparse<f64>>,
-    keypoints: Option<Sparse<Vec<f64>>>,
-    num_keypoints: Option<Sparse<u32>>,
-    obbs: Option<Sparse<[f64; 5]>>,
-    group_of: Option<Sparse<bool>>,
+    table: Arc<ColumnTable>,
+    /// `(row, segmentation)` in row order, for each row whose record held an
+    /// uncompressed RLE, runs that stop short of the canvas, a `counts`
+    /// string that is not the one the encoder writes for the canonical runs,
+    /// or a segmentation that could not be read. [`Masks`] hands the first
+    /// three back as a canonical, compressed RLE and has no mask for the
+    /// last; the record keeps its own.
+    mask_originals: Vec<(usize, Segmentation)>,
+    /// `(row, why)` in row order, for each row of `mask_unreadable`: what the
+    /// check [`Masks`] makes said of its segmentation.
+    mask_reasons: Vec<(usize, String)>,
     /// `None` when no row has an unknown key.
     extra: Option<Vec<Extra>>,
+}
+
+impl Default for Columns {
+    fn default() -> Self {
+        let mut table = ColumnTable::new(0);
+        let _ = table.insert_full(cols::CATEGORY_ID, ColumnData::U64(Vec::new()));
+        let _ = table.insert_full(cols::ISCROWD, ColumnData::Bool(Vec::new()));
+        Columns {
+            table: Arc::new(table),
+            mask_originals: Vec::new(),
+            mask_reasons: Vec::new(),
+            extra: None,
+        }
+    }
 }
 
 /// The same objects: every column the same, row for row. A column neither
@@ -480,7 +354,10 @@ struct Columns {
 /// nothing, itself included.
 impl PartialEq for Columns {
     fn eq(&self, other: &Self) -> bool {
-        let rows = self.labels.len();
+        let rows = self.len();
+        if rows != other.len() {
+            return false;
+        }
         // A row with no unknown key equals one in a column that has none.
         let extra = |i: usize| {
             let a = self.extra.as_ref().map(|rows| &rows[i]);
@@ -491,27 +368,46 @@ impl PartialEq for Columns {
                 (None, None) => true,
             }
         };
-        self.labels == other.labels
-            && self.crowd == other.crowd
-            && self.image_ids == other.image_ids
-            && self.ids == other.ids
-            && same_column(self.scores.as_ref(), other.scores.as_ref(), rows)
-            && same_column(self.boxes.as_ref(), other.boxes.as_ref(), rows)
-            && same_column(self.areas.as_ref(), other.areas.as_ref(), rows)
-            && same_column(self.keypoints.as_ref(), other.keypoints.as_ref(), rows)
-            && same_column(
-                self.num_keypoints.as_ref(),
-                other.num_keypoints.as_ref(),
-                rows,
-            )
-            && same_column(self.obbs.as_ref(), other.obbs.as_ref(), rows)
-            && same_column(self.group_of.as_ref(), other.group_of.as_ref(), rows)
-            && match (&self.masks, &other.masks) {
-                (Some(a), Some(b)) => a == b,
-                (None, None) => true,
-                (Some(only), None) | (None, Some(only)) => !only.any_segmentation(),
+        if self.table.contains(cols::IMAGE_ID) != other.table.contains(cols::IMAGE_ID) {
+            return false;
+        }
+        if self.table.contains(cols::ID) != other.table.contains(cols::ID) {
+            return false;
+        }
+        let masks_eq = match (
+            self.table.masks_col(cols::MASK),
+            other.table.masks_col(cols::MASK),
+        ) {
+            (Some((ma, miss_a)), Some((mb, miss_b))) => {
+                let flag = |m: Option<&[bool]>, i: usize| m.is_some_and(|f| f[i]);
+                ma.len() == mb.len()
+                    && (0..ma.len()).all(|i| flag(miss_a, i) == flag(miss_b, i))
+                    && ma == mb
             }
-            && (0..rows).all(extra)
+            (None, None) => true,
+            (Some(_), None) => !self.any_segmentation(),
+            (None, Some(_)) => !other.any_segmentation(),
+        };
+        if !masks_eq {
+            return false;
+        }
+        for name in self.table.column_names() {
+            if name == cols::MASK || name == cols::MASK_UNREADABLE {
+                continue;
+            }
+            if !same_entry(self.table.entry(name), other.table.entry(name), rows) {
+                return false;
+            }
+        }
+        for name in other.table.column_names() {
+            if name == cols::MASK || name == cols::MASK_UNREADABLE || self.table.contains(name) {
+                continue;
+            }
+            if !same_entry(None, other.table.entry(name), rows) {
+                return false;
+            }
+        }
+        (0..rows).all(extra)
     }
 }
 
@@ -531,9 +427,154 @@ enum Role {
     Predictions,
 }
 
+/// Maps `ColumnTable` keys to the user-facing plural names used in
+/// error messages (`concat`, `check_json`).
+fn display_col_name(name: &str) -> &str {
+    match name {
+        cols::SCORE => "scores",
+        cols::BBOX => "boxes",
+        cols::AREA => "areas",
+        cols::KEYPOINTS => "keypoints",
+        cols::NUM_KEYPOINTS => "num_keypoints",
+        cols::OBB => "obbs",
+        cols::GROUP_OF => "group_of",
+        cols::MASK => "masks",
+        cols::IMAGE_ID => "image_ids",
+        cols::ID => "ids",
+        other => other,
+    }
+}
+
+/// Column names stored on `ColumnTable` that represent fields of `types::Annotation`
+/// rather than open Seam 1 / tracking columns.
+fn is_record_column(name: &str) -> bool {
+    matches!(
+        name,
+        cols::CATEGORY_ID
+            | cols::ISCROWD
+            | cols::IMAGE_ID
+            | cols::ID
+            | cols::SCORE
+            | cols::BBOX
+            | cols::AREA
+            | cols::KEYPOINTS
+            | cols::NUM_KEYPOINTS
+            | cols::OBB
+            | cols::GROUP_OF
+            | cols::MASK
+            | cols::MASK_UNREADABLE
+    )
+}
+
 impl Columns {
     fn len(&self) -> usize {
-        self.labels.len()
+        self.table.len()
+    }
+
+    fn labels(&self) -> &[u64] {
+        self.table.u64_col(cols::CATEGORY_ID).unwrap_or(&[])
+    }
+
+    fn crowd(&self) -> &[bool] {
+        self.table.bool_col(cols::ISCROWD).unwrap_or(&[])
+    }
+
+    fn image_ids(&self) -> Option<&[u64]> {
+        self.table.u64_col(cols::IMAGE_ID)
+    }
+
+    fn ids(&self) -> Option<&[u64]> {
+        self.table.u64_col(cols::ID)
+    }
+
+    fn scores_entry(&self) -> Option<(&[f64], Option<&[bool]>)> {
+        self.table.f64_entry(cols::SCORE)
+    }
+
+    fn boxes_entry(&self) -> Option<crate::data::store::SparseSlice<'_, [f64; 4]>> {
+        self.table.boxes_col(cols::BBOX)
+    }
+
+    fn areas_entry(&self) -> Option<(&[f64], Option<&[bool]>)> {
+        self.table.f64_entry(cols::AREA)
+    }
+
+    fn keypoints_entry(&self) -> Option<crate::data::store::SparseSlice<'_, Vec<f64>>> {
+        self.table.vec_f64_col(cols::KEYPOINTS)
+    }
+
+    fn num_keypoints_entry(&self) -> Option<(&[u32], Option<&[bool]>)> {
+        self.table.u32_entry(cols::NUM_KEYPOINTS)
+    }
+
+    fn obbs_entry(&self) -> Option<crate::data::store::SparseSlice<'_, [f64; 5]>> {
+        self.table.obbs_col(cols::OBB)
+    }
+
+    fn group_of_entry(&self) -> Option<(&[bool], Option<&[bool]>)> {
+        self.table.bool_entry(cols::GROUP_OF)
+    }
+
+    fn masks_entry(&self) -> Option<(&Masks, Option<&[bool]>)> {
+        self.table.masks_col(cols::MASK)
+    }
+
+    fn entry_get<'a, T>(pair: Option<(&'a [T], Option<&'a [bool]>)>, i: usize) -> Option<&'a T> {
+        let (values, missing) = pair?;
+        if i >= values.len() || missing.is_some_and(|m| m.get(i).copied().unwrap_or(true)) {
+            None
+        } else {
+            values.get(i)
+        }
+    }
+
+    /// Whether row `row`'s record holds the batch's own mask: the row has a
+    /// mask, and no segmentation was kept for it as it was given.
+    fn holds_stored(&self, row: usize) -> bool {
+        let Some((_, missing)) = self.masks_entry() else {
+            return false;
+        };
+        let is_missing = missing.is_some_and(|m| m.get(row) == Some(&true));
+        !is_missing
+            && self
+                .mask_originals
+                .binary_search_by_key(&row, |(r, _)| *r)
+                .is_err()
+    }
+
+    /// Whether row `row`'s record has a segmentation.
+    fn has_segmentation_at(&self, row: usize) -> bool {
+        let Some((masks, missing)) = self.masks_entry() else {
+            return false;
+        };
+        let is_missing = missing.is_some_and(|m| m.get(row) == Some(&true));
+        row < masks.len()
+            && (!is_missing
+                || self
+                    .mask_originals
+                    .binary_search_by_key(&row, |(r, _)| *r)
+                    .is_ok())
+    }
+
+    /// Whether any row's record has a segmentation.
+    fn any_segmentation(&self) -> bool {
+        !self.mask_originals.is_empty()
+            || self.masks_entry().is_some_and(|(masks, missing)| {
+                missing.map_or(!masks.is_empty(), |m| m.contains(&false))
+            })
+    }
+
+    /// Row `row`'s segmentation as its record held it, `None` for a row with
+    /// no mask.
+    fn segmentation(&self, row: usize) -> Option<Segmentation> {
+        if let Ok(at) = self.mask_originals.binary_search_by_key(&row, |(r, _)| *r) {
+            return Some(self.mask_originals[at].1.clone());
+        }
+        let (masks, missing) = self.masks_entry()?;
+        if missing.and_then(|m| m.get(row)) == Some(&true) {
+            return None;
+        }
+        masks.segmentation(row)
     }
 
     /// The columns of `records`. `size_of(row, record)` is the `(h, w)` a
@@ -576,8 +617,6 @@ impl Columns {
             match record.segmentation.take() {
                 Some(segmentation) => {
                     if segmentations.is_empty() {
-                        // The first mask: every row from here on has an
-                        // entry, a placeholder where it has none.
                         segmentations.reserve_exact(n);
                     }
                     if segmentations.len() < row {
@@ -629,8 +668,23 @@ impl Columns {
             group_of.push(record.is_group_of);
         }
 
-        let masks = if segmentations.is_empty() {
-            None
+        let mut table = ColumnTable::new(n);
+        table.insert_full(cols::CATEGORY_ID, ColumnData::U64(labels))?;
+        table.insert_full(cols::ISCROWD, ColumnData::Bool(crowd))?;
+        table.insert_full(cols::IMAGE_ID, ColumnData::U64(image_ids))?;
+        if keep_zero_ids || ids.iter().any(|&id| id != 0) {
+            table.insert_full(cols::ID, ColumnData::U64(ids))?;
+        }
+        scores.finish_into(&mut table, cols::SCORE, ColumnData::F64);
+        boxes.finish_into(&mut table, cols::BBOX, ColumnData::Boxes);
+        areas.finish_into(&mut table, cols::AREA, ColumnData::F64);
+        keypoints.finish_into(&mut table, cols::KEYPOINTS, ColumnData::VecF64);
+        num_keypoints.finish_into(&mut table, cols::NUM_KEYPOINTS, ColumnData::U32);
+        obbs.finish_into(&mut table, cols::OBB, ColumnData::Obbs);
+        group_of.finish_into(&mut table, cols::GROUP_OF, ColumnData::Bool);
+
+        let (mask_originals, mask_reasons) = if segmentations.is_empty() {
+            (Vec::new(), Vec::new())
         } else {
             let FileMasks {
                 masks,
@@ -650,56 +704,49 @@ impl Columns {
                 mask_missing[failed.index] = true;
                 reasons.push((failed.index, failed.reason));
             }
-            Some(MaskColumn {
-                masks,
-                missing: (!mask_missing.is_empty()).then_some(mask_missing),
-                unreadable: (!unreadable.is_empty()).then_some(unreadable),
-                originals,
-                reasons,
-            })
+            table.insert(
+                cols::MASK,
+                ColumnEntry::sparse(
+                    ColumnData::Masks(masks),
+                    (!mask_missing.is_empty()).then_some(mask_missing),
+                ),
+            )?;
+            if !unreadable.is_empty() {
+                table.insert_full(cols::MASK_UNREADABLE, ColumnData::Bool(unreadable))?;
+            }
+            (originals, reasons)
         };
-        let ids = (keep_zero_ids || ids.iter().any(|&id| id != 0)).then_some(ids);
-        let columns = Columns {
-            labels,
-            crowd,
-            image_ids: Some(image_ids),
-            ids,
-            scores: scores.finish(),
-            boxes: boxes.finish(),
-            masks,
-            areas: areas.finish(),
-            keypoints: keypoints.finish(),
-            num_keypoints: num_keypoints.finish(),
-            obbs: obbs.finish(),
-            group_of: group_of.finish(),
+
+        Ok(Columns {
+            table: Arc::new(table),
+            mask_originals,
+            mask_reasons,
             extra: (!extra.is_empty()).then_some(extra),
-        };
-        Ok(columns)
+        })
     }
 
     /// The load warning about the rows whose segmentation could not be read
     /// as a mask: how many there are among these rows, and the first. `None`
     /// when there is no such row.
     fn unreadable_note(&self) -> Option<String> {
-        let reasons = &self.masks.as_ref()?.reasons;
-        let (row, reason) = reasons.first()?;
+        let (row, reason) = self.mask_reasons.first()?;
         Some(format!(
             "{} segmentation(s) could not be read as a mask (first: annotation {row} \
              (id {}, image_id {}): {reason}). Each record keeps its segmentation as given, \
              and its row has no mask.",
-            reasons.len(),
-            self.ids.as_ref().map_or(0, |ids| ids[*row]),
-            self.image_ids.as_ref().map_or(0, |ids| ids[*row]),
+            self.mask_reasons.len(),
+            self.ids().map_or(0, |ids| ids[*row]),
+            self.image_ids().map_or(0, |ids| ids[*row]),
         ))
     }
 
     /// Whether these rows have the column a run of `iou_type` reads.
     fn has_geometry(&self, iou_type: IouType) -> bool {
         match iou_type {
-            IouType::Bbox => self.boxes.is_some(),
-            IouType::Segm => self.masks.is_some(),
-            IouType::Keypoints => self.keypoints.is_some(),
-            IouType::Obb => self.obbs.is_some(),
+            IouType::Bbox => self.table.contains(cols::BBOX),
+            IouType::Segm => self.table.contains(cols::MASK),
+            IouType::Keypoints => self.table.contains(cols::KEYPOINTS),
+            IouType::Obb => self.table.contains(cols::OBB),
         }
     }
 
@@ -708,14 +755,14 @@ impl Columns {
     /// their rows.
     fn column_names(&self) -> Vec<String> {
         let has = [
-            ("scores", self.scores.is_some()),
-            ("boxes", self.boxes.is_some()),
-            ("masks", self.masks.is_some()),
-            ("areas", self.areas.is_some()),
-            ("keypoints", self.keypoints.is_some()),
-            ("num_keypoints", self.num_keypoints.is_some()),
-            ("obbs", self.obbs.is_some()),
-            ("group_of", self.group_of.is_some()),
+            ("scores", self.table.contains(cols::SCORE)),
+            ("boxes", self.table.contains(cols::BBOX)),
+            ("masks", self.table.contains(cols::MASK)),
+            ("areas", self.table.contains(cols::AREA)),
+            ("keypoints", self.table.contains(cols::KEYPOINTS)),
+            ("num_keypoints", self.table.contains(cols::NUM_KEYPOINTS)),
+            ("obbs", self.table.contains(cols::OBB)),
+            ("group_of", self.table.contains(cols::GROUP_OF)),
         ];
         has.iter()
             .filter(|(_, there)| *there)
@@ -730,27 +777,33 @@ impl Columns {
         if self.len() > 0 {
             return;
         }
-        fn empty<T: Clone + Default>() -> Sparse<T> {
-            Sparse::full(Vec::new())
-        }
+        let table = Arc::make_mut(&mut self.table);
         for name in names {
             match name.as_str() {
-                "scores" => self.scores = Some(empty()),
-                "boxes" => self.boxes = Some(empty()),
-                "masks" => {
-                    self.masks = Some(MaskColumn {
-                        masks: Masks::default(),
-                        missing: None,
-                        unreadable: None,
-                        originals: Vec::new(),
-                        reasons: Vec::new(),
-                    });
+                "scores" => {
+                    let _ = table.insert_full(cols::SCORE, ColumnData::F64(Vec::new()));
                 }
-                "areas" => self.areas = Some(empty()),
-                "keypoints" => self.keypoints = Some(empty()),
-                "num_keypoints" => self.num_keypoints = Some(empty()),
-                "obbs" => self.obbs = Some(empty()),
-                "group_of" => self.group_of = Some(empty()),
+                "boxes" => {
+                    let _ = table.insert_full(cols::BBOX, ColumnData::Boxes(Vec::new()));
+                }
+                "masks" => {
+                    let _ = table.insert_full(cols::MASK, ColumnData::Masks(Masks::default()));
+                }
+                "areas" => {
+                    let _ = table.insert_full(cols::AREA, ColumnData::F64(Vec::new()));
+                }
+                "keypoints" => {
+                    let _ = table.insert_full(cols::KEYPOINTS, ColumnData::VecF64(Vec::new()));
+                }
+                "num_keypoints" => {
+                    let _ = table.insert_full(cols::NUM_KEYPOINTS, ColumnData::U32(Vec::new()));
+                }
+                "obbs" => {
+                    let _ = table.insert_full(cols::OBB, ColumnData::Obbs(Vec::new()));
+                }
+                "group_of" => {
+                    let _ = table.insert_full(cols::GROUP_OF, ColumnData::Bool(Vec::new()));
+                }
                 _ => {}
             }
         }
@@ -766,6 +819,10 @@ impl Columns {
             crowd,
             areas,
             keypoints,
+            track_ids,
+            frame_ids,
+            sequence_ids,
+            sequence_names,
         } = columns;
         let n = labels.len();
         for (name, len) in [
@@ -776,6 +833,10 @@ impl Columns {
             ("crowd", crowd.as_ref().map(Vec::len)),
             ("areas", areas.as_ref().map(Vec::len)),
             ("keypoints", keypoints.as_ref().map(Vec::len)),
+            ("track_ids", track_ids.as_ref().map(Vec::len)),
+            ("frame_ids", frame_ids.as_ref().map(Vec::len)),
+            ("sequence_ids", sequence_ids.as_ref().map(Vec::len)),
+            ("sequence_names", sequence_names.as_ref().map(Vec::len)),
         ] {
             if let Some(len) = len.filter(|&len| len != n) {
                 return Err(Error::InvalidInput(format!(
@@ -800,33 +861,51 @@ impl Columns {
                 )));
             }
         }
-        let boxes = boxes.map(|(mut boxes, format)| {
+        let mut table = ColumnTable::new(n);
+        table.insert_full(cols::CATEGORY_ID, ColumnData::U64(labels))?;
+        table.insert_full(
+            cols::ISCROWD,
+            ColumnData::Bool(crowd.unwrap_or_else(|| vec![false; n])),
+        )?;
+        if let Some(image_ids) = image_ids {
+            table.insert_full(cols::IMAGE_ID, ColumnData::U64(image_ids))?;
+        }
+        if let Some((mut boxes, format)) = boxes {
             if format != BoxFormat::Xywh {
                 for b in &mut boxes {
                     *b = format.to_xywh(*b);
                 }
             }
-            Sparse::full(boxes)
-        });
+            table.insert_full(cols::BBOX, ColumnData::Boxes(boxes))?;
+        }
+        if let Some(masks) = masks {
+            table.insert_full(cols::MASK, ColumnData::Masks(masks))?;
+        }
+        if let Some(scores) = scores {
+            table.insert_full(cols::SCORE, ColumnData::F64(scores))?;
+        }
+        if let Some(areas) = areas {
+            table.insert_full(cols::AREA, ColumnData::F64(areas))?;
+        }
+        if let Some(keypoints) = keypoints {
+            table.insert_full(cols::KEYPOINTS, ColumnData::VecF64(keypoints))?;
+        }
+        if let Some(track_ids) = track_ids {
+            table.insert_full(cols::TRACK_ID, ColumnData::U64(track_ids))?;
+        }
+        if let Some(frame_ids) = frame_ids {
+            table.insert_full(cols::FRAME_ID, ColumnData::U64(frame_ids))?;
+        }
+        if let Some(sequence_ids) = sequence_ids {
+            table.insert_full(cols::SEQUENCE_ID, ColumnData::U64(sequence_ids))?;
+        }
+        if let Some(sequence_names) = sequence_names {
+            table.insert_full(cols::SEQUENCE_NAME, ColumnData::Strings(sequence_names))?;
+        }
         Ok(Columns {
-            crowd: crowd.unwrap_or_else(|| vec![false; n]),
-            labels,
-            image_ids,
-            ids: None,
-            scores: scores.map(Sparse::full),
-            boxes,
-            masks: masks.map(|masks| MaskColumn {
-                masks,
-                missing: None,
-                unreadable: None,
-                originals: Vec::new(),
-                reasons: Vec::new(),
-            }),
-            areas: areas.map(Sparse::full),
-            keypoints: keypoints.map(Sparse::full),
-            num_keypoints: None,
-            obbs: None,
-            group_of: None,
+            table: Arc::new(table),
+            mask_originals: Vec::new(),
+            mask_reasons: Vec::new(),
             extra: None,
         })
     }
@@ -851,24 +930,19 @@ impl Columns {
 
     /// Row `i` as [`records`](Self::records) writes it.
     fn record_at(&self, i: usize, masks: bool) -> Annotation {
-        let column = self.masks.as_ref().filter(|_| masks);
         Annotation {
-            id: self.ids.as_ref().map_or(0, |ids| ids[i]),
-            image_id: self.image_ids.as_ref().map_or(0, |ids| ids[i]),
-            category_id: self.labels[i],
-            bbox: self.boxes.as_ref().and_then(|c| c.get(i).copied()),
-            area: self.areas.as_ref().and_then(|c| c.get(i).copied()),
-            segmentation: column.and_then(|masks| masks.segmentation(i)),
-            iscrowd: self.crowd[i],
-            keypoints: self.keypoints.as_ref().and_then(|c| c.get(i).cloned()),
-            num_keypoints: self.num_keypoints.as_ref().and_then(|c| c.get(i).copied()),
-            obb: self
-                .obbs
-                .as_ref()
-                .and_then(|c| c.get(i))
-                .map(|obb| Box::new(*obb)),
-            score: self.scores.as_ref().and_then(|c| c.get(i).copied()),
-            is_group_of: self.group_of.as_ref().and_then(|c| c.get(i).copied()),
+            id: self.ids().map_or(0, |ids| ids[i]),
+            image_id: self.image_ids().map_or(0, |ids| ids[i]),
+            category_id: self.labels()[i],
+            bbox: Self::entry_get(self.boxes_entry(), i).copied(),
+            area: Self::entry_get(self.areas_entry(), i).copied(),
+            segmentation: if masks { self.segmentation(i) } else { None },
+            iscrowd: self.crowd()[i],
+            keypoints: Self::entry_get(self.keypoints_entry(), i).cloned(),
+            num_keypoints: Self::entry_get(self.num_keypoints_entry(), i).copied(),
+            obb: Self::entry_get(self.obbs_entry(), i).map(|obb| Box::new(*obb)),
+            score: Self::entry_get(self.scores_entry(), i).copied(),
+            is_group_of: Self::entry_get(self.group_of_entry(), i).copied(),
             extra: self
                 .extra
                 .as_ref()
@@ -884,12 +958,10 @@ impl Columns {
     /// (`coco::mask_on_canvas`). A box with no segmentation is drawn as the
     /// box, which is also the mask `load_res` gives a box result without one.
     fn mask_view_on(&self, row: usize, h: u32, w: u32) -> Option<MaskView<'_>> {
-        if let Some(column) = self
-            .masks
-            .as_ref()
-            .filter(|column| column.holds_stored(row))
+        if self.holds_stored(row)
+            && let Some((masks, _)) = self.masks_entry()
         {
-            return column.masks.view_on(row, h, w);
+            return masks.view_on(row, h, w);
         }
         let record = self.mask_record(row);
         let mask = crate::coco::mask_on_canvas(&record, h, w)?;
@@ -899,12 +971,10 @@ impl Columns {
     /// Whether row `row`'s record has a mask drawn on its image's canvas,
     /// as [`COCO::check_mask_dims`](crate::COCO::check_mask_dims) asks of it.
     fn mask_needs_canvas(&self, row: usize) -> bool {
-        if let Some(column) = self
-            .masks
-            .as_ref()
-            .filter(|column| column.holds_stored(row))
+        if self.holds_stored(row)
+            && let Some((masks, _)) = self.masks_entry()
         {
-            return column.masks.is_drawn(row);
+            return masks.is_drawn(row);
         }
         crate::COCO::needs_image_dims(&self.mask_record(row))
     }
@@ -912,52 +982,41 @@ impl Columns {
     /// The `(height, width)` row `row`'s mask was given with, an RLE's own:
     /// `None` for polygons, a box, a mask kept as given, and no mask.
     fn mask_size(&self, row: usize) -> Option<(u32, u32)> {
-        let column = (self.masks.as_ref()).filter(|column| column.holds_stored(row))?;
-        (column.masks.size(row)).filter(|_| !column.masks.is_drawn(row))
+        if !self.holds_stored(row) {
+            return None;
+        }
+        let (masks, _) = self.masks_entry()?;
+        masks.size(row).filter(|_| !masks.is_drawn(row))
     }
 
     /// Whether any row's record has a segmentation.
     fn has_segmentation(&self) -> bool {
-        (self.masks.as_ref()).is_some_and(MaskColumn::any_segmentation)
+        self.any_segmentation()
     }
 
     /// What a mask is read from of row `row`'s record: its segmentation and
     /// its box, and nothing else.
     fn mask_record(&self, row: usize) -> Annotation {
         Annotation {
-            segmentation: self
-                .masks
-                .as_ref()
-                .and_then(|masks| masks.segmentation(row)),
-            bbox: self
-                .boxes
-                .as_ref()
-                .and_then(|boxes| boxes.get(row).copied()),
+            segmentation: self.segmentation(row),
+            bbox: Self::entry_get(self.boxes_entry(), row).copied(),
             ..Default::default()
         }
     }
 
     /// The rows at `rows`, in that order.
     fn take(&self, rows: &[usize]) -> Result<Self> {
-        let n = self.len();
-        if let Some(bad) = rows.iter().find(|&&i| i >= n) {
-            return Err(Error::InvalidInput(format!(
-                "row {bad} is out of range for {n} rows"
-            )));
+        let mut table = self.table.select(rows)?;
+        if table
+            .bool_col(cols::MASK_UNREADABLE)
+            .is_some_and(|m| !m.contains(&true))
+        {
+            table.remove(cols::MASK_UNREADABLE);
         }
         Ok(Columns {
-            labels: take(&self.labels, rows),
-            crowd: take(&self.crowd, rows),
-            image_ids: self.image_ids.as_ref().map(|v| take(v, rows)),
-            ids: self.ids.as_ref().map(|v| take(v, rows)),
-            scores: self.scores.as_ref().map(|c| c.take(rows)),
-            boxes: self.boxes.as_ref().map(|c| c.take(rows)),
-            masks: self.masks.as_ref().map(|c| c.take(rows)).transpose()?,
-            areas: self.areas.as_ref().map(|c| c.take(rows)),
-            keypoints: self.keypoints.as_ref().map(|c| c.take(rows)),
-            num_keypoints: self.num_keypoints.as_ref().map(|c| c.take(rows)),
-            obbs: self.obbs.as_ref().map(|c| c.take(rows)),
-            group_of: self.group_of.as_ref().map(|c| c.take(rows)),
+            table: Arc::new(table),
+            mask_originals: take_tagged(&self.mask_originals, rows),
+            mask_reasons: take_tagged(&self.mask_reasons, rows),
             extra: self.extra.as_ref().map(|v| take(v, rows)),
         })
     }
@@ -986,7 +1045,7 @@ impl Columns {
     /// [`Dataset::map_labels`](super::dataset::Dataset::map_labels).
     fn map_labels(&self, map: &FxHashMap<u64, Option<u64>>) -> Self {
         let keep: Vec<bool> = self
-            .labels
+            .labels()
             .iter()
             .map(|label| map.get(label) != Some(&None))
             .collect();
@@ -995,9 +1054,14 @@ impl Columns {
         } else {
             self.keep(&keep)
         };
-        for label in &mut columns.labels {
-            if let Some(Some(to)) = map.get(label) {
-                *label = *to;
+        let table = Arc::make_mut(&mut columns.table);
+        if let Some(entry) = table.entry_mut(cols::CATEGORY_ID)
+            && let ColumnData::U64(labels) = &mut entry.data
+        {
+            for label in labels {
+                if let Some(Some(to)) = map.get(label) {
+                    *label = *to;
+                }
             }
         }
         columns
@@ -1007,7 +1071,7 @@ impl Columns {
         let mut keep = vec![true; self.len()];
         if let Some(wanted) = &filter.image_ids {
             let wanted: FxHashSet<u64> = wanted.iter().copied().collect();
-            match &self.image_ids {
+            match self.image_ids() {
                 Some(ids) => {
                     for (k, id) in keep.iter_mut().zip(ids) {
                         *k &= wanted.contains(id);
@@ -1018,7 +1082,7 @@ impl Columns {
         }
         if let Some(wanted) = &filter.labels {
             let wanted: FxHashSet<u64> = wanted.iter().copied().collect();
-            for (k, label) in keep.iter_mut().zip(&self.labels) {
+            for (k, label) in keep.iter_mut().zip(self.labels()) {
                 *k &= wanted.contains(label);
             }
         }
@@ -1031,19 +1095,16 @@ impl Columns {
     /// `serde_json` writes one as `null`, which reads back as a row with no
     /// value, so serializing would lose it without a word.
     fn check_json(&self) -> std::result::Result<(), String> {
-        fn column<T>(
+        fn check_slice<T>(
             name: &str,
-            column: Option<&Sparse<T>>,
+            values: &[T],
+            missing: Option<&[bool]>,
             numbers: impl Fn(&T) -> &[f64],
-        ) -> std::result::Result<(), String>
-        where
-            T: Clone + Default,
-        {
-            let Some(column) = column else { return Ok(()) };
-            for row in 0..column.values.len() {
-                let Some(value) = column.get(row) else {
+        ) -> std::result::Result<(), String> {
+            for (row, value) in values.iter().enumerate() {
+                if missing.is_some_and(|m| m[row]) {
                     continue;
-                };
+                }
                 if let Some(bad) = numbers(value).iter().find(|v| !v.is_finite()) {
                     return Err(format!(
                         "row {row} holds {bad} in {name}, which JSON cannot write: the \
@@ -1053,15 +1114,20 @@ impl Columns {
             }
             Ok(())
         }
-        column("scores", self.scores.as_ref(), std::slice::from_ref)?;
-        column("boxes", self.boxes.as_ref(), |b| b.as_slice())?;
-        column("areas", self.areas.as_ref(), std::slice::from_ref)?;
-        column("keypoints", self.keypoints.as_ref(), Vec::as_slice)?;
-        column("obbs", self.obbs.as_ref(), |b| b.as_slice())?;
+        for (name, entry) in self.table.iter() {
+            let display = display_col_name(name);
+            let missing = entry.missing.as_deref();
+            match &entry.data {
+                ColumnData::F64(v) => check_slice(display, v, missing, std::slice::from_ref)?,
+                ColumnData::Boxes(v) => check_slice(display, v, missing, |b| b.as_slice())?,
+                ColumnData::Obbs(v) => check_slice(display, v, missing, |b| b.as_slice())?,
+                ColumnData::VecF64(v) => check_slice(display, v, missing, Vec::as_slice)?,
+                _ => {}
+            }
+        }
         // Only a segmentation that was not read can hold one: `Masks` refuses
         // it, and the record keeps it.
-        let kept = self.masks.iter().flat_map(|masks| &masks.originals);
-        for (row, segmentation) in kept {
+        for (row, segmentation) in &self.mask_originals {
             let bad = match segmentation {
                 Segmentation::Polygon(polygons) => {
                     polygons.iter().flatten().find(|v| !v.is_finite())
@@ -1088,7 +1154,8 @@ impl Columns {
     /// read off columns.
     fn top_k(&self, k: usize) -> Vec<bool> {
         let n = self.len();
-        let image_of = |i: usize| self.image_ids.as_ref().map_or(0, |ids| ids[i]);
+        let image_ids = self.image_ids();
+        let image_of = |i: usize| image_ids.map_or(0, |ids| ids[i]);
         let mut per_image: FxHashMap<u64, usize> = FxHashMap::default();
         for i in 0..n {
             *per_image.entry(image_of(i)).or_default() += 1;
@@ -1098,11 +1165,12 @@ impl Columns {
         if per_image.is_empty() {
             return keep;
         }
+        let scores = self.scores_entry();
         let mut over: FxHashMap<u64, Vec<(f64, usize)>> =
             per_image.into_keys().map(|id| (id, Vec::new())).collect();
         for i in 0..n {
             if let Some(rows) = over.get_mut(&image_of(i)) {
-                let score = self.scores.as_ref().and_then(|s| s.get(i).copied());
+                let score = Self::entry_get(scores, i).copied();
                 rows.push((score.unwrap_or(0.0), i));
             }
         }
@@ -1124,20 +1192,76 @@ impl Columns {
         if live.is_empty() {
             let mut empty = parts.first().map(|p| (*p).clone()).unwrap_or_default();
             if image_of.is_some() {
-                empty.image_ids = Some(Vec::new());
+                let table = Arc::make_mut(&mut empty.table);
+                let _ = table.insert_full(cols::IMAGE_ID, ColumnData::U64(Vec::new()));
             }
             return Ok(empty);
         }
-        let image_ids = match image_of {
-            Some(image_of) => Some(
-                parts
+
+        let mut all_names: Vec<&str> = Vec::new();
+        for part in &live {
+            for name in part.table.column_names() {
+                if !all_names.contains(&name) {
+                    all_names.push(name);
+                }
+            }
+        }
+        let total: usize = live.iter().map(|p| p.len()).sum();
+        let mut table = ColumnTable::new(total);
+
+        for name in all_names {
+            if name == cols::IMAGE_ID && image_of.is_some() {
+                continue;
+            }
+            if name == cols::MASK_UNREADABLE {
+                let flags: Vec<_> = live
                     .iter()
-                    .zip(image_of)
-                    .flat_map(|(part, &id)| std::iter::repeat_n(id, part.len()))
-                    .collect(),
-            ),
-            None => agree("image_ids", &live, |p| p.image_ids.as_ref())?.map(|v| join(&v)),
-        };
+                    .map(|p| (p.table.bool_col(cols::MASK_UNREADABLE), p.len()))
+                    .collect();
+                if let Some(joined) = join_missing(&flags)
+                    && joined.contains(&true)
+                {
+                    table.insert_full(cols::MASK_UNREADABLE, ColumnData::Bool(joined))?;
+                }
+                continue;
+            }
+            let entries: Vec<&ColumnEntry> =
+                live.iter().filter_map(|p| p.table.entry(name)).collect();
+            if entries.len() != live.len() {
+                return Err(Error::InvalidInput(format!(
+                    "concat: {} of {} parts have a {} column; every part needs it, or none",
+                    entries.len(),
+                    live.len(),
+                    display_col_name(name)
+                )));
+            }
+            table.insert(name.to_owned(), ColumnEntry::concat(&entries)?)?;
+        }
+        if let Some(image_of) = image_of {
+            let image_ids: Vec<u64> = parts
+                .iter()
+                .zip(image_of)
+                .flat_map(|(part, &id)| std::iter::repeat_n(id, part.len()))
+                .collect();
+            table.insert_full(cols::IMAGE_ID, ColumnData::U64(image_ids))?;
+        }
+
+        let mut mask_originals = Vec::new();
+        let mut mask_reasons = Vec::new();
+        let mut offset = 0usize;
+        for part in &live {
+            mask_originals.extend(
+                part.mask_originals
+                    .iter()
+                    .map(|(r, s)| (r + offset, s.clone())),
+            );
+            mask_reasons.extend(
+                part.mask_reasons
+                    .iter()
+                    .map(|(r, s)| (r + offset, s.clone())),
+            );
+            offset += part.len();
+        }
         let extra = live.iter().any(|p| p.extra.is_some()).then(|| {
             let mut out = Vec::new();
             for part in &live {
@@ -1148,24 +1272,28 @@ impl Columns {
             }
             out
         });
+
         Ok(Columns {
-            labels: join(&live.iter().map(|p| &p.labels).collect::<Vec<_>>()),
-            crowd: join(&live.iter().map(|p| &p.crowd).collect::<Vec<_>>()),
-            image_ids,
-            ids: agree("ids", &live, |p| p.ids.as_ref())?.map(|v| join(&v)),
-            scores: agree("scores", &live, |p| p.scores.as_ref())?.map(|v| Sparse::concat(&v)),
-            boxes: agree("boxes", &live, |p| p.boxes.as_ref())?.map(|v| Sparse::concat(&v)),
-            masks: agree("masks", &live, |p| p.masks.as_ref())?.map(|v| MaskColumn::concat(&v)),
-            areas: agree("areas", &live, |p| p.areas.as_ref())?.map(|v| Sparse::concat(&v)),
-            keypoints: agree("keypoints", &live, |p| p.keypoints.as_ref())?
-                .map(|v| Sparse::concat(&v)),
-            num_keypoints: agree("num_keypoints", &live, |p| p.num_keypoints.as_ref())?
-                .map(|v| Sparse::concat(&v)),
-            obbs: agree("obbs", &live, |p| p.obbs.as_ref())?.map(|v| Sparse::concat(&v)),
-            group_of: agree("group_of", &live, |p| p.group_of.as_ref())?
-                .map(|v| Sparse::concat(&v)),
+            table: Arc::new(table),
+            mask_originals,
+            mask_reasons,
             extra,
         })
+    }
+
+    fn has_any_keypoints(&self) -> bool {
+        self.keypoints_entry().is_some_and(|(vals, missing)| {
+            missing.map_or(!vals.is_empty(), |m| {
+                m.iter().take(vals.len()).any(|&miss| !miss)
+            })
+        })
+    }
+
+    fn extra_columns_ref(&self) -> BTreeMap<&str, &ColumnEntry> {
+        self.table
+            .iter()
+            .filter(|(name, _)| !is_record_column(name))
+            .collect()
     }
 }
 
@@ -1175,34 +1303,6 @@ fn kept_rows(keep: &[bool]) -> Vec<usize> {
         .enumerate()
         .filter_map(|(i, &k)| k.then_some(i))
         .collect()
-}
-
-fn join<T: Clone>(parts: &[&Vec<T>]) -> Vec<T> {
-    parts.iter().flat_map(|p| p.iter().cloned()).collect()
-}
-
-/// One column from every part, `None` when no part has it.
-///
-/// # Errors
-///
-/// `Error::InvalidInput`, naming the column, when only some parts have it.
-fn agree<'a, T>(
-    name: &str,
-    parts: &[&'a Columns],
-    get: impl Fn(&'a Columns) -> Option<&'a T>,
-) -> Result<Option<Vec<&'a T>>> {
-    let got: Vec<&T> = parts.iter().filter_map(|p| get(p)).collect();
-    if got.is_empty() {
-        Ok(None)
-    } else if got.len() == parts.len() {
-        Ok(Some(got))
-    } else {
-        Err(Error::InvalidInput(format!(
-            "concat: {} of {} parts have a {name} column; every part needs it, or none",
-            got.len(),
-            parts.len()
-        )))
-    }
 }
 
 /// Columns to build [`Annotations`] or [`Predictions`] from, one entry per
@@ -1240,6 +1340,14 @@ pub struct ObjectColumns {
     pub areas: Option<Vec<f64>>,
     /// The keypoints of each object, a flat `[x, y, v, x, y, v, ...]` list.
     pub keypoints: Option<Vec<Vec<f64>>>,
+    /// Tracking identity id per object.
+    pub track_ids: Option<Vec<u64>>,
+    /// 1-based frame index per object.
+    pub frame_ids: Option<Vec<u64>>,
+    /// Sequence id per object.
+    pub sequence_ids: Option<Vec<u64>>,
+    /// Sequence name per object.
+    pub sequence_names: Option<Vec<String>>,
 }
 
 impl ObjectColumns {
@@ -1299,6 +1407,34 @@ impl ObjectColumns {
         self.keypoints = Some(keypoints);
         self
     }
+
+    /// Sets the tracking identity ids.
+    #[must_use]
+    pub fn track_ids(mut self, track_ids: Vec<u64>) -> Self {
+        self.track_ids = Some(track_ids);
+        self
+    }
+
+    /// Sets the 1-based frame ids.
+    #[must_use]
+    pub fn frame_ids(mut self, frame_ids: Vec<u64>) -> Self {
+        self.frame_ids = Some(frame_ids);
+        self
+    }
+
+    /// Sets the sequence ids.
+    #[must_use]
+    pub fn sequence_ids(mut self, sequence_ids: Vec<u64>) -> Self {
+        self.sequence_ids = Some(sequence_ids);
+        self
+    }
+
+    /// Sets the sequence names.
+    #[must_use]
+    pub fn sequence_names(mut self, sequence_names: Vec<String>) -> Self {
+        self.sequence_names = Some(sequence_names);
+        self
+    }
 }
 
 /// Conditions on the rows of [`Annotations`] or [`Predictions`]. Every
@@ -1353,46 +1489,91 @@ macro_rules! object_methods {
                 self.columns.len() == 0
             }
 
+            /// The underlying open column table.
+            pub fn table(&self) -> &ColumnTable {
+                &self.columns.table
+            }
+
+            /// Looks up any column entry by name.
+            pub fn column(&self, name: &str) -> Option<&ColumnEntry> {
+                self.columns.table.entry(name)
+            }
+
+            /// The tracking identity id per object, when present.
+            pub fn track_ids(&self) -> Option<&[u64]> {
+                self.columns.table.u64_col(cols::TRACK_ID)
+            }
+
+            /// The tracking identity id of object `row`, or `None` when absent
+            /// or marked missing (such as a MOTS class-10 ignore row with `id = -1`).
+            pub fn track_id_at(&self, row: usize) -> Option<u64> {
+                let entry = self.columns.table.entry(cols::TRACK_ID)?;
+                if entry.is_missing(row) {
+                    return None;
+                }
+                match &entry.data {
+                    ColumnData::U64(v) => v.get(row).copied(),
+                    _ => None,
+                }
+            }
+
+            /// The 1-based frame id per object, when present.
+            pub fn frame_ids(&self) -> Option<&[u64]> {
+                self.columns.table.u64_col(cols::FRAME_ID)
+            }
+
+            /// The sequence id per object, when present.
+            pub fn sequence_ids(&self) -> Option<&[u64]> {
+                self.columns.table.u64_col(cols::SEQUENCE_ID)
+            }
+
+            /// The sequence name per object, when present.
+            pub fn sequence_names(&self) -> Option<&[String]> {
+                self.columns.table.strings_col(cols::SEQUENCE_NAME)
+            }
+
             /// The image each object is on, or `None` when the objects carry
             /// no image ids.
             pub fn image_ids(&self) -> Option<&[u64]> {
-                self.columns.image_ids.as_deref()
+                self.columns.image_ids()
             }
 
             /// Each object's own id, or `None` when the objects have none.
             pub fn ids(&self) -> Option<&[u64]> {
-                self.columns.ids.as_deref()
+                self.columns.ids()
             }
 
             /// The class of each object: COCO's `category_id`.
             pub fn labels(&self) -> &[u64] {
-                &self.columns.labels
+                self.columns.labels()
             }
 
             /// Whether each object is a crowd region: COCO's `iscrowd`.
             pub fn crowd(&self) -> &[bool] {
-                &self.columns.crowd
+                self.columns.crowd()
             }
 
             /// The boxes laid out as `format` says, or `None` when there is
             /// no box column. A row with no box gives four zeros;
             /// [`boxes_xywh`](Self::boxes_xywh) says which rows those are.
             pub fn boxes(&self, format: BoxFormat) -> Option<Vec<[f64; 4]>> {
-                let boxes = self.columns.boxes.as_ref()?;
-                Some(boxes.values.iter().map(|&b| from_xywh(format, b)).collect())
+                let (boxes, _) = self.columns.boxes_entry()?;
+                Some(boxes.iter().map(|&b| from_xywh(format, b)).collect())
             }
 
             /// The boxes as stored, `[x, y, width, height]`, or `None` when
             /// there is no box column.
             pub fn boxes_xywh(&self) -> Option<Column<'_, [f64; 4]>> {
-                self.columns.boxes.as_ref().map(Sparse::view)
+                self.columns
+                    .boxes_entry()
+                    .map(|(values, missing)| Column { values, missing })
             }
 
             /// The masks, one per row, or `None` when there is no mask
             /// column. A row with no mask holds an empty 0×0 mask;
             /// [`mask_missing`](Self::mask_missing) says which rows those are.
             pub fn masks(&self) -> Option<&Masks> {
-                self.columns.masks.as_ref().map(|m| &m.masks)
+                self.columns.masks_entry().map(|(m, _)| m)
             }
 
             /// Which rows have no mask, or `None` when every row has one or
@@ -1401,7 +1582,7 @@ macro_rules! object_methods {
             /// [`mask_unreadable`](Self::mask_unreadable) tells the two
             /// apart.
             pub fn mask_missing(&self) -> Option<&[bool]> {
-                self.columns.masks.as_ref()?.missing.as_deref()
+                self.columns.masks_entry().and_then(|(_, m)| m)
             }
 
             /// Which rows have a segmentation in their record that could not
@@ -1411,37 +1592,50 @@ macro_rules! object_methods {
             /// [`to_records`](Self::to_records) gives its segmentation back
             /// as the file held it.
             pub fn mask_unreadable(&self) -> Option<&[bool]> {
-                self.columns.masks.as_ref()?.unreadable.as_deref()
+                self.columns
+                    .table
+                    .bool_col(cols::MASK_UNREADABLE)
+                    .filter(|m| m.contains(&true))
             }
 
             /// The area of each object, or `None` when there is no area
             /// column.
             pub fn areas(&self) -> Option<Column<'_, f64>> {
-                self.columns.areas.as_ref().map(Sparse::view)
+                self.columns
+                    .areas_entry()
+                    .map(|(values, missing)| Column { values, missing })
             }
 
             /// The keypoints of each object, a flat `[x, y, v, ...]` list, or
             /// `None` when there is no keypoint column.
             pub fn keypoints(&self) -> Option<Column<'_, Vec<f64>>> {
-                self.columns.keypoints.as_ref().map(Sparse::view)
+                self.columns
+                    .keypoints_entry()
+                    .map(|(values, missing)| Column { values, missing })
             }
 
             /// The number of labeled keypoints each record states, or `None`
             /// when no record states one.
             pub fn num_keypoints(&self) -> Option<Column<'_, u32>> {
-                self.columns.num_keypoints.as_ref().map(Sparse::view)
+                self.columns
+                    .num_keypoints_entry()
+                    .map(|(values, missing)| Column { values, missing })
             }
 
             /// The oriented boxes, `[cx, cy, width, height, angle]` with the
             /// angle in radians, or `None` when there is no such column.
             pub fn obbs(&self) -> Option<Column<'_, [f64; 5]>> {
-                self.columns.obbs.as_ref().map(Sparse::view)
+                self.columns
+                    .obbs_entry()
+                    .map(|(values, missing)| Column { values, missing })
             }
 
             /// The Open Images group-of flag of each object, or `None` when
             /// there is no such column.
             pub fn group_of(&self) -> Option<Column<'_, bool>> {
-                self.columns.group_of.as_ref().map(Sparse::view)
+                self.columns
+                    .group_of_entry()
+                    .map(|(values, missing)| Column { values, missing })
             }
 
             /// The rows at `rows`, in that order. A row may repeat.
@@ -1514,6 +1708,47 @@ impl Annotations {
         Annotations { columns }
     }
 
+    /// Annotations built directly from a validated [`ColumnTable`].
+    pub(crate) fn from_table(table: ColumnTable) -> Self {
+        Annotations {
+            columns: Columns {
+                table: Arc::new(table),
+                mask_originals: Vec::new(),
+                mask_reasons: Vec::new(),
+                extra: None,
+            },
+        }
+    }
+
+    /// Shared handle to the underlying column table.
+    pub(crate) fn shared_table(&self) -> &Arc<ColumnTable> {
+        &self.columns.table
+    }
+
+    /// Consumes these annotations into their underlying `ColumnTable` (reusing
+    /// the allocation in place when uniquely owned) plus preserved metadata.
+    pub(crate) fn into_parts(self) -> (ColumnTable, ColumnsMeta) {
+        let table = Arc::try_unwrap(self.columns.table).unwrap_or_else(|arc| (*arc).clone());
+        let meta = ColumnsMeta {
+            mask_originals: self.columns.mask_originals,
+            mask_reasons: self.columns.mask_reasons,
+            extra: self.columns.extra,
+        };
+        (table, meta)
+    }
+
+    /// Reassembles annotations from a `ColumnTable` and preserved metadata.
+    pub(crate) fn from_parts(table: ColumnTable, meta: ColumnsMeta) -> Self {
+        Annotations {
+            columns: Columns {
+                table: Arc::new(table),
+                mask_originals: meta.mask_originals,
+                mask_reasons: meta.mask_reasons,
+                extra: meta.extra,
+            },
+        }
+    }
+
     /// Annotations from columns.
     ///
     /// # Errors
@@ -1571,8 +1806,8 @@ impl Annotations {
     /// and to Python dicts alike.
     pub fn record_keys(&self) -> RecordKeys {
         RecordKeys {
-            id: self.columns.ids.is_some(),
-            image_id: self.columns.image_ids.is_some(),
+            id: self.columns.table.contains(cols::ID),
+            image_id: self.columns.table.contains(cols::IMAGE_ID),
             false_iscrowd: true,
         }
     }
@@ -1607,24 +1842,29 @@ impl Annotations {
     pub(super) fn matcher_columns(&self) -> MatcherColumns {
         let c = &self.columns;
         let n = c.len();
+        let areas_entry = c.areas_entry();
+        let crowd = c.crowd();
+        let group_of = c.group_of_entry();
+        let num_keypoints = c.num_keypoints_entry();
+        let keypoints = c.keypoints_entry();
         let areas = (0..n)
-            .map(|i| c.areas.as_ref().and_then(|areas| areas.get(i).copied()))
+            .map(|i| Columns::entry_get(areas_entry, i).copied())
             .collect();
         let flags = (0..n)
             .map(|i| {
                 GtFlags::of_fields(FlagFields {
-                    iscrowd: c.crowd[i],
-                    is_group_of: c.group_of.as_ref().and_then(|g| g.get(i).copied()),
+                    iscrowd: crowd[i],
+                    is_group_of: Columns::entry_get(group_of, i).copied(),
                     ignore: c.extra.as_ref().and_then(|extra| extra[i].get("ignore")),
-                    num_keypoints: c.num_keypoints.as_ref().and_then(|k| k.get(i).copied()),
-                    keypoints: (c.keypoints.as_ref())
-                        .and_then(|k| k.get(i))
-                        .map(Vec::as_slice),
+                    num_keypoints: Columns::entry_get(num_keypoints, i).copied(),
+                    keypoints: Columns::entry_get(keypoints, i).map(Vec::as_slice),
                 })
             })
             .collect();
-        let boxes = match &c.boxes {
-            Some(boxes) => BoxColumn::sparse(boxes.values.clone(), boxes.missing.clone()),
+        let boxes = match c.boxes_entry() {
+            Some((values, missing)) => {
+                BoxColumn::sparse(values.to_vec(), missing.map(<[bool]>::to_vec))
+            }
             None => BoxColumn::sparse(vec![[0.0; 4]; n], Some(vec![true; n])),
         };
         MatcherColumns {
@@ -1642,9 +1882,9 @@ impl Annotations {
 
     /// Each row's area, `None` for a row without one.
     pub(super) fn given_areas(&self) -> Vec<Option<f64>> {
-        let areas = self.columns.areas.as_ref();
+        let areas = self.columns.areas_entry();
         (0..self.len())
-            .map(|i| areas.and_then(|areas| areas.get(i).copied()))
+            .map(|i| Columns::entry_get(areas, i).copied())
             .collect()
     }
 
@@ -1673,6 +1913,32 @@ impl Annotations {
     /// Whether any row's record has a segmentation.
     pub(crate) fn has_segmentation(&self) -> bool {
         self.columns.has_segmentation()
+    }
+
+    /// Concatenates annotation batches end to end.
+    pub(super) fn concat_parts(parts: &[&Annotations]) -> Result<Self> {
+        let cols: Vec<&Columns> = parts.iter().map(|p| &p.columns).collect();
+        Columns::concat_on(&cols, None).map(|columns| Annotations { columns })
+    }
+
+    /// Borrowed Seam 1 / open columns outside `types::Annotation` fields.
+    pub(super) fn extra_columns_ref(&self) -> BTreeMap<&str, &ColumnEntry> {
+        self.columns.extra_columns_ref()
+    }
+
+    /// Inserts Seam 1 / open columns onto these annotations.
+    pub(super) fn with_extra_columns(
+        mut self,
+        extra: BTreeMap<String, ColumnEntry>,
+    ) -> Result<Self> {
+        if extra.is_empty() {
+            return Ok(self);
+        }
+        let table = Arc::make_mut(&mut self.columns.table);
+        for (name, entry) in extra {
+            table.insert(name, entry)?;
+        }
+        Ok(self)
     }
 }
 
@@ -1731,6 +1997,34 @@ impl Predictions {
         Predictions { columns, warnings }
     }
 
+    /// Predictions built directly from a validated [`ColumnTable`].
+    pub(crate) fn from_table(table: ColumnTable) -> Self {
+        Predictions {
+            columns: Columns {
+                table: Arc::new(table),
+                mask_originals: Vec::new(),
+                mask_reasons: Vec::new(),
+                extra: None,
+            },
+            warnings: Vec::new(),
+        }
+    }
+
+    /// Returns a copy with `image_ids` replaced/attached, preserving all Seam 1 columns.
+    pub fn with_image_ids(&self, image_ids: Vec<u64>) -> Result<Self> {
+        if image_ids.len() != self.len() {
+            return Err(Error::InvalidInput(format!(
+                "image_ids has {} entries and predictions have {}: every column needs one entry per object",
+                image_ids.len(),
+                self.len()
+            )));
+        }
+        let mut columns = self.columns.clone();
+        Arc::make_mut(&mut columns.table)
+            .insert_full(cols::IMAGE_ID, ColumnData::U64(image_ids))?;
+        Ok(Self::with(self, columns))
+    }
+
     /// Predictions from columns.
     ///
     /// # Errors
@@ -1779,14 +2073,12 @@ impl Predictions {
     {
         let columns = Columns::from_records(records, size_of, false, parsed)?;
         warnings.extend(columns.unreadable_note());
-        if let Some(scores) = &columns.scores {
-            let id = |i: usize| columns.ids.as_ref().map_or(0, |ids| ids[i]);
-            let image_id = |i: usize| columns.image_ids.as_ref().map_or(0, |ids| ids[i]);
-            if let Some(i) = scores
-                .missing
-                .as_ref()
-                .and_then(|m| m.iter().position(|&m| m))
-            {
+        if let Some((scores, missing)) = columns.scores_entry() {
+            let ids = columns.ids();
+            let image_ids = columns.image_ids();
+            let id = |i: usize| ids.map_or(0, |ids| ids[i]);
+            let image_id = |i: usize| image_ids.map_or(0, |ids| ids[i]);
+            if let Some(i) = missing.and_then(|m| m.iter().position(|&m| m)) {
                 return Err(Error::InvalidInput(format!(
                     "annotation {i} (id {}, image_id {}) has no score, and other records have \
                      one: give every prediction a score, or none",
@@ -1794,7 +2086,7 @@ impl Predictions {
                     image_id(i)
                 )));
             }
-            if let Some(i) = scores.values.iter().position(|s| s.is_nan()) {
+            if let Some(i) = scores.iter().position(|s| s.is_nan()) {
                 return Err(nan_score_error("", i, id(i), image_id(i)));
             }
         }
@@ -1853,8 +2145,8 @@ impl Predictions {
     /// rule for writing predictions, to JSON and to Python dicts alike.
     pub fn record_keys(&self) -> RecordKeys {
         RecordKeys {
-            id: self.columns.ids.is_some(),
-            image_id: self.columns.image_ids.is_some(),
+            id: self.columns.table.contains(cols::ID),
+            image_id: self.columns.table.contains(cols::IMAGE_ID),
             false_iscrowd: false,
         }
     }
@@ -1883,7 +2175,7 @@ impl Predictions {
     /// The score of each prediction, or `None` when the predictions have no
     /// scores.
     pub fn scores(&self) -> Option<&[f64]> {
-        self.columns.scores.as_ref().map(|s| s.values.as_slice())
+        self.columns.table.f64_col(cols::SCORE)
     }
 
     /// The `k` highest-scoring rows of each image, in their original order.
@@ -1987,66 +2279,54 @@ impl Predictions {
             // No rows name no image, with the column or without it.
             return engine::Predictions::checked(Vec::new(), self.warnings.clone());
         }
-        let Some(image_ids) = &c.image_ids else {
+        let Some(image_ids) = c.image_ids() else {
             return Err(Error::InvalidInput(
                 "the predictions have no image_ids: an evaluator pairs each prediction with \
                  its image by id"
                     .into(),
             ));
         };
-        // Ids and areas are no bar: pairing a box result with a ground
-        // truth numbers it anew and gives it its box's area, as `load_res`
-        // does, whatever the record held.
-        // Nor are keypoints and masks, for a caller that shares the
-        // predictions: a box on every row makes them box results to
-        // `load_res`, which then leaves the keypoints and the segmentations
-        // as they are, and draws a row without one as its box.
-        let has_keypoints = (c.keypoints.as_ref()).is_some_and(|keypoints| {
-            (0..keypoints.values.len()).any(|i| keypoints.get(i).is_some())
-        });
-        let posed = shared.filter(|_| has_keypoints || c.masks.is_some());
+        let labels = c.labels();
+        let crowd = c.crowd();
+        let has_keypoints = c.has_any_keypoints();
+        let has_masks = c.masks_entry().is_some();
+        let posed = shared.filter(|_| has_keypoints || has_masks);
         let only_boxes = self.warnings.is_empty()
-            && (c.masks.is_none() || posed.is_some())
-            && (c.keypoints.is_none() || posed.is_some())
-            && c.num_keypoints.is_none()
-            && c.obbs.is_none()
-            && c.group_of.is_none()
+            && (!has_masks || posed.is_some())
+            && (!c.table.contains(cols::KEYPOINTS) || posed.is_some())
+            && !c.table.contains(cols::NUM_KEYPOINTS)
+            && !c.table.contains(cols::OBB)
+            && !c.table.contains(cols::GROUP_OF)
             && c.extra.is_none()
-            && !c.crowd.contains(&true);
-        // Mask results, the first with a segmentation and none with a box,
-        // for a caller that shares the predictions: `load_res` derives each
-        // one's area and box from its mask, and the evaluator lends the
-        // masks.
+            && !crowd.contains(&true);
         let masked = shared.filter(|_| {
             self.warnings.is_empty()
-                && c.boxes.is_none()
-                && c.keypoints.is_none()
-                && c.num_keypoints.is_none()
-                && c.obbs.is_none()
-                && c.group_of.is_none()
+                && !c.table.contains(cols::BBOX)
+                && !c.table.contains(cols::KEYPOINTS)
+                && !c.table.contains(cols::NUM_KEYPOINTS)
+                && !c.table.contains(cols::OBB)
+                && !c.table.contains(cols::GROUP_OF)
                 && c.extra.is_none()
-                && !c.crowd.contains(&true)
-                && (c.masks.as_ref()).is_some_and(|masks| masks.has_segmentation_at(0))
+                && !crowd.contains(&true)
+                && c.has_segmentation_at(0)
         });
-        match (&c.boxes, &c.scores) {
-            (None, Some(scores)) if masked.is_some() && scores.missing.is_none() => {
+        match (c.boxes_entry(), c.scores_entry()) {
+            (None, Some((scores, None))) if masked.is_some() => {
                 let dets = engine::MaskResults {
-                    image_ids: image_ids.clone(),
-                    category_ids: c.labels.clone(),
-                    scores: scores.values.clone(),
+                    image_ids: image_ids.to_vec(),
+                    category_ids: labels.to_vec(),
+                    scores: scores.to_vec(),
                 };
                 let source: Arc<dyn DetectionSource> =
                     Arc::<Self>::clone(masked.expect("checked in the guard"));
                 Ok(engine::Predictions::masked(dets, source))
             }
-            (Some(boxes), Some(scores))
-                if only_boxes && boxes.missing.is_none() && scores.missing.is_none() =>
-            {
+            (Some((boxes, None)), Some((scores, None))) if only_boxes => {
                 let dets = BoxDetections {
-                    image_ids: image_ids.clone(),
-                    category_ids: c.labels.clone(),
-                    boxes: boxes.values.clone(),
-                    scores: scores.values.clone(),
+                    image_ids: image_ids.to_vec(),
+                    category_ids: labels.to_vec(),
+                    boxes: boxes.to_vec(),
+                    scores: scores.to_vec(),
                 };
                 match posed {
                     Some(shared) => {
@@ -2069,14 +2349,11 @@ impl DetectionSource for Predictions {
     }
 
     fn keypoints(&self, row: usize) -> &[f64] {
-        let column = self.columns.keypoints.as_ref();
-        column
-            .and_then(|column| column.get(row))
-            .map_or(&[], Vec::as_slice)
+        Columns::entry_get(self.columns.keypoints_entry(), row).map_or(&[], Vec::as_slice)
     }
 
     fn image_id(&self, row: usize) -> u64 {
-        (self.columns.image_ids.as_ref()).map_or(0, |ids| ids[row])
+        self.columns.image_ids().map_or(0, |ids| ids[row])
     }
 
     fn mask_view(&self, row: usize, h: u32, w: u32) -> Option<MaskView<'_>> {
@@ -2097,16 +2374,15 @@ impl DetectionSource for Predictions {
 
     fn mask_result(&self, row: usize, known: bool) -> (Option<f64>, Option<[f64; 4]>) {
         let c = &self.columns;
-        let area = c.areas.as_ref().and_then(|areas| areas.get(row).copied());
-        let bbox = c.boxes.as_ref().and_then(|boxes| boxes.get(row).copied());
+        let area = Columns::entry_get(c.areas_entry(), row).copied();
+        let bbox = Columns::entry_get(c.boxes_entry(), row).copied();
         if !known {
             return (area, bbox);
         }
-        if let Some(column) = c.masks.as_ref().filter(|column| column.holds_stored(row)) {
-            // The record holds what the column does: the string the encoder
-            // writes for these runs, or polygons or a box, from which nothing
-            // is derived. A stored RLE passed its checks, so it reads.
-            return match (column.masks.stored_rle(row), bbox) {
+        if c.holds_stored(row)
+            && let Some((masks, _)) = c.masks_entry()
+        {
+            return match (masks.stored_rle(row), bbox) {
                 (Some(rle), None) => match rle.area_and_bbox() {
                     Ok((area, bbox)) => (Some(area as f64), Some(bbox)),
                     Err(_) => (area, bbox),
@@ -2129,9 +2405,8 @@ impl DetectionSource for Predictions {
     fn has_geometry(&self, iou_type: IouType) -> bool {
         let c = &self.columns;
         match iou_type {
-            IouType::Bbox => c.boxes.is_some(),
-            IouType::Keypoints => (c.keypoints.as_ref())
-                .is_some_and(|column| (0..column.values.len()).any(|i| column.get(i).is_some())),
+            IouType::Bbox => c.table.contains(cols::BBOX),
+            IouType::Keypoints => c.has_any_keypoints(),
             IouType::Segm => c.has_segmentation(),
             IouType::Obb => false,
         }
@@ -2140,7 +2415,7 @@ impl DetectionSource for Predictions {
 
 /// What is written for a [`Predictions`]: its records, and what records do
 /// not hold.
-#[derive(Serialize, Deserialize)]
+#[derive(Deserialize)]
 struct PredictionsRepr {
     records: Vec<Annotation>,
     /// Whether there is an `image_ids` column; records always carry the field.
@@ -2148,11 +2423,15 @@ struct PredictionsRepr {
     /// `(row, h, w)` for each polygon or box segmentation drawn on a canvas
     /// other than 0×0.
     sizes: Vec<(usize, u32, u32)>,
+    #[serde(default)]
     warnings: Vec<String>,
     /// The optional columns there are, written when there are no rows:
     /// records hold a column only through their rows.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(default)]
     columns: Vec<String>,
+    /// Seam 1 / open columns outside `types::Annotation` fields.
+    #[serde(default)]
+    extra_columns: BTreeMap<String, ColumnEntry>,
 }
 
 /// The `columns` a repr carries for `columns`: its names when it has no rows.
@@ -2190,6 +2469,26 @@ fn canvas_of(sizes: &[(usize, u32, u32)]) -> impl Fn(usize, &Annotation) -> (u32
     move |row, _| sizes.get(&row).copied().unwrap_or((0, 0))
 }
 
+/// Metadata carried beside `Annotations`' `ColumnTable`.
+pub(crate) struct ColumnsMeta {
+    mask_originals: Vec<(usize, Segmentation)>,
+    mask_reasons: Vec<(usize, String)>,
+    extra: Option<Vec<Extra>>,
+}
+
+#[derive(Serialize)]
+struct PredictionsWriteRepr<'a> {
+    records: Vec<Annotation>,
+    image_ids: bool,
+    sizes: Vec<(usize, u32, u32)>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    warnings: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    columns: Vec<String>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    extra_columns: BTreeMap<&'a str, &'a ColumnEntry>,
+}
+
 impl Serialize for Predictions {
     fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
         self.columns
@@ -2197,12 +2496,13 @@ impl Serialize for Predictions {
             .map_err(serde::ser::Error::custom)?;
         let records = self.to_records();
         let sizes = canvas_sizes(&records, self.masks());
-        PredictionsRepr {
+        PredictionsWriteRepr {
             records,
-            image_ids: self.columns.image_ids.is_some(),
+            image_ids: self.columns.table.contains(cols::IMAGE_ID),
             sizes,
             warnings: self.warnings.clone(),
             columns: empty_columns(&self.columns),
+            extra_columns: self.columns.extra_columns_ref(),
         }
         .serialize(serializer)
     }
@@ -2218,17 +2518,28 @@ impl<'de> Deserialize<'de> for Predictions {
         // The warnings of the load, which already say what reading the
         // records again would.
         predictions.warnings = repr.warnings;
-        if !repr.image_ids {
-            predictions.columns.image_ids = None;
+        {
+            let table = Arc::make_mut(&mut predictions.columns.table);
+            if !repr.image_ids {
+                table.remove(cols::IMAGE_ID);
+            }
         }
         predictions.columns.restore_empty_columns(&repr.columns);
+        {
+            let table = Arc::make_mut(&mut predictions.columns.table);
+            for (name, entry) in repr.extra_columns {
+                table
+                    .insert(name, entry)
+                    .map_err(serde::de::Error::custom)?;
+            }
+        }
         Ok(predictions)
     }
 }
 
 /// What is written for an [`Annotations`]: its records, and what records do
 /// not hold.
-#[derive(Serialize, Deserialize)]
+#[derive(Deserialize)]
 struct AnnotationsRepr {
     records: Vec<Annotation>,
     /// Whether there is an `image_ids` column; records always carry the field.
@@ -2239,8 +2550,23 @@ struct AnnotationsRepr {
     /// other than 0×0.
     sizes: Vec<(usize, u32, u32)>,
     /// As [`PredictionsRepr`]'s.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(default)]
     columns: Vec<String>,
+    /// Seam 1 / open columns outside `types::Annotation` fields.
+    #[serde(default)]
+    extra_columns: BTreeMap<String, ColumnEntry>,
+}
+
+#[derive(Serialize)]
+struct AnnotationsWriteRepr<'a> {
+    records: Vec<Annotation>,
+    image_ids: bool,
+    ids: bool,
+    sizes: Vec<(usize, u32, u32)>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    columns: Vec<String>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    extra_columns: BTreeMap<&'a str, &'a ColumnEntry>,
 }
 
 impl Serialize for Annotations {
@@ -2248,12 +2574,13 @@ impl Serialize for Annotations {
         self.check_json().map_err(serde::ser::Error::custom)?;
         let records = self.to_records();
         let sizes = canvas_sizes(&records, self.masks());
-        AnnotationsRepr {
+        AnnotationsWriteRepr {
             records,
-            image_ids: self.columns.image_ids.is_some(),
-            ids: self.columns.ids.is_some(),
+            image_ids: self.columns.table.contains(cols::IMAGE_ID),
+            ids: self.columns.table.contains(cols::ID),
             sizes,
             columns: empty_columns(&self.columns),
+            extra_columns: self.columns.extra_columns_ref(),
         }
         .serialize(serializer)
     }
@@ -2264,13 +2591,24 @@ impl<'de> Deserialize<'de> for Annotations {
         let repr = AnnotationsRepr::deserialize(deserializer)?;
         let mut columns = Columns::from_records(repr.records, canvas_of(&repr.sizes), true, false)
             .map_err(serde::de::Error::custom)?;
-        if !repr.image_ids {
-            columns.image_ids = None;
-        }
-        if !repr.ids {
-            columns.ids = None;
+        {
+            let table = Arc::make_mut(&mut columns.table);
+            if !repr.image_ids {
+                table.remove(cols::IMAGE_ID);
+            }
+            if !repr.ids {
+                table.remove(cols::ID);
+            }
         }
         columns.restore_empty_columns(&repr.columns);
+        {
+            let table = Arc::make_mut(&mut columns.table);
+            for (name, entry) in repr.extra_columns {
+                table
+                    .insert(name, entry)
+                    .map_err(serde::de::Error::custom)?;
+            }
+        }
         Ok(Annotations { columns })
     }
 }

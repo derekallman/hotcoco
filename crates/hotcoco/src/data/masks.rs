@@ -98,6 +98,20 @@ impl Stored {
         }
     }
 
+    /// Tight `[x, y, w, h]` foreground box without allocating run lists for
+    /// compressed `Stored::Counts` strings.
+    fn bbox(&self) -> Result<[f64; 4]> {
+        match self {
+            Stored::Counts { counts, h, w } => {
+                mask::area_and_bbox_from_string(counts, *h, *w).map(|(_, bbox)| bbox)
+            }
+            Stored::Rle(rle) => Ok(mask::to_bbox(rle)),
+            Stored::Polygons { .. } | Stored::Rect { .. } => {
+                self.rle().map(|rle| mask::to_bbox(&rle))
+            }
+        }
+    }
+
     /// The mask as a COCO file holds it.
     fn segmentation(&self) -> Segmentation {
         match self {
@@ -539,6 +553,55 @@ impl Masks {
         Ok(Self { items })
     }
 
+    /// A batch from compressed COCO LEB128 RLE strings and their `(h, w)` sizes.
+    ///
+    /// Validates every string upfront: every byte must be in the COCO RLE
+    /// alphabet (`'0'..='o'`), the runs must decode without overflow, `h * w`
+    /// must fit `u32`, and the decoded run counts must sum to exactly `h * w`.
+    /// Canonical strings are stored compactly without expanding their run lists.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidInput`] when `counts` and `sizes` differ in length, or
+    /// naming the first mask index whose string or size fails validation.
+    pub fn from_rle_strings(counts: &[&str], sizes: &[(u32, u32)]) -> Result<Self> {
+        if counts.len() != sizes.len() {
+            return Err(Error::InvalidInput(format!(
+                "from_rle_strings: {} counts strings for {} sizes",
+                counts.len(),
+                sizes.len()
+            )));
+        }
+        let validate_one = |(i, (&s, &(h, w))): (usize, (&&str, &(u32, u32)))| -> Result<Stored> {
+            let check = || -> Result<Stored> {
+                match mask::validate_or_decode_rle_string(s, h, w)? {
+                    None => Ok(Stored::Counts {
+                        counts: s.into(),
+                        h,
+                        w,
+                    }),
+                    Some(rle) => normalize(rle).map(Stored::Rle),
+                }
+            };
+            check().map_err(|e| at(i, e))
+        };
+        let items = if worth_parallel(counts.len()) {
+            (0..counts.len())
+                .into_par_iter()
+                .fork_safe()
+                .map(|i| validate_one((i, (&counts[i], &sizes[i]))))
+                .collect::<Result<Vec<Stored>>>()?
+        } else {
+            counts
+                .iter()
+                .zip(sizes.iter())
+                .enumerate()
+                .map(validate_one)
+                .collect::<Result<Vec<Stored>>>()?
+        };
+        Ok(Self { items })
+    }
+
     /// A batch from segmentations as a COCO file holds them, one
     /// `(segmentation, h, w)` entry per mask.
     ///
@@ -732,6 +795,19 @@ impl Masks {
         self.each_rle(owned)
     }
 
+    /// Unions RLE masks on the same canvas into one RLE mask.
+    ///
+    /// An empty slice returns an empty 0x0 RLE mask, matching
+    /// `pycocotools.mask.merge([], intersect=False)`.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidInput`] when masks differ in dimensions or when
+    /// `h * w` exceeds `u32::MAX`.
+    pub fn merge_rles(rles: &[Rle]) -> Result<Rle> {
+        mask::merge(rles, false)
+    }
+
     /// The masks as pixels, `(buffer, h, w)`: `n` row-major masks back to
     /// back, one byte per pixel, `1` for foreground and `0` for background.
     /// The layout [`Masks::from_rows`] reads. An empty batch gives an empty
@@ -776,7 +852,55 @@ impl Masks {
     ///
     /// As [`Masks::to_rles`].
     pub fn boxes_xywh(&self) -> Result<Vec<[f64; 4]>> {
-        self.each_rle(|rle| mask::to_bbox(&rle))
+        let one = |(i, item): (usize, &Stored)| item.bbox().map_err(|e| at(i, e));
+        if worth_parallel(self.items.len()) {
+            self.items
+                .par_iter()
+                .fork_safe()
+                .enumerate()
+                .map(one)
+                .collect()
+        } else {
+            self.items.iter().enumerate().map(one).collect()
+        }
+    }
+
+    /// Tight `[x, y, w, h]` bounding boxes around each mask's foreground.
+    ///
+    /// Runs in parallel when the batch is large enough to benefit, using the
+    /// crate's fork-safe rayon guard. A mask with no foreground gives `[0.0; 4]`.
+    pub fn to_bboxes(&self) -> Vec<[f64; 4]> {
+        let one = |item: &Stored| item.bbox().unwrap_or([0.0; 4]);
+        if worth_parallel(self.items.len()) {
+            self.items.par_iter().fork_safe().map(one).collect()
+        } else {
+            self.items.iter().map(one).collect()
+        }
+    }
+
+    /// Decodes the masks at `indices` directly into owned [`Rle`] values
+    /// without cloning intermediate `Stored` entries.
+    ///
+    /// Bounds are validated sequentially in index order before decoding so
+    /// out-of-range errors match [`Masks::select`].
+    pub(crate) fn to_rles_at(&self, indices: &[usize]) -> Result<Vec<Rle>> {
+        for &i in indices {
+            if i >= self.items.len() {
+                return Err(self.out_of_range(i));
+            }
+        }
+        let one =
+            |(pos, &i): (usize, &usize)| self.items[i].rle().map(owned).map_err(|e| at(pos, e));
+        if worth_parallel(indices.len()) {
+            indices
+                .par_iter()
+                .fork_safe()
+                .enumerate()
+                .map(one)
+                .collect()
+        } else {
+            indices.iter().enumerate().map(one).collect()
+        }
     }
 
     /// Each mask as a COCO file holds it, in order: polygons as
@@ -914,6 +1038,14 @@ impl<'de> Deserialize<'de> for Masks {
         });
         Masks::from_segmentations(segmentations).map_err(serde::de::Error::custom)
     }
+}
+
+/// Tight `[x, y, w, h]` bounding box for a single decoded [`Rle`].
+///
+/// Lives in `data::masks` so family drivers (`tracking`) stay inside the
+/// `architecture.rs` allowlist without importing `crate::mask` directly.
+pub(crate) fn rle_to_bbox(rle: &Rle) -> [f64; 4] {
+    mask::to_bbox(rle)
 }
 
 #[cfg(test)]

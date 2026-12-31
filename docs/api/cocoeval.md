@@ -1206,3 +1206,54 @@ result["deltas"]["AP"], result["ci"]["AP"]   # (0.033, {"lower": 0.01, "upper": 
 ```
 
 For bootstrap interpretation and a full walkthrough, see [Model comparison](../guide/diagnostics.md#model-comparison) in the diagnostics guide.
+
+---
+
+### `compare_html`
+
+```python
+hotcoco.compare_html(
+    eval_a: COCOeval,
+    eval_b: COCOeval,
+    path: str | os.PathLike[str] | None = None,
+    *,
+    name_a: str = "Model A",
+    name_b: str = "Model B",
+    n_bootstrap: int = 0,
+    seed: int = 42,
+    confidence: float = 0.95,
+    comparison: dict[str, Any] | None = None,
+    images_dir: str | os.PathLike[str] | None = None,
+    max_crops: int = 12,
+    crop_score_thr: float = 0.5,
+    crop_iou_thr: float = 0.5,
+    theme: str = "auto",
+) -> str
+```
+
+Renders a self-contained Cyanotype HTML diff comparing `eval_a` and `eval_b`, returning the HTML string and optionally writing UTF-8 output to `path`. Zero optional dependencies are required unless `images_dir` is provided with `max_crops > 0` (requires Pillow to resize and embed JPEG failure crops with toggleable GT/TP/FP/FN overlays). See [Plotting and HTML diff](../guide/diagnostics.md#plotting-and-html-diff) and [`coco compare`](../cli.md#coco-compare).
+
+| Parameter | Type | Default | Description |
+|---|---|---|---|
+| `eval_a` | `COCOeval` | — | Baseline evaluation with `evaluate()` already called. |
+| `eval_b` | `COCOeval` | — | Candidate evaluation with `evaluate()` already called. |
+| `path` | `str \| os.PathLike \| None` | `None` | Optional output file path for UTF-8 HTML. |
+| `name_a` | `str` | `"Model A"` | Display label for the baseline model. |
+| `name_b` | `str` | `"Model B"` | Display label for the candidate model. |
+| `n_bootstrap` | `int` | `0` | Bootstrap resamples when `comparison` is not supplied. |
+| `seed` | `int` | `42` | Random seed for bootstrap resampling. |
+| `confidence` | `float` | `0.95` | Confidence level in `(0, 1)` for bootstrap intervals. |
+| `comparison` | `dict \| None` | `None` | Pre-computed `hotcoco.compare(...)` result to reuse without re-running bootstrap. |
+| `images_dir` | `str \| os.PathLike \| None` | `None` | Directory containing dataset images for side-by-side failure crops (requires Pillow when `max_crops > 0`). |
+| `max_crops` | `int` | `12` | Maximum number of failure crops to embed (`>= 0`). |
+| `crop_score_thr` | `float` | `0.5` | Score floor in `[0, 1]` applied to both crop pane counts and SVG overlays. |
+| `crop_iou_thr` | `float` | `0.5` | IoU threshold in `(0, 1]` snapped to the evaluator's grid for crop diagnostics. |
+| `theme` | `"auto" \| "light" \| "dark"` | `"auto"` | Initial color theme (`auto` follows system preference). |
+
+**Raises**
+
+- `TypeError`: `eval_a` / `eval_b` is not a `COCOeval`, `comparison` is not a dict, `max_crops` is not an `int` (or is a `bool`), or `crop_iou_thr` / `crop_score_thr` is not a real number (or is a `bool`).
+- `ValueError`: invalid `theme`, negative `max_crops`, out-of-range threshold, missing keys or mismatched `num_images` in `comparison`, or incompatible evaluator parameters.
+- `RuntimeError`: `evaluate()` has not been called on either evaluator (even when `comparison` is supplied).
+- `ImportError`: `images_dir` is provided with `max_crops > 0` and Pillow is not installed.
+- `FileNotFoundError` / `NotADirectoryError`: `images_dir` does not exist or is not a directory.

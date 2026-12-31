@@ -34,6 +34,7 @@ from .hotcoco import (  # noqa: F401
     Predictions,
     ReferenceDeviationWarning,
     Report,
+    Sequence,
     StreamingEval,
     __version__,
     compare,
@@ -116,13 +117,14 @@ def _per_image_cap(max_dets):
 
 import sys as _sys  # noqa: E402
 
-from . import detection, metrics, panoptic, primitives, semantic, tracking  # noqa: E402, F401
+from . import detection, io, metrics, panoptic, primitives, semantic, tracking  # noqa: E402, F401
 
 # `mask` is a PyO3 submodule object, which `from hotcoco import mask` finds as an
 # attribute but `import hotcoco.mask` does not — the import system looks in
 # sys.modules, and PyO3's add_submodule does not register there. Anyone migrating
 # from `import pycocotools.mask` writes the second form, so register it.
 _sys.modules.setdefault("hotcoco.mask", mask)
+from .diff_html import compare_html  # noqa: E402, F401
 from .integrations import CocoDetection, CocoEvaluator  # noqa: E402, F401
 
 __all__ = [
@@ -150,12 +152,15 @@ __all__ = [
     "Predictions",
     "ReferenceDeviationWarning",
     "Report",
+    "Sequence",
     "StreamingEval",
     "__version__",
     "compare",
+    "compare_html",
     "detection",
     "init_as_lvis",
     "init_as_pycocotools",
+    "io",
     "mask",
     "metrics",
     "panoptic",

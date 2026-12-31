@@ -9,12 +9,54 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- **YouTube-VIS tracking (`TrackingEval("YouTubeVIS")`, `io.load_ytvis`, `io.load_ytvis_predictions`).**
+  Evaluates video instance segmentation masks (default `geometry="mask"`) and boxes (`geometry="box"`)
+  against TrackEval, adding `TrackAP`, `TrackAP50`, `TrackAP75`, `TrackAPs`/`m`/`l`, `TrackAR1`, and
+  `TrackAR10` (`"parity_verified"`).
+- **Tracking CLIs (`coco track` and `coco-eval track`).** Evaluate `MOT` (alias `MOT17`),
+  `MOT15`–`MOT20`, `MOTS`, `TAO`, `YouTubeVIS`, and `none` from folders or JSON (`--json` on `coco`,
+  `-o`/`--output` on `coco-eval`; `--seqmap` rejected on `TAO` and `YouTubeVIS`).
+- **TAO and BURST tracking (`TrackingEval("TAO")`, `io.load_tao`, `io.load_tao_predictions`).**
+  Evaluates federated COCO-video boxes (`geometry="box"`) and BURST RLE masks (`geometry="mask"`)
+  against TrackEval, adding `TrackAP`, `TrackAP50`, `TrackAP75`, and `TrackAPr`/`c`/`f`
+  with `MAX_DETECTIONS = 300` and `CLR_Frames` summed across classes (`"parity_verified"`).
+- **Federated metadata on `Sequence`.** Adds keyword-only `neg_category_ids` and
+  `not_exhaustive_category_ids` (lists, tuples, or 1-D integer numpy arrays) and read-only
+  `list[int]` properties.
+- **MOTS mask tracking (`TrackingEval("MOTS")` and `geometry="mask"`).** Evaluates
+  MOTS RLE mask folders and in-memory sequences against TrackEval `MOTSChallenge`
+  (class-10 ignore merging, pre-filter disjointness and unique-id checks, strict
+  `IoA > 0.5` suppression, `sMOTA` = `sMOTSA`), deriving boxes via `Masks.to_bboxes()`
+  under `"extension"` provenance when `geometry="box"`.
+- **Sequence-backed data model and multi-class tracking.** Adds `Sequence`,
+  `Dataset.{sequences,sequence,from_sequences}`, `track_ids`/`frame_ids`/`sequence_names`,
+  `Masks.{from_rle_strings,to_bboxes}`, and parallel atomic `TrackingEval.{update_sequence,update_dataset}`.
+  Multi-class runs populate `report.per_class` and macro-average rates under `"extension"`,
+  independent of update or `merge()` order.
+- **`Dataset.save()` and `Predictions.save()` warn (`DatasetWarning`) about tracking data**
+  the file leaves out: `sequences`, `track_ids`, `frame_ids`, and `sequence_names`.
+- **`hotcoco.io` tracking loaders.** `load_mot`, `load_mot_predictions`, `load_mots`,
+  `load_mots_predictions`, `load_tao`, `load_tao_predictions`, `load_ytvis`, and
+  `load_ytvis_predictions` return static `Dataset` and `Predictions` types.
+- **Rust: Seam 1 column store and tracking additions.** Adds `hotcoco::io`,
+  `hotcoco::data::{ColumnStore,ColumnTable,ColumnData,ColumnEntry,ChildTable,GroupIndex,GroupKey,Sequence}`,
+  `Masks::{from_rle_strings,to_bboxes}`, `metrics::track_map::{TrackMapOptions,evaluate_class_with}`,
+  `TrackingGeometry`, `Benchmark::{Mots,Tao,YouTubeVis}`, and
+  `TrackingEval::{with_geometry,update_sequence,update_dataset,per_class_results,has_sequence}`.
+- **`hotcoco.compare_html` and `coco compare --html`** write a self-contained Cyanotype
+  HTML diff comparing two detection evaluations using inline SVG, minimal vanilla JS,
+  system fonts, and print-to-PDF CSS with zero optional dependencies by default. Pass
+  `images_dir` (or `--images-dir`, requires Pillow) to embed resized failure crops with
+  toggleable GT/TP/FP/FN overlays.
 - **Rust: `metrics::bootstrap::bootstrap_ci_weighted`** runs standard Efron bootstrap
   resampling with replacement, passing `(unit, weight)` multiplicities to the statistic
   closure. Prefer it over `bootstrap_ci` for new code.
 
 ### Changed
 
+- **`DetectionEval` and `TrackingEval` share Seam 1 columns and indices.**
+  `GroundTruthColumns` and `TrackTable` run on `ColumnTable` and `GroupIndex`, and
+  `TrackingEval` accepts keyword-only `geometry=` (`TrackingEval.geometry`).
 - **`coco compare` exits `2` on usage, file, input, or evaluation errors**, reserving
   exit code `1` for future CI gating.
 - **`hotcoco.integrations.CocoEvaluator` keeps `"bbox"` and `"segm"` batches columnar**

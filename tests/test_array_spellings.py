@@ -34,7 +34,7 @@ from __future__ import annotations
 
 import numpy as np
 import pytest
-from hotcoco import COCO, Annotations, Masks, Predictions, detection, metrics, primitives, semantic, tracking
+from hotcoco import COCO, Annotations, Masks, Predictions, Sequence, detection, metrics, primitives, semantic, tracking
 
 INT_DTYPES = [np.int8, np.int16, np.int32, np.int64, np.uint8, np.uint16, np.uint32, np.uint64]
 FLOAT_DTYPES = [np.float16, np.float32, np.float64]
@@ -511,6 +511,67 @@ def test_object_id_columns_read_the_same_in_every_spelling(dtype, layout, cls):
     assert got.image_ids.dtype == np.int64 and got.image_ids.tolist() == IMAGE_IDS.tolist()
 
 
+TRACK_IDS = np.array([10, 20, 10, 30], dtype=np.int64)
+FRAME_IDS = np.array([1, 1, 2, 3], dtype=np.int64)
+
+
+@pytest.mark.parametrize("cls", OBJECT_CLASSES, ids=lambda c: c.__name__)
+@pytest.mark.parametrize("layout", COLUMN_LAYOUTS)
+@pytest.mark.parametrize("dtype", INT_DTYPES + FLOAT_DTYPES, ids=lambda d: np.dtype(d).name)
+def test_object_tracking_id_columns_read_the_same_in_every_spelling(dtype, layout, cls):
+    got = cls(
+        labels=CATEGORY_IDS.tolist(),
+        track_ids=spelled_column(TRACK_IDS, dtype, layout),
+        frame_ids=spelled_column(FRAME_IDS, dtype, layout),
+    )
+    assert got.track_ids.dtype == np.int64 and got.track_ids.tolist() == TRACK_IDS.tolist()
+    assert got.frame_ids.dtype == np.int64 and got.frame_ids.tolist() == FRAME_IDS.tolist()
+
+
+@pytest.mark.parametrize("cls", OBJECT_CLASSES, ids=lambda c: c.__name__)
+@pytest.mark.parametrize("field", ["track_ids", "frame_ids"])
+def test_object_tracking_id_columns_reject_bool_arrays_and_lists(cls, field):
+    for bad in ([True, False, True, False], np.array([True, False, True, False], dtype=np.bool_)):
+        with pytest.raises(ValueError):
+            cls(labels=CATEGORY_IDS.tolist(), **{field: bad})
+
+
+@pytest.mark.parametrize("layout", COLUMN_LAYOUTS)
+@pytest.mark.parametrize("dtype", INT_DTYPES + FLOAT_DTYPES, ids=lambda d: np.dtype(d).name)
+def test_sequence_reads_tracking_columns_the_same_in_every_spelling(dtype, layout):
+    want = Sequence(
+        Annotations(
+            labels=CATEGORY_IDS.tolist(),
+            xywh=BOXES.tolist(),
+            track_ids=TRACK_IDS.tolist(),
+            frame_ids=FRAME_IDS.tolist(),
+        ),
+        name="seq-a",
+        num_frames=3,
+    )
+    got = Sequence(
+        Annotations(
+            labels=CATEGORY_IDS.tolist(),
+            xywh=BOXES.tolist(),
+            track_ids=spelled_column(TRACK_IDS, dtype, layout),
+            frame_ids=spelled_column(FRAME_IDS, dtype, layout),
+        ),
+        name="seq-a",
+        num_frames=3,
+    )
+    assert got == want
+
+
+@pytest.mark.parametrize("field", ["neg_category_ids", "not_exhaustive_category_ids"])
+@pytest.mark.parametrize("layout", COLUMN_LAYOUTS)
+@pytest.mark.parametrize("dtype", INT_DTYPES, ids=lambda d: np.dtype(d).name)
+def test_sequence_federated_category_ids_read_the_same_in_every_spelling(dtype, layout, field):
+    ids = np.array([1, 2, 7, 15], dtype=np.int64)
+    anns = Annotations(labels=CATEGORY_IDS.tolist(), xywh=BOXES.tolist(), track_ids=TRACK_IDS, frame_ids=FRAME_IDS)
+    got = Sequence(anns, name="seq-a", num_frames=3, **{field: spelled_column(ids, dtype, layout)})
+    assert getattr(got, field) == ids.tolist()
+
+
 @pytest.mark.parametrize("cls", OBJECT_CLASSES, ids=lambda c: c.__name__)
 @pytest.mark.parametrize("layout", COLUMN_LAYOUTS)
 @pytest.mark.parametrize("dtype", INT_DTYPES + FLOAT_DTYPES, ids=lambda d: np.dtype(d).name)
@@ -573,6 +634,31 @@ def test_a_mask_stack_reads_the_same_in_every_spelling(dtype, layout):
     # One mask is a batch of one, in every spelling too.
     one = Masks.from_arrays(spelled(MASKS[1], dtype, layout))
     assert one.to_rle() == want[1].to_rle()
+
+
+RLE_COUNTS = [
+    r["counts"].decode("utf-8") if isinstance(r["counts"], bytes) else r["counts"]
+    for r in Masks.from_arrays(MASKS).to_rle()
+]
+RLE_SIZES = np.array([[5, 7]] * len(MASKS), dtype=np.int64)
+
+
+@pytest.mark.parametrize("layout", LAYOUTS)
+@pytest.mark.parametrize("dtype", INT_DTYPES + FLOAT_DTYPES, ids=lambda d: np.dtype(d).name)
+def test_rle_string_sizes_read_the_same_in_every_spelling(dtype, layout):
+    want = Masks.from_rle_strings(RLE_COUNTS, RLE_SIZES.tolist())
+    got = Masks.from_rle_strings(RLE_COUNTS, spelled(RLE_SIZES, dtype, layout))
+    assert got == want
+    assert np.array_equal(got.to_arrays(), MASKS)
+
+
+def test_rle_string_sizes_reject_bool_fractional_and_non_numeric():
+    with pytest.raises(ValueError):
+        Masks.from_rle_strings(RLE_COUNTS, RLE_SIZES.astype(np.bool_))
+    with pytest.raises(ValueError):
+        Masks.from_rle_strings(RLE_COUNTS, RLE_SIZES.astype(np.float64) + 0.5)
+    with pytest.raises(TypeError):
+        Masks.from_rle_strings(RLE_COUNTS, np.array([["5", "7"]] * len(MASKS)))
 
 
 @pytest.mark.parametrize("cls", OBJECT_CLASSES, ids=lambda c: c.__name__)

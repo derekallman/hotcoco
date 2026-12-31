@@ -15,7 +15,7 @@ and vernier 0.6.2.
 | **LVIS evaluation** | No | Yes — via `lvis_style=True` flag | Yes — via `lvis_style=True` flag | Yes — federated AP | Yes — 13 metrics, `LVISeval` class, `init_as_lvis()` |
 | **Open Images, oriented boxes** | No | No | No | No | Yes — Challenge protocol with group-of; OBB IoU |
 | **Panoptic, semantic** | No | No | No | Yes — PQ, mIoU | PQ/SQ/RQ matching panopticapi ([parity](#panoptic)), from PNG files or from masks with no PNG files; mIoU/fwIoU/mAcc/aAcc matching mmsegmentation ([parity](#semantic)), from arrays or PNG label maps |
-| **Tracking** | No | No | No | No | HOTA, CLEAR, and Identity on MOTChallenge boxes, matching TrackEval ([parity](#tracking)) |
+| **Tracking** | No | No | No | No | HOTA, CLEAR, Identity, and TrackMAP on MOTChallenge boxes, MOTS pixel masks, and TAO/BURST federated video tracking, matching TrackEval ([parity](#tracking)) |
 | **TIDE error analysis** | No | No | No | Yes | Yes — 6 error types, ΔAP per type |
 | **Confusion matrix** | No | No | Yes | Yes | Yes — cross-category, configurable threshold |
 | **Calibration** | No | No | No | Yes — ECE/MCE | Yes — ECE/MCE, reliability curve |
@@ -425,6 +425,33 @@ The Rust suite checks the core and the Python suite the same numbers through the
 bindings, from arrays and from the folder layout; both run on every commit. There is
 no run on real MOTChallenge data yet, so no MOT17 figure is claimed here.
 
+For MOTS pixel masks, `scripts/gen_mots_fixtures.py` runs TrackEval's
+`MOTSChallenge` dataset with the same pinned commit and freezes its output to
+`tests/fixtures/mots_expected.json` (`just gen-mots-fixtures` regenerates it):
+8 synthetic cases covering compressed RLE masks, class-10 ignore regions,
+`car`/`pedestrian` filtering, and edge cases, plus 8 inputs TrackEval refuses.
+`tests/test_parity_mots.py` checks every field against the frozen fixture.
+
+For TAO and BURST federated video tracking, `scripts/gen_tao_fixtures.py`
+freezes 8 synthetic cases (7 TAO box cases plus 1 BURST mask case) and 6 error
+cases to `tests/fixtures/tao_expected.json` (`just gen-tao-fixtures`
+regenerates it): federated `neg_category_ids` and
+`not_exhaustive_category_ids`, frequency buckets (`TrackAPr`/`TrackAPc`/`TrackAPf`),
+the per-frame `MAX_DETECTIONS = 300` cap, multi-video merging, and 3D mask IoU.
+Because TrackEval's `BURST` dataset class has upstream import and runtime bugs
+at the pinned commit, the BURST mask oracle runs TrackEval's metric classes
+directly over `pycocotools.mask` IoUs. `tests/test_parity_tao.py` checks both
+`update_dataset` and `update_sequence` + `merge()` against the frozen fixture.
+
+For YouTube-VIS video instance segmentation, `scripts/gen_ytvis_fixtures.py`
+freezes 5 synthetic cases (3 `segm` mask cases and 2 `bbox` box cases) to
+`tests/fixtures/ytvis_expected.json` (`just gen-ytvis-fixtures` regenerates
+it): multi-video/multi-class tracking, COCO area ranges (`TrackAPs`/`m`/`l`),
+`iscrowd` ignore matching, `TrackAR1`/`TrackAR10`, empty classes and videos,
+and score tie-breaking. `tests/test_parity_ytvis.py` checks `update_dataset`
+(with and without `gt`) and `update_sequence` + `merge()` against the frozen
+fixture.
+
 ### Verify it yourself
 
 You do not have to take these numbers on faith, and you should not have to clone
@@ -515,6 +542,9 @@ uv run pytest tests/test_mask_parity.py     # hotcoco.mask vs pycocotools.mask, 
 uv run pytest tests/test_parity_oid.py      # Open Images vs the TF Object Detection API
 uv run pytest tests/test_parity_semantic.py # mIoU, mDice vs mmseg, torchmetrics, detectron2; boundary IoU vs its authors' kernel (frozen)
 uv run pytest tests/test_parity_tracking.py # HOTA, CLEAR, Identity vs TrackEval (frozen; just gen-tracking-fixtures regenerates)
+uv run pytest tests/test_parity_mots.py     # MOTS pixel masks vs TrackEval MOTSChallenge (frozen; just gen-mots-fixtures regenerates)
+uv run pytest tests/test_parity_tao.py      # TAO and BURST vs TrackEval TAO and TrackMAP (frozen; just gen-tao-fixtures regenerates)
+uv run pytest tests/test_parity_ytvis.py    # YouTube-VIS vs TrackEval YouTubeVIS and TrackMAP (frozen; just gen-ytvis-fixtures regenerates)
 just fuzz                                   # hypothesis fuzzer, ~10,000 generated datasets
 ```
 

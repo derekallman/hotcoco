@@ -178,8 +178,10 @@ it. That covers more than geometry:
   the things and stuff splits of such a run have no reference; see
   [Panoptic segmentation](panoptic.md#evaluate-without-png-files)
 - tracking with no `benchmark` that keeps a ground-truth row of confidence 0,
-  which TrackEval drops even with its clean-up off; see
-  [What each benchmark setting cleans up](tracking.md#what-each-benchmark-setting-cleans-up)
+  which TrackEval drops even with its clean-up off; `"MOTS"` with
+  `geometry="box"` (deriving boxes from masks); `"MOT15"`–`"MOT20"` with
+  `geometry="mask"`; and non-TAO/non-YouTubeVIS multi-class tracking
+  macro-averaging across classes — see [What each benchmark setting cleans up](tracking.md#what-each-benchmark-setting-cleans-up)
 - any run with non-default `iou_thrs`, `rec_thrs`, `max_dets`, area-range labels
   or bounds, `use_cats=False`, or custom `kpt_oks_sigmas` — the metric is real,
   but nobody checked *that* configuration against a reference. The default
@@ -390,7 +392,7 @@ categories, each a subclass of `HotcocoWarning`:
 | `ReferenceDeviationWarning` | `summarize()`, or `run()` through it, finds a configuration that `reference_deviations()` lists, once per entry. Semantic evaluation lists none today |
 | `CallOrderWarning` | A method is called before the step it needs, such as `accumulate()` before `evaluate()`. It goes ahead with nothing to work on: what it returns or prints is empty, and a metric computed from it later reads `-1.000`. Also `accumulate()` asked for `params` that `evaluate()` did not run |
 | `ConversionWarning` | A format converter imports part of its input, such as `COCO.from_cvat()` skipping shapes COCO cannot express |
-| `DatasetWarning` | A dataset loads with a problem the loader tolerated: duplicate annotation ids, a category without a name, a non-finite number in a file. The text stays on [`load_warnings`](../api/coco.md#load_warnings) |
+| `DatasetWarning` | A dataset loads with a problem the loader tolerated: duplicate annotation ids, a category without a name, a non-finite number in a file. The text stays on [`load_warnings`](../api/coco.md#load_warnings). Also emitted by `TrackingEval.compute()` when disambiguating duplicate class display names, and by `Dataset.save()` and `Predictions.save()` when the file leaves out tracking columns |
 | `DropInWarning` | `init_as_pycocotools()` or `init_as_lvis()` runs after the real library was imported. A module that imported it already keeps the real one; see [Framework integrations](frameworks.md) |
 
 When the configuration is deliberate, such as a training loop that evaluates with

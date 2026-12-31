@@ -8,9 +8,11 @@ bbox, segm, keypoints, and OBB), which doubles as a drop-in
 [pycocotools](https://github.com/ppwwyyxx/cocoapi) replacement, tens of times faster
 on COCO val2017 (`docs/benchmarks.md` owns the current numbers), panoptic (PQ, SQ, RQ
 against panopticapi), semantic (mIoU, fwIoU, mAcc, aAcc against mmsegmentation), and
-tracking (HOTA, CLEAR, Identity against TrackEval, MOTChallenge 2D boxes only so far).
-The rest of tracking — MOTS, TAO and COCO-video — comes next on the same engine —
-see `plans/PLAN.md` for the ladder, `plans/POSITIONING.md` for how the docs say so.
+tracking (HOTA, CLEAR, Identity, and TrackMAP against TrackEval on
+MOTChallenge 2D boxes, MOTS pixel masks, TAO/BURST federated video tracking,
+and YouTube-VIS). KittiMOTS and the remaining tracking datasets come next on
+the same engine — see `plans/PLAN.md` for the ladder, `plans/POSITIONING.md`
+for how the docs say so.
 
 ### Build and binding mechanics
 
@@ -26,7 +28,7 @@ see `plans/PLAN.md` for the ladder, `plans/POSITIONING.md` for how the docs say 
   `tests/test_live_dataset.py` calls every public method after an edit to prove
   it, and a new method needs a row there.
 - `cargo build --workspace` will fail at link time for hotcoco-pyo3 (expected — cdylib needs Python). Use `cargo check` instead, or build via maturin.
-- **Type stubs:** eight hand-written files must track the Python API — `python/hotcoco/{__init__,detection,mask,metrics,primitives,panoptic,semantic,tracking}.pyi`. Run `uv run pytest tests/test_stubs.py` for drift, and `uv run pyright` to type-check the shipped package against them. The tests check names and each callable's parameters — names, keyword-only or not, which have defaults — against `inspect.signature`, but **never types**: review those by hand when changing a signature. A deliberate difference goes in `SIGNATURE_EXCEPTIONS` with its reason. For `metrics` they check both directions (stub ⊇ `__all__`, and `__all__` ⊇ the extension module), because a new `#[pyfunction]` that the facade forgets to re-export is otherwise unreachable from Python with the suite green.
+- **Type stubs:** nine hand-written files must track the Python API — `python/hotcoco/{__init__,detection,io,mask,metrics,primitives,panoptic,semantic,tracking}.pyi`. Run `uv run pytest tests/test_stubs.py` for drift, and `uv run pyright` to type-check the shipped package against them. The tests check names and each callable's parameters — names, keyword-only or not, which have defaults — against `inspect.signature`, but **never types**: review those by hand when changing a signature. A deliberate difference goes in `SIGNATURE_EXCEPTIONS` with its reason. For `metrics` they check both directions (stub ⊇ `__all__`, and `__all__` ⊇ the extension module), because a new `#[pyfunction]` that the facade forgets to re-export is otherwise unreachable from Python with the suite green.
 
 ### Input errors
 

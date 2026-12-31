@@ -238,11 +238,11 @@ def test_merge_refuses_another_configuration_a_shared_sequence_or_itself():
     case = case_named("multi_sequence")
     one, two = case["sequences"][:2]
     ev = evaluator(case, [one])
-    with pytest.raises(ValueError, match="different benchmark or threshold"):
+    with pytest.raises(ValueError, match="different benchmark, geometry, or threshold"):
         ev.merge(evaluator({**case, "benchmark": "MOT20"}, [two]))
     other = TrackingEval(case["benchmark"], clear_threshold=0.6)
     other.update(two["name"], np.asarray(two["gt"]), np.asarray(two["pred"]), num_frames=two["num_frames"])
-    with pytest.raises(ValueError, match="different benchmark or threshold"):
+    with pytest.raises(ValueError, match="different benchmark, geometry, or threshold"):
         ev.merge(other)
     with pytest.raises(ValueError, match=one["name"]):
         ev.merge(evaluator(case, [one]))

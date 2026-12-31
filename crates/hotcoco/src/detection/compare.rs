@@ -4,12 +4,15 @@ use serde::Serialize;
 
 use crate::error::Error;
 use crate::metrics::bootstrap::bootstrap_ci_weighted;
-use crate::metrics::or_missing;
+use crate::metrics::{is_computed, or_missing};
+use crate::params::IouType;
 
 use super::COCOeval;
-use super::accumulate::{EvalGrouping, ImageScope};
+use super::accumulate::{AccumulatedEval, EvalGrouping, ImageScope, accumulate_impl};
 use super::catalog::{MetricDef, build_metric_defs};
+use super::diagnostics::ImageSummary;
 use super::summarize::{accumulate_and_summarize, metric_delta, per_cat_ap_static, stats_to_map};
+use super::tide::TideErrors;
 
 /// Options for pairwise model comparison.
 #[derive(Debug, Clone)]
@@ -74,25 +77,35 @@ pub struct ComparisonResult {
     pub num_images: usize,
 }
 
-/// Compare two evaluations on the same dataset.
-///
-/// Both evaluators must have had [`evaluate()`](COCOeval::evaluate) called and must
-/// use the same `eval_mode`, `iou_type`, `iou_thrs`, `rec_thrs`, `max_dets`,
-/// `area_ranges` (labels and bounds), `use_cats`, and set of `cat_ids` (in any
-/// order) — the comparison summarizes both runs under one metric catalog and
-/// averages over one category set, so a mismatch on any of those axes is an
-/// error rather than a silently wrong delta. Accumulation and summarization are performed
-/// internally on the shared image set — callers do not need to call
-/// `accumulate()` or `summarize()` first.
-///
-/// When `opts.n_bootstrap > 0`, bootstrap confidence intervals are computed on
-/// the summary metric deltas by resampling images with replacement and
-/// re-accumulating for each sample. This is parallelized with rayon.
-pub fn compare(
+/// Shared-image precision-recall curve overlay for HTML diff rendering.
+#[doc(hidden)]
+#[derive(Debug, Clone)]
+pub struct ComparePrCurve {
+    pub iou_thr: f64,
+    pub rec: Vec<f64>,
+    pub prec_a: Vec<Option<f64>>,
+    pub prec_b: Vec<Option<f64>>,
+}
+
+/// Non-mutating shared-image diagnostics bundled for `hotcoco.compare_html`.
+#[doc(hidden)]
+#[derive(Debug, Clone)]
+pub struct CompareHtmlExtras {
+    pub num_images: usize,
+    pub iou_type: IouType,
+    pub pr_curves: Vec<ComparePrCurve>,
+    pub tide_a: Option<TideErrors>,
+    pub tide_b: Option<TideErrors>,
+    pub crop_iou_thr_a: Option<f64>,
+    pub crop_iou_thr_b: Option<f64>,
+    pub img_summary_a: Option<HashMap<u64, ImageSummary>>,
+    pub img_summary_b: Option<HashMap<u64, ImageSummary>>,
+}
+
+fn validate_compare_pair(
     eval_a: &COCOeval,
     eval_b: &COCOeval,
-    opts: &CompareOpts,
-) -> crate::error::Result<ComparisonResult> {
+) -> crate::error::Result<HashSet<u64>> {
     // --- Validation ---
     if !eval_a.evaluated() {
         return Err(Error::InvalidState(
@@ -183,6 +196,183 @@ pub fn compare(
             )));
         }
     }
+
+    // --- Shared image set ---
+    let imgs_a: HashSet<u64> = eval_a.params.img_ids.iter().copied().collect();
+    let imgs_b: HashSet<u64> = eval_b.params.img_ids.iter().copied().collect();
+    let shared_set: HashSet<u64> = imgs_a.intersection(&imgs_b).copied().collect();
+    if shared_set.is_empty() {
+        return Err(Error::InvalidInput(
+            "no shared images between eval_a and eval_b".into(),
+        ));
+    }
+    Ok(shared_set)
+}
+
+fn mean_precision_curve(
+    acc: &AccumulatedEval,
+    t_idx: usize,
+    a_idx: usize,
+    m_idx: usize,
+) -> Vec<Option<f64>> {
+    let r = acc.shape.r;
+    let k = acc.shape.k;
+    (0..r)
+        .map(|r_idx| {
+            let mut sum = 0.0;
+            let mut count = 0usize;
+            for k_idx in 0..k {
+                let p = acc.precision[acc.precision_idx(t_idx, r_idx, k_idx, a_idx, m_idx)];
+                if is_computed(p) {
+                    sum += p;
+                    count += 1;
+                }
+            }
+            (count > 0).then(|| sum / count as f64)
+        })
+        .collect()
+}
+
+fn extract_pr_curves(acc_a: &AccumulatedEval, acc_b: &AccumulatedEval) -> Vec<ComparePrCurve> {
+    let params = &acc_a.params;
+    let thrs = &params.iou_thrs;
+    if thrs.is_empty() || params.area_ranges.is_empty() || params.max_dets.is_empty() {
+        return Vec::new();
+    }
+    let a_idx = params.all_area_idx();
+    let m_idx = params
+        .max_dets
+        .iter()
+        .enumerate()
+        .max_by_key(|&(_, v)| v)
+        .map_or(0, |(i, _)| i);
+
+    const IOU_TOL: f64 = 1e-6;
+    let mut picked: Vec<usize> = Vec::new();
+    for target in [0.50, 0.75] {
+        if let Some(idx) = thrs.iter().position(|&t| (t - target).abs() < IOU_TOL)
+            && !picked.contains(&idx)
+        {
+            picked.push(idx);
+        }
+    }
+    if picked.is_empty() {
+        picked.push(0);
+    }
+
+    picked
+        .into_iter()
+        .filter_map(|t_idx| {
+            let prec_a = mean_precision_curve(acc_a, t_idx, a_idx, m_idx);
+            let prec_b = mean_precision_curve(acc_b, t_idx, a_idx, m_idx);
+            if prec_a.iter().all(Option::is_none) && prec_b.iter().all(Option::is_none) {
+                return None;
+            }
+            Some(ComparePrCurve {
+                iou_thr: thrs[t_idx],
+                rec: params.rec_thrs.clone(),
+                prec_a,
+                prec_b,
+            })
+        })
+        .collect()
+}
+
+fn categories_match_evaluate_time(ev: &COCOeval) -> bool {
+    let Some(inputs) = ev.eval_inputs.as_ref() else {
+        return false;
+    };
+    if ev.params.use_cats != inputs.params.use_cats {
+        return false;
+    }
+    let mut now = ev.params.cat_ids.clone();
+    let mut then = inputs.params.cat_ids.clone();
+    now.sort_unstable();
+    then.sort_unstable();
+    now == then
+}
+
+/// Compute shared-image PR curves, TIDE errors, and optional crop summaries for
+/// `hotcoco.compare_html` without mutating either evaluator.
+#[doc(hidden)]
+pub fn compare_html_extras(
+    eval_a: &COCOeval,
+    eval_b: &COCOeval,
+    include_crop_summaries: bool,
+    crop_iou_thr: f64,
+    crop_score_thr: f64,
+) -> crate::error::Result<CompareHtmlExtras> {
+    let shared_set = validate_compare_pair(eval_a, eval_b)?;
+    let num_images = shared_set.len();
+
+    let grouping_a = EvalGrouping::build(eval_a);
+    let grouping_b = EvalGrouping::build(eval_b);
+    let acc_a = accumulate_impl(&grouping_a, ImageScope::Subset(&shared_set));
+    let acc_b = accumulate_impl(&grouping_b, ImageScope::Subset(&shared_set));
+    let pr_curves = extract_pr_curves(&acc_a, &acc_b);
+
+    let (tide_a, tide_b) = if eval_a.params.use_cats
+        && eval_b.params.use_cats
+        && categories_match_evaluate_time(eval_a)
+        && categories_match_evaluate_time(eval_b)
+    {
+        match (
+            eval_a.tide_errors_scoped(0.5, 0.1, Some(&shared_set)).ok(),
+            eval_b.tide_errors_scoped(0.5, 0.1, Some(&shared_set)).ok(),
+        ) {
+            (Some(ta), Some(tb)) => (Some(ta), Some(tb)),
+            _ => (None, None),
+        }
+    } else {
+        (None, None)
+    };
+
+    let (crop_iou_thr_a, crop_iou_thr_b, img_summary_a, img_summary_b) = if include_crop_summaries {
+        let sa = eval_a.crop_image_summaries(crop_iou_thr, crop_score_thr, &shared_set)?;
+        let sb = eval_b.crop_image_summaries(crop_iou_thr, crop_score_thr, &shared_set)?;
+        (
+            Some(sa.iou_thr),
+            Some(sb.iou_thr),
+            Some(sa.images),
+            Some(sb.images),
+        )
+    } else {
+        (None, None, None, None)
+    };
+
+    Ok(CompareHtmlExtras {
+        num_images,
+        iou_type: eval_a.params.iou_type,
+        pr_curves,
+        tide_a,
+        tide_b,
+        crop_iou_thr_a,
+        crop_iou_thr_b,
+        img_summary_a,
+        img_summary_b,
+    })
+}
+
+/// Compare two evaluations on the same dataset.
+///
+/// Both evaluators must have had [`evaluate()`](COCOeval::evaluate) called and must
+/// use the same `eval_mode`, `iou_type`, `iou_thrs`, `rec_thrs`, `max_dets`,
+/// `area_ranges` (labels and bounds), `use_cats`, and set of `cat_ids` (in any
+/// order) — the comparison summarizes both runs under one metric catalog and
+/// averages over one category set, so a mismatch on any of those axes is an
+/// error rather than a silently wrong delta. Accumulation and summarization are performed
+/// internally on the shared image set — callers do not need to call
+/// `accumulate()` or `summarize()` first.
+///
+/// When `opts.n_bootstrap > 0`, bootstrap confidence intervals are computed on
+/// the summary metric deltas by resampling images with replacement and
+/// re-accumulating for each sample. This is parallelized with rayon.
+pub fn compare(
+    eval_a: &COCOeval,
+    eval_b: &COCOeval,
+    opts: &CompareOpts,
+) -> crate::error::Result<ComparisonResult> {
+    let shared_set = validate_compare_pair(eval_a, eval_b)?;
     // The bootstrap sizes its buffers by the sample count up front.
     if u32::try_from(opts.n_bootstrap).is_err() {
         return Err(Error::InvalidInput(format!(
@@ -197,16 +387,6 @@ pub fn compare(
             "confidence must be in (0, 1), got {}",
             opts.confidence
         )));
-    }
-
-    // --- Shared image set ---
-    let imgs_a: HashSet<u64> = eval_a.params.img_ids.iter().copied().collect();
-    let imgs_b: HashSet<u64> = eval_b.params.img_ids.iter().copied().collect();
-    let shared_set: HashSet<u64> = imgs_a.intersection(&imgs_b).copied().collect();
-    if shared_set.is_empty() {
-        return Err(Error::InvalidInput(
-            "no shared images between eval_a and eval_b".into(),
-        ));
     }
     let num_images = shared_set.len();
     let shared_sorted: Vec<u64> = {

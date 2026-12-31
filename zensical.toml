@@ -38,6 +38,7 @@ nav = [
     { "Params" = "api/params.md" },
     { "Report" = "api/report.md" },
     { "Data model" = "api/data.md" },
+    { "io" = "api/io.md" },
     { "detection" = "api/detection.md" },
     { "panoptic" = "api/panoptic.md" },
     { "semantic" = "api/semantic.md" },
