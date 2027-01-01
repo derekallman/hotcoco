@@ -39,7 +39,7 @@ repos:
   # which files are excluded, come from [tool.ruff] in pyproject.toml
   # (line-length 120, py310, E/F/I; the notebook is excluded there).
   - repo: https://github.com/astral-sh/ruff-pre-commit
-    rev: v0.17.7
+    rev: v0.17.8
     hooks:
       - id: ruff-check
       - id: ruff-format
