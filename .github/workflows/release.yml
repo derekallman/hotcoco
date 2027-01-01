@@ -32,7 +32,7 @@ jobs:
 
       # The pinned toolchain from rust-toolchain.toml, as CI uses: what was
       # tested is what gets published, rather than whatever stable is that day.
-      - uses: actions-rust-lang/setup-rust-toolchain@v1
+      - uses: actions-rust-lang/setup-rust-toolchain@v2
         with:
           cache: false
 
@@ -100,7 +100,7 @@ jobs:
       # Pin the toolchain from rust-toolchain.toml and add both Darwin targets
       # on one runner so releases queue for a single macOS machine and share
       # the Cargo cache across both architectures.
-      - uses: actions-rust-lang/setup-rust-toolchain@v1
+      - uses: actions-rust-lang/setup-rust-toolchain@v2
         with:
           target: aarch64-apple-darwin,x86_64-apple-darwin
           cache: false
